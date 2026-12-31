@@ -454,6 +454,24 @@ The [small projections](cuda/bc_dense.cu) used during decode and speculation als
 
 Each median covers 48 runs. The table times just the target step. Draft generation, repair and streaming are separate costs. The [buffer tests](tests/test_exact.py) compare all four naturally aligned offsets modulo 16, check the neighboring bytes and exercise the recurrent scratch space without extra padding. The combined GPU build passed 3,506 exact fixtures against the frozen baseline, the real-weight layer tests and the four-rank reduction tests. All 180 kernels outside the four modified families kept the same machine instructions on all four nodes.
 
+### Sending short projections directly
+
+A short FP8 decode can write the output projection into a registered send buffer. Writing individual values there slowed down the first prototype. The [kernel](cuda/bc_dense.cu) now collects 16 adjacent values per row in shared memory and writes two aligned vectors. The dot products and order of the four-way sum stay the same. The receiver writes the result into ordinary device memory. [Slot checks](cuda/bc_fabric.cu) keep pending transfers on the same stream and reject overlapping buffers.
+
+We measured the complete target step on one to eight rows at four prefix lengths. Each combination ran on 24 inputs, with both paths timed twice on the same data. Trials alternated ABBA and BAAB to cancel the effect of going first. The total was 3,072 target passes. Each prefix contributes equally to the combined result. Widths have weights of 31, 103, 170, 134, 90, 54, 20 and 13 from a separate server trace. These timings exclude the draft model, tokenization and HTTP.
+
+| Prefix length | Staged (ms) | Direct (ms) | Estimated speed change | 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| 128 | 36.956 | 36.521 | +1.19% | +0.69% to +1.70% |
+| 6,840 | 38.44 | 38.124 | +0.82% | +0.38% to +1.32% |
+| 32,640 | 39.067 | 38.741 | +0.84% | +0.44% to +1.22% |
+| 121,846 | 40.317 | 40.1 | +0.54% | +0.08% to +1.04% |
+| Combined | 38.695 | 38.371 | +0.84% | +0.61% to +1.07% |
+
+For each estimate we resampled 6,000 times, drawing complete repeats within each context and keeping the widths paired. The speed change is the median ratio of weighted step times minus one. Intervals are the 2.5th and 97.5th percentiles. Small changes at an individual length can fall within measurement noise.
+
+Every pair agreed on token IDs, all final hidden rows, convolution and recurrent state, every new attention and index row, and the state after rolling back to a selected row. The [network test](tests/test_fabric.py) also checked 24 pipelined decode reductions on the four machines. All 32 projection comparisons passed under each of Compute Sanitizer's memory, synchronization and race checks. The build added eight GPU functions and retained the normalized instructions of all 222 preexisting kernels.
+
 ### Sharing attention rows across heads
 
 [The attention kernel](cuda/bc_attn.cu) loads each group of selected key and value rows into shared memory. A warp can then reuse the same unpacked FP8 values for one, two or four query heads. Each head keeps its own running maximum, denominator and output, and consumes the values in their original order.

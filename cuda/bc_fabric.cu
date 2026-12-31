@@ -1076,6 +1076,38 @@ static int scatter_reduce(size_t bytes, int buf, cudaStream_t st, uint64_t dst_a
 constexpr int BC_H = 5632;
 constexpr int BC_LATENT = 1536;
 
+// During decode the next matrix can be computed before the previous
+// exchange finishes. Never alias the pending arena. The shortcut, the
+// attention reduction and the latent reduction are the only possible
+// predecessors. A row exchange or an index transfer has its own protocol.
+uint64_t bc_fabric_decode_slot(int32_t m, uint64_t stream) {
+    if (!g_fab.initialized || g_fab.world != 4 || m < 1 || m > 8 ||
+        g_fab.pending_rows || g_fab.pending_topk || g_fab.projection_rows) return 0;
+    const int next = g_fab.call_idx & 1u;
+    if (g_fab.pending_buf >= 0) {
+        if (g_fab.pending_buf == next || g_fab.pending_stream != (cudaStream_t)stream) return 0;
+        if (g_fab.pending_shortcut) {
+            if (g_fab.pending_elems != m) return 0;
+        } else if (g_fab.pending_elems != m * BC_LATENT && g_fab.pending_elems != m * BC_H) return 0;
+    }
+    return (uint64_t)(g_fab.dev_arena + size_t(next) * BC_ARENA_BYTES + g_fab.rank * BC_SLOT_BYTES);
+}
+
+int32_t bc_fabric_begin_decode(uint64_t slot, uint64_t dst, int32_t m, int32_t n, uint64_t stream) {
+    if (!slot || !dst || (n != BC_LATENT && n != BC_H) || g_fab.pending_buf >= 0 ||
+        slot != bc_fabric_decode_slot(m, stream)) return -1;
+    uint64_t base = (uint64_t)g_fab.dev_arena;
+    uint64_t bytes = uint64_t(m) * n * sizeof(__nv_bfloat16);
+    if (dst > UINT64_MAX - bytes || (dst < base + BC_NUM_BUFS * BC_ARENA_BYTES && dst + bytes > base)) return -1;
+    // The result goes back into ordinary device memory, regardless
+    // of which registered buffer currently holds this rank's input.
+    g_fab.pending_buf = (int)(g_fab.call_idx++ & 1u);
+    g_fab.pending_elems = m * n;
+    g_fab.pending_dst = dst;
+    g_fab.pending_stream = (cudaStream_t)stream;
+    return cudaEventRecord(g_fab.stage_ready, g_fab.pending_stream) == cudaSuccess ? 0 : -1;
+}
+
 // For a large projection, write the local matrix directly to the next
 // registered input slot. A pending shortcut owns the *previous* arena.
 // It must finish before we record this projection's completion event.

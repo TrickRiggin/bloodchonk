@@ -852,19 +852,37 @@ pub fn forward_step_greedy(
     forward_chunk(w, st, buf, plan, tokens, pos0, compute_all_logits, save_gdp_snap, true, [])
 }
 
-// Large projections scatter directly from the registered slot. Decoding
-// and narrow prefixes use the device buffer and ordinary full reduction.
-priv fn projection_output(dst: u64, by_rows: bool, m: i32) -> u64 needs { BlFabric } {
-    if !by_rows { return dst }
-    let part = BlFabric.projection_slot(m)
+// A broad prefill exchanges quarters. A small FP8 decode exchanges
+// complete matrices. Both can write into the next registered buffer.
+priv fn project_output(x: u64, w: u64, scales: u64, dst: u64, m: i32, k: i32,
+                        by_rows: bool, direct: bool, stream: u64) -> u64 needs { BlFabric, BlCuda } {
+    if direct {
+        let slot = BlFabric.decode_slot(m, stream)
+        assert slot != 0
+        assert BlCuda.project_decode(x, w, scales, slot, m, k) == 0
+        return slot
+    }
+    let part = if by_rows { BlFabric.projection_slot(m) } else { dst }
     assert part != 0
+    assert BlCuda.linear(x, w, scales, part, m, H, k) == 0
     part
 }
 
-priv fn reduce_projection(dst: u64, part: u64, m: i32, stream: u64) needs { BlFabric } {
-    if part != dst {
+priv fn begin_sum(dst: u64, part: u64, m: i32, n: i32, stream: u64) needs { BlFabric } {
+    if part == dst {
+        assert BlFabric.begin_bf16(dst, m.to_i64() * n.to_i64(), stream) == 0
+    } else {
+        assert BlFabric.begin_decode(part, dst, m, n, stream) == 0
+    }
+}
+
+priv fn reduce_projection(dst: u64, part: u64, m: i32, by_rows: bool, stream: u64) needs { BlFabric } {
+    if by_rows {
         assert BlFabric.begin_projection(part, dst, m, stream) == 0
         assert BlFabric.reduce_rows(dst, H, ((m + 3) / 4) * 4, stream) == 0
+    } else if part != dst {
+        begin_sum(dst, part, m, H, stream)
+        assert BlFabric.finish_bf16() == 0
     } else { assert BlFabric.allreduce_bf16(dst, m.to_i64() * H.to_i64(), stream) == 0 }
 }
 
@@ -945,6 +963,7 @@ pub fn forward_chunk(
     // still sees the same ordered input on every rank.
     // Keep the 1024-row reference workspace on replicated residuals
     // so state-test compares the two complete execution paths.
+    let direct = tp == 4 && w.dense_fp8 && compute_all_logits && m <= 8
     let by_rows = tp == 4 && buf.max_m == PREFILL_CHUNK && m >= 256
     let row_layout = if by_rows { 1i32 } else { 0i32 }
     let local_m = if by_rows { (m+3) / 4 } else { m }
@@ -1011,6 +1030,7 @@ pub fn forward_chunk(
             }
         }
         let part = buf.update
+        let latent_part = buf.lat_out
         let early = pending_input != 0 && overlap_qkv
         let weight = if spec.is_gdp { blk.gdp_wqkv_gate } else { blk.dsa_qkv }
         let scale = if spec.is_gdp { blk.gdp_wqkv_gate_sc } else { blk.dsa_qkv_sc }
@@ -1078,8 +1098,8 @@ pub fn forward_chunk(
             }
             assert BlCuda.rmsnorm_gated(buf.gdp_out, buf.gdp_qkv, blk.gdp_o_norm, buf.gdp_normed,
                                          m, gdp_h_l, 64, conv_dim_l, qkvg_l, NORM_EPS) == 0
-            part = projection_output(buf.update, by_rows, m)
-            assert BlCuda.linear(buf.gdp_normed, blk.gdp_wo, blk.gdp_wo_sc, part, m, H, gdp_out_l) == 0
+            part = project_output(buf.gdp_normed, blk.gdp_wo, blk.gdp_wo_sc,
+                                  buf.update, m, gdp_out_l, by_rows, direct, stream)
         } else {
             let di = spec.dsa_idx.to_u64()
             assert BlCuda.mqa_fp8_kv_write(buf.dsa_qkv, st.dsa_kv[di], m, pos0, dsa_q_l, dsa_q_l + 256, dsa_qkv_l) == 0
@@ -1138,8 +1158,8 @@ pub fn forward_chunk(
                 assert BlCuda.sparse_mqa_fp8_target(buf.dsa_qkv, st.dsa_kv[di], buf.topk_idx, buf.valid_cnt,
                                                   buf.mid_o, buf.mid_l, buf.dsa_out, m, dsa_h_l, dsa_qkv_l, IDX_TOPK, hint, if save_gdp_snap { 1 } else { 0 }) == 0
             }
-            part = projection_output(buf.update, by_rows, m)
-            assert BlCuda.linear(buf.dsa_out, blk.dsa_wo, blk.dsa_wo_sc, part, m, H, dsa_q_l) == 0
+            part = project_output(buf.dsa_out, blk.dsa_wo, blk.dsa_wo_sc,
+                                  buf.update, m, dsa_q_l, by_rows, direct, stream)
         }
 
         if spec.ffn_kind == FFN_MOE {
@@ -1150,7 +1170,7 @@ pub fn forward_chunk(
             if by_rows {
                 assert BlFabric.begin_projection(part, buf.update, m, stream) == 0
             } else {
-                assert BlFabric.begin_bf16(buf.update, m.to_i64() * H.to_i64(), stream) == 0
+                begin_sum(buf.update, part, m, H, stream)
             }
             if partition {
                 assert BlCuda.select_experts(buf.router_lg, blk.router_bias, buf.exp_ids, buf.exp_wts,
@@ -1167,20 +1187,24 @@ pub fn forward_chunk(
                                          m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
                 assert BlFabric.reduce_rows(buf.update, H, exchanged, stream) == 0
             } else {
+                if direct {
+                    latent_part = BlFabric.decode_slot(m, stream)
+                    assert latent_part != 0
+                }
                 assert BlCuda.moe_mxfp4_forward(tp, buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
-                    blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, buf.lat_out,
+                    blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, latent_part,
                     m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
                 assert BlFabric.finish_bf16() == 0
             }
         } else {
-            reduce_projection(buf.update, part, m, stream)
+            reduce_projection(buf.update, part, m, by_rows, stream)
         }
 
         // On decode, hide two small exchanges behind independent compute.
         // Use the row partition above when large enough, otherwise fuse both reductions.
         let overlap = partition && !by_rows && m <= 256
         if overlap {
-            assert BlFabric.begin_bf16(buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0
+            begin_sum(buf.lat_out, latent_part, m, MOE_LATENT, stream)
         }
         // The shared expert consumes the post-attention read. Routed
         // experts have already consumed the *pre*-attention shortcut.
@@ -1202,13 +1226,13 @@ pub fn forward_chunk(
         }
         if spec.ffn_kind == FFN_DENSE {
             assert BlCuda.linear_clamped_relu2(buf.x_in, blk.dense_w1, blk.dense_w1_sc, buf.dense_h, m, dense_i_l, H, CLAMP_SCALE) == 0
-            let dense = projection_output(buf.update, by_rows, m)
-            assert BlCuda.linear(buf.dense_h, blk.dense_w2, blk.dense_w2_sc, dense, m, H, dense_i_l) == 0
-            reduce_projection(buf.update, dense, m, stream)
+            let dense = project_output(buf.dense_h, blk.dense_w2, blk.dense_w2_sc,
+                                  buf.update, m, dense_i_l, by_rows, direct, stream)
+            reduce_projection(buf.update, dense, m, by_rows, stream)
         } else if spec.ffn_kind == FFN_MOE {
             assert BlCuda.linear_clamped_relu2(buf.x_in, blk.sh_w1, blk.sh_w1_sc, buf.sh_h, m, moe_i_l, H, CLAMP_SCALE) == 0
-            let shared = projection_output(buf.shared_out, by_rows, m)
-            assert BlCuda.linear(buf.sh_h, blk.sh_w2, blk.sh_w2_sc, shared, m, H, moe_i_l) == 0
+            let shared = project_output(buf.sh_h, blk.sh_w2, blk.sh_w2_sc,
+                                  buf.shared_out, m, moe_i_l, by_rows, direct, stream)
 
             if by_rows {
                 // Hide the larger shared reduction behind the remaining
@@ -1221,7 +1245,7 @@ pub fn forward_chunk(
                 assert BlFabric.reduce_pair(buf.shared_out, routed, buf.lat_out, m, stream) == 0
             } else if overlap {
                 assert BlFabric.finish_bf16() == 0
-                assert BlFabric.begin_bf16(buf.shared_out, m.to_i64() * H.to_i64(), stream) == 0
+                begin_sum(buf.shared_out, shared, m, H, stream)
             } else {
                 assert BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),
                                                 buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0

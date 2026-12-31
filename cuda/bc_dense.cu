@@ -226,6 +226,47 @@ __global__ void bc_gemv_channels(
 
 // Each warp produces a single channel. Gather eight channels in the
 // block before storing them contiguously in the mapped send buffer.
+// Scattered writes to the registered buffer slowed down decode on GB10.
+// Gather sixteen adjacent outputs in shared memory and write two aligned
+// vectors per row. The dot product is unchanged.
+template<int M>
+__global__ void bc_decode_send_kernel(
+    const __nv_bfloat16* x, const uint8_t* w, const float* scale,
+    uint4* dst, int k
+) {
+    constexpr int W = 16;
+    __shared__ __align__(16) uint8_t tile[M * W * sizeof(__nv_bfloat16)];
+    int first = blockIdx.x * W;
+    bc_gemv_row<M, true, false, false>(0, x, w + first * k, scale + first, tile, W, k, 0, 0);
+    __syncthreads();
+    int i = threadIdx.x;
+    if (i < M * 2) {
+        dst[(i / 2) * (5632 / 8) + first / 8 + i % 2] = reinterpret_cast<const uint4*>(tile)[i];
+    }
+}
+
+extern "C" int32_t bc_project_decode(uint64_t x, uint64_t w, uint64_t scale, uint64_t dst,
+                                     int32_t m, int32_t k) {
+    if (!x || !w || !scale || !dst || ((x | w | dst) & 15) || (scale & 3) ||
+        (k != 640 && k != 2048 && k != 1792 && k != 5632) || bc_wide_suffix) return -1;
+    auto project = [&](auto rows) {
+        bc_decode_send_kernel<decltype(rows)::value><<<5632 / 16, 512, 0, bc_get_stream()>>>(
+            (const __nv_bfloat16*)x, (const uint8_t*)w, (const float*)scale, (uint4*)dst, k);
+    };
+    switch (m) {
+        case 1: project(std::integral_constant<int, 1>{}); break;
+        case 2: project(std::integral_constant<int, 2>{}); break;
+        case 3: project(std::integral_constant<int, 3>{}); break;
+        case 4: project(std::integral_constant<int, 4>{}); break;
+        case 5: project(std::integral_constant<int, 5>{}); break;
+        case 6: project(std::integral_constant<int, 6>{}); break;
+        case 7: project(std::integral_constant<int, 7>{}); break;
+        case 8: project(std::integral_constant<int, 8>{}); break;
+        default: return -1;
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 // The FP32 gate rows come first, followed by the BF16 latent rows.
 template<int M, int W>
 __global__ void bc_shortcut_gemv(const __nv_bfloat16* x, const __nv_bfloat16* gate,

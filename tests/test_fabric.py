@@ -50,6 +50,7 @@ def run(rank, master, port):
         "sync": [], "fabric_barrier": [], "fabric_prefix_bytes": [u, u, u, i, u],
         "fabric_gather_indices": [u, u, i, i, i, u],
         "fabric_routed_slot": [u, i, u], "fabric_reduce_pair": [u, u, u, i, u],
+        "fabric_decode_slot": [i, u], "fabric_begin_decode": [u, u, i, i, u],
         "fabric_projection_slot": [i], "fabric_begin_projection": [u, u, i, u],
         "fabric_stage_indices": [u, i, i, u], "fabric_collect_indices": [u, i],
         "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
@@ -59,7 +60,7 @@ def run(rank, master, port):
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
-        fn.restype = u if name in ("alloc", "stream_handle", "fabric_routed_slot", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows") else i
+        fn.restype = u if name in ("alloc", "stream_handle", "fabric_decode_slot", "fabric_routed_slot", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows") else i
 
     def ok(fn, *args):
         rc = fn(*args)
@@ -262,6 +263,48 @@ def run(rank, master, port):
                 if out.raw != whole:
                     errors.append(("overlapped shortcut", m))
                 ok(lib.bc_free, ptr)
+    # Pipeline the same three full-matrix reductions as a decode block.
+    # The next input is ready before the previous output is consumed.
+    for m in range(1, 9):
+        stash = []
+        prev = 0
+        shortcut = lib.bc_fabric_shortcut_slot(m)
+        outputs = [lib.bc_alloc(m * cols * 4) for cols in (512, 768)]
+        assert shortcut and all(outputs)
+        size = m * (128 * 4 + 384 * 2)
+        ok(lib.bc_upload_u8, shortcut, bytes(size), size)
+        ok(lib.bc_fabric_begin_shortcut, shortcut, m, st)
+        for j, cols in enumerate((5632, 1536, 5632)):
+            slot = lib.bc_fabric_decode_slot(m, st)
+            assert slot and slot != (prev or shortcut)
+            assert not lib.bc_fabric_decode_slot(m % 8 + 1, st)
+            assert not lib.bc_fabric_decode_slot(m, st + 1)
+            data, spec = pattern(1000 + 10*m + j, rank)
+            dst = lib.bc_alloc(2*m*cols)
+            assert dst
+            stash.append((dst, repeat(spec, m*cols)))
+            ok(lib.bc_upload_u8, slot, repeat(data, m*cols), 2*m*cols)
+            assert lib.bc_fabric_begin_decode(slot, dst, m, cols, st) != 0
+            if prev:
+                ok(lib.bc_fabric_finish_bf16)
+            else:
+                ok(lib.bc_fabric_finish_shortcut, *outputs, 0)
+            for origin, target, width in ((slot+16, dst, cols), (slot, slot, cols),
+                                          (slot, slot+16, cols), (slot, dst, cols+1)):
+                assert lib.bc_fabric_begin_decode(origin, target, m, width, st) != 0
+            ok(lib.bc_fabric_begin_decode, slot, dst, m, cols, st)
+            prev = slot
+        ok(lib.bc_fabric_finish_bf16)
+        for dst, answer in stash:
+            out = C.create_string_buffer(len(answer))
+            ok(lib.bc_download_u8, out, dst, len(answer))
+            if out.raw != answer:
+                errors.append(("decode reduction", m))
+            ok(lib.bc_free, dst)
+        for ptr in outputs:
+            ok(lib.bc_free, ptr)
+    for bad in (0, 9):
+        assert not lib.bc_fabric_decode_slot(bad, st)
     # A projection can write to the next arena while a shortcut is
     # pending. Test both addresses and all residues of m modulo four.
     direct = [256, 257, 258, 259, 1024, 4093, 16383, 16384]
@@ -333,7 +376,7 @@ def run(rank, master, port):
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections, {len(direct)} paired projections")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections, {len(direct)} paired projections, 24 pipelined decode reductions")
 
 
 if __name__ == "__main__":

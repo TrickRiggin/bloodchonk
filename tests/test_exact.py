@@ -139,6 +139,36 @@ def shortcut(c):
         c.release()
 
 
+def decode_send(c):
+    # The decode receiver sums a complete matrix. Exercise all four
+    # source strides with guards bracketing the BF16 send payload.
+    lib.bc_project_decode.argtypes = [C.c_uint64]*4 + [C.c_int32]*2
+    local = np.random.default_rng(42)
+    n = 5632
+    guard = np.full(64, 0xc3, dtype=np.uint8)
+    for k in (640, 2048, 1792, 5632):
+        data = f32_to_bf16_u16(local.standard_normal((8, k)).astype(np.float32))
+        data[-1, :8] = HAZARDS
+        x = c.put(data)
+        w = c.put(local.integers(0, 256, (n, k), dtype=np.uint8) & 0xfe)
+        scale = c.put(local.uniform(0.0001, 0.1, n).astype(np.float32))
+        base = c.put(np.full(2*8*n + 2*guard.size, 0xc3, dtype=np.uint8))
+        dst = base + guard.size
+        for m in range(1, 9):
+            def run(impl):
+                if impl is lib:
+                    c.call(impl, "bc_project_decode", x, w, scale, dst, m, k)
+                else:
+                    c.call(impl, "bc_linear", x, w, scale, dst, m, n, k)
+
+            c.compare(f"decode-send m={m} k={k}", run, [(dst, (m, n), np.uint16)])
+            for addr in (base, dst + 2*m*n):
+                assert np.array_equal(guard, gpu_download(addr, guard.shape, guard.dtype))
+        for y, count, stride in ((dst+2, 1, k), (dst, 0, k), (dst, 9, k), (dst, 1, k-1)):
+            assert lib.bc_project_decode(x, w, scale, y, count, stride) != 0
+        c.release()
+
+
 def attention(c, full):
     for m, length in ([(m, n) for m in (1, 2, 3, 4) for n in
                        (0, 1, 3, 7, 16, 63, 127, 257, 512, 1023, 1024, 1025, 2047, 2048)] +
@@ -982,6 +1012,7 @@ if __name__ == "__main__":
     check = Check(args.reference, args.time)
     if args.only in (None, "shortcut"):
         shortcut(check)
+        decode_send(check)
     if args.only in (None, "attention"):
         attention(check, args.full)
     if args.only in (None, "dense"):
