@@ -21,6 +21,9 @@ pub struct PrefixOverflow {
     pub cursor: u64
     pub entries: Vec<PackedPrefix>
     pub restored: bool
+    // Zero for the rewind state. Otherwise the shared full-size area
+    // still holds this active bank's live rows (one-based index).
+    pub workspace: u64
     pub scratch: u64
     pub scratch_bytes: u64
 }
@@ -28,7 +31,7 @@ pub struct PrefixOverflow {
 pub fn create_overflow(bytes: u64, scratch: u64, scratch_bytes: u64) -> PrefixOverflow needs { BlCuda } {
     let base = if bytes == 0 { 0u64 } else { BlCuda.alloc(bytes) }
     assert bytes == 0 || base != 0
-    PrefixOverflow { base: base, capacity: bytes, cursor: 0, entries: [], restored: false,
+    PrefixOverflow { base: base, capacity: bytes, cursor: 0, entries: [], restored: false, workspace: 0,
                      scratch: scratch, scratch_bytes: scratch_bytes }
 }
 
@@ -109,18 +112,23 @@ priv fn transfer_rows(mut cursor: u64, live: u64, bytes: u64, tp: i32, restore: 
 
 priv fn transfer_prefix(start: u64, bytes: u64, c: PrefixCache, st: KvState,
                         slot: u64, count: u64, restore: bool) needs { BlCuda, BlFabric } {
-    assert count <= st.max_ctx.to_u64() && bytes == packed_size(c, st, count)
+    assert bytes == packed_size(c, st, count)
+    // For a long resident record, each rank already owns exactly the
+    // quarter required by compact storage. No network exchange is needed.
+    let striped = count > st.max_ctx.to_u64()
+    let copies = if striped { 4u64 } else { 1u64 }
+    let tp = if striped { 1i32 } else { st.tp_size }
     transfer_checkpoint(start, c, slot, restore)
     let ptr = start + checkpoint_bytes(c)
-    let kv = DSA_FP8_ROW_BYTES.to_u64()
-    let ix = IDX_ROW_BYTES.to_u64()
+    let kv = DSA_FP8_ROW_BYTES.to_u64() / copies
+    let ix = IDX_ROW_BYTES.to_u64() / copies
     for j in 0..N_DSA.to_u64() {
-        transfer_rows(mut ptr, st.dsa_kv[j], count * kv, st.tp_size, restore)
-        transfer_rows(mut ptr, st.idx_k[j], count * ix, st.tp_size, restore)
+        transfer_rows(mut ptr, st.dsa_kv[j], count * kv, tp, restore)
+        transfer_rows(mut ptr, st.idx_k[j], count * ix, tp, restore)
     }
     if st.mtp_kv != 0 && count > 1 {
-        transfer_rows(mut ptr, st.mtp_kv, (count - 1) * kv, st.tp_size, restore)
-        transfer_rows(mut ptr, st.mtp_idx_k, (count - 1) * ix, st.tp_size, restore)
+        transfer_rows(mut ptr, st.mtp_kv, (count - 1) * kv, tp, restore)
+        transfer_rows(mut ptr, st.mtp_idx_k, (count - 1) * ix, tp, restore)
     }
     assert ptr == start + bytes
 }
@@ -231,4 +239,62 @@ pub fn overflow_take(mut pool: PrefixOverflow, index: u64, mut c: PrefixCache, s
     // An exact retry still verifies every guess with the target.
     c.retry_draft = entry.retry_draft
     pool.restored = true
+}
+
+// A short request uses its own bank directly. Larger ones share the full
+// rewind area for computation. Between requests, keep only the local
+// quarter of each long KV array. The marker is a separate, replicated row
+// because compact evictions and edits copy the prompt bytes only.
+priv fn resident_array(storage: u64, live: u64, count: u64, stride: u64, tp: i32,
+                       marker: bool, load: bool) needs { BlCuda, BlFabric } {
+    let ptr = storage
+    let bytes = count * stride
+    if bytes > 0 { transfer_rows(mut ptr, live, bytes, tp, load) }
+    if marker { transfer(mut ptr, live + bytes, stride, load) }
+}
+
+pub fn resident_rows(storage: KvState, live: KvState, count: u64, marker: bool, load: bool)
+    needs { BlCuda, BlFabric } {
+    assert count > 0 && count <= live.max_ctx.to_u64()
+    let striped = count > storage.max_ctx.to_u64()
+    if striped { assert storage.tp_size == 4 && count <= 4 * storage.max_ctx.to_u64() }
+    let tp = if striped { 4i32 } else { 1i32 }
+    let kv = DSA_FP8_ROW_BYTES.to_u64()
+    let ix = IDX_ROW_BYTES.to_u64()
+    for j in 0..N_DSA.to_u64() {
+        resident_array(storage.dsa_kv[j], live.dsa_kv[j], count, kv, tp, marker, load)
+        resident_array(storage.idx_k[j], live.idx_k[j], count, ix, tp, marker, load)
+    }
+    if live.mtp_kv != 0 {
+        resident_array(storage.mtp_kv, live.mtp_kv, count - 1, kv, tp, marker, load)
+        resident_array(storage.mtp_idx_k, live.mtp_idx_k, count - 1, ix, tp, marker, load)
+    }
+}
+
+pub fn request_state(mut banks: Vec<PrefixCache>, states: Vec<KvState>, bank: u64,
+                     end: i32, mut pool: PrefixOverflow) -> u64 needs { BlCuda, BlFabric } {
+    let work = states.len() - 1
+    let count = banks[bank].tokens.len()
+    let local = states[bank].max_ctx
+    if end <= local && count <= local.to_u64() {
+        if pool.workspace == bank + 1 { pool.workspace = 0 }
+        return bank
+    }
+    assert bank != work && end <= states[work].max_ctx
+    if pool.workspace != bank + 1 {
+        prefix_cache_clear(mut banks[work])
+        if count > 0 {
+            resident_rows(states[bank], states[work], count, banks[bank].has_marker, true)
+        }
+        pool.workspace = bank + 1
+    }
+    work
+}
+
+pub fn park_state(c: PrefixCache, states: Vec<KvState>, bank: u64, pool: PrefixOverflow)
+    needs { BlCuda, BlFabric } {
+    if pool.workspace == bank + 1 {
+        let count = c.tokens.len()
+        resident_rows(states[bank], states[states.len() - 1], count, c.has_marker, false)
+    }
 }

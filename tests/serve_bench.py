@@ -107,6 +107,33 @@ def rotated_orders(sheets=8, edit=False):
             yield f"{label}-{i+1}", messages, 1024, codes[target]
 
 
+def long_orders():
+    """Switch among four unrelated documents spanning both memory layouts."""
+    docs = []
+    for i, sections in enumerate((3, 5, 9, 17)):
+        lines = []
+        codes = {}
+        for section in range(sections):
+            part, keys = order_sheet(102000 + i * 100000 + section * 1600)
+            # Keep one instruction header and all the service orders.
+            lines.extend(part["content"].splitlines()[1 if section else 0:])
+            codes.update(keys)
+        assert len(codes) == len(set(codes.values())) == 156 * sections
+        sheet = {"role": "system", "content": "\n".join(lines)}
+        keys = list(codes)
+        a, b, c, d = [keys[int(len(keys) * pos) + i] for pos in (.75, .23, .49, .91)]
+        start = [sheet, ask_order(a)]
+        follow = start + [{"role": "assistant", "content": codes[a]}, ask_order(b)]
+        edit = follow[:-1] + [ask_order(c)]
+        extend = follow + [{"role": "assistant", "content": codes[b]}, ask_order(d)]
+        docs.append(((start, codes[a]), (follow, codes[b]), (edit, codes[c]),
+                     (edit, codes[c]), (extend, codes[d])))
+    for turn, label in enumerate(("open", "follow", "edit", "retry", "extend")):
+        for i, doc in enumerate(docs):
+            messages, expected = doc[turn]
+            yield f"{label}-{i}", messages, 1024, expected
+
+
 def pasted_orders(sheets=16):
     """Replace a question at the end of a long single user message."""
     for label in ("original", "edited"):
@@ -190,6 +217,8 @@ if __name__ == "__main__":
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
                        help="open dispatch sheets (default 8) and return for a different code on each")
+    suite.add_argument("--long-orders", action="store_true",
+                       help="switch among four 20K–116K documents, edit, retry and extend (131072 context)")
     suite.add_argument("--pasted-orders", type=int, nargs="?", const=16, metavar="SHEETS",
                        help="paste each sheet and question together, evict active histories and edit the question")
     parser.add_argument("--edit-orders", action="store_true",
@@ -221,6 +250,8 @@ if __name__ == "__main__":
         if args.pasted_orders < 1:
             parser.error("--pasted-orders needs at least one sheet")
         rows = pasted_orders(args.pasted_orders)
+    elif args.long_orders:
+        rows = long_orders()
     elif args.orders:
         rows = service_orders()
     else:

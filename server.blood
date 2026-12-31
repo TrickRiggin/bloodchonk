@@ -482,7 +482,8 @@ pub fn cmd_serve(
     let plan = build_block_plan()
     let states: Vec<KvState> = []
     let caches: Vec<PrefixCache> = []
-    create_histories(mut caches, mut states, histories, PREFIX_MAX_CKPTS, max_ctx, world, use_mtp)
+    let local = if world == 4 { (max_ctx + 3) / 4 } else { max_ctx }
+    allocate_histories(mut caches, mut states, histories, PREFIX_MAX_CKPTS, local, max_ctx, world, use_mtp)
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
     let pool = create_overflow(overflow_mib * 1048576, b_pf.idx_scores, b_pf.scratch_bytes)
     let verify = create_verifier(b_pf, use_mtp)
@@ -558,7 +559,7 @@ pub fn cmd_serve(
                     }
                 }
 
-                let st = states[bank]
+                let st = states[request_state(mut caches, states, bank, plen + max_gen - 1, mut pool)]
                 let hit_toks: i32 = 0
                 let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, use_mtp, d_h_anchor, mut hit_toks)
                 let _ = progress.fetch_add(1, .Relaxed)
@@ -590,6 +591,7 @@ pub fn cmd_serve(
                     }
                 }
 
+                park_state(caches[bank], states, bank, pool)
                 let tr1 = BlCuda.timer_ns()
                 let tot_ms = (tr1 - tr0).to_f64() / 1000000.0
                 let dec_ms = (tr1 - tr_pf).to_f64() / 1000000.0
@@ -640,7 +642,7 @@ pub fn cmd_serve(
 
             req_seq += 1
             let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool)
-            let st = states[bank]
+            let st = states[request_state(mut caches, states, bank, plen + max_gen - 1, mut pool)]
             let hit_toks: i32 = 0
             let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, do_mtp, d_h_anchor, mut hit_toks)
             let stats = new_stats()
@@ -656,6 +658,7 @@ pub fn cmd_serve(
                     if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
                 }
             }
+            park_state(caches[bank], states, bank, pool)
         }
     }
 

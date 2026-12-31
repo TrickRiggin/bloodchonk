@@ -415,6 +415,55 @@ priv fn check_overflow(
     if w.rank == 0 { std.sys.Stdio.write_out("OVERFLOW_TEST_PASS exact extend edit wrap branch tail retry rewind pasted\n")? }
 }
 
+// Three active histories, each with room for 259 local rows or a quarter
+// of a 1,034-row prompt. Include a rewind, a fork that returns to a short
+// input and an eviction to the compact pool. Check every state byte on
+// all four ranks against a fresh prefill for the same token sequence.
+priv fn check_resident(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let banks: Vec<PrefixCache> = []
+    let states: Vec<KvState> = []
+    allocate_histories(mut banks, mut states, 3, 24, 259, 1034, w.tp_size, prime)
+    let pool = create_overflow(192 * 1048576, b_pf.idx_scores, b_pf.scratch_bytes)
+    let sizes: Vec<i32> = [259, 276, 1034, 276, 259, 300, 1034, 511, 259, 510, 1034, 276, 259, 276, 259, 259, 1023, 244, 1023, 244]
+    let groups: Vec<i64> = [0, 0, 1, 0, 0, 0, 1, 2, 3, 4, 1, 0, 0, 0, 0, 3, 5, 5, 5, 5]
+    let hits: Vec<i32> = [0, 259, 0, 276, 259, 259, 1034, 0, 0, 0, 1034, 276, 259, 276, 259, 259, 0, 200, 1023, 244]
+    for step in 0..sizes.len() {
+        let n = sizes[step]
+        let pr = stream[0..n.to_u64()].to_vec()
+        pr[1] = 17001 + groups[step]
+        if groups[step] == 0 {
+            if n >= 259 { pr[258] = SYS_END }
+            if n >= 260 { pr[259] = INST_START }
+            if step == 5 { pr[260] += 1 }
+        }
+        if groups[step] == 5 {
+            pr[199] = SYS_END
+            pr[200] = INST_START
+            if n == 244 { pr[201] += 1 }
+        }
+        let bank = select_prefix(mut banks, states, pr, step + 1, mut pool)
+        if step == 10 { assert pool.restored }
+        let runner = request_state(mut banks, states, bank, n, mut pool)
+        let st = states[runner]
+        let hit = 0i32
+        let seed = lockstep_prefill(w, st, mut banks[bank], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        park_state(banks[bank], states, bank, pool)
+        let unused = 0i32
+        let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut unused)
+        if seed != expected || hit != hits[step] || unused != 0 {
+            fail LoadError { msg: "resident test $step got seed $seed vs $expected, hit $hit" }
+        }
+        check_live_state(st, gold, no_cache, d_h, anchor, n, prime)?
+    }
+    free_overflow(pool)
+    for bank in banks { free_prefix_cache(bank) }
+    for st in states { free_kv_state(st) }
+    if w.rank == 0 { std.sys.Stdio.write_out("RESIDENT_TEST_PASS cases=20\n")? }
+}
+
 pub fn state_cases(
     w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>, d_h: u64, prime: bool
 ) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
@@ -581,6 +630,9 @@ pub fn state_cases(
     if b_pf.max_ctx >= 1034 {
         check_overflow(w, b1, b_pf, base, plan, d_h, anchor, prime, stream,
                        mut banks, states, gold, mut no_cache)?
+    }
+    if b_pf.max_ctx >= 1034 && w.tp_size == 4 {
+        check_resident(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
     }
     for bank in banks { free_prefix_cache(bank) }
     for st in states { free_kv_state(st) }

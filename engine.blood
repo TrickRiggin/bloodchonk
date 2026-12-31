@@ -116,8 +116,10 @@ pub fn create_kv_state(max_ctx: i32, tp_size: i32, with_mtp: bool) -> KvState ne
         gdp_ssm.push(ssm_all + i * ssm_bytes)
     }
 
-    let kv_bytes = max_ctx.to_u64() * DSA_FP8_ROW_BYTES.to_u64()
-    let ik_bytes = max_ctx.to_u64() * IDX_ROW_BYTES.to_u64()
+    // A short bank has one spare row per array for the verified opening
+    // marker when its prompt fills the local allocation exactly.
+    let kv_bytes = (max_ctx.to_u64() + 1) * DSA_FP8_ROW_BYTES.to_u64()
+    let ik_bytes = (max_ctx.to_u64() + 1) * IDX_ROW_BYTES.to_u64()
     let dsa_kv: Vec<u64> = []
     let idx_k: Vec<u64> = []
     for _ in 0..N_DSA.to_u64() {
@@ -555,7 +557,8 @@ pub fn prefix_match(c: PrefixCache, prompt: Vec<i64>) -> i32 {
 // already advanced into its answer, so clone a saved boundary, never that state.
 // Only the matching causal KV rows are live. MTP rows lag by one token.
 priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
-                    src: u64, dst: u64, hit: i32, prompt: Vec<i64>) needs { BlCuda } {
+                    src: u64, dst: u64, hit: i32, prompt: Vec<i64>,
+                    mut pool: PrefixOverflow) needs { BlCuda, BlFabric } {
     let count = hit.to_u64()
     let j: u64 = 0
     while banks[src].ckpt_pos[j] < hit { j += 1 }
@@ -567,15 +570,28 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     assert BlCuda.copy_d2d(banks[dst].ckpt_conv, banks[src].ckpt_conv + slot * cb, cb) == 0
     assert BlCuda.copy_d2d(banks[dst].ckpt_ssm, banks[src].ckpt_ssm + slot * sb, sb) == 0
     assert BlCuda.copy_d2d(banks[dst].ckpt_last_h, banks[src].ckpt_last_h + slot * hb, hb) == 0
-    let kv = DSA_FP8_ROW_BYTES.to_u64()
-    let ix = IDX_ROW_BYTES.to_u64()
-    for i in 0..N_DSA.to_u64() {
-        assert BlCuda.copy_d2d(states[dst].dsa_kv[i], states[src].dsa_kv[i], count * kv) == 0
-        assert BlCuda.copy_d2d(states[dst].idx_k[i], states[src].idx_k[i], count * ix) == 0
-    }
-    if states[src].mtp_kv != 0 && count > 1 {
-        assert BlCuda.copy_d2d(states[dst].mtp_kv, states[src].mtp_kv, (count - 1) * kv) == 0
-        assert BlCuda.copy_d2d(states[dst].mtp_idx_k, states[src].mtp_idx_k, (count - 1) * ix) == 0
+    let work = states.len() - 1
+    let original = banks[src].tokens.len()
+    if original > states[src].max_ctx.to_u64() {
+        // Quarters were cut at the original length. Reassemble them
+        // before taking a shorter prefix, even for a partial rewind.
+        if pool.workspace != src + 1 {
+            prefix_cache_clear(mut banks[work])
+            resident_rows(states[src], states[work], original, false, true)
+        }
+        pool.workspace = 0
+        // The source has a complete parked copy. Continue from these
+        // materialized rows without a save and second gather in between.
+        if dst != work {
+            if count > states[dst].max_ctx.to_u64() {
+                pool.workspace = dst + 1
+            } else {
+                resident_rows(states[dst], states[work], count, false, false)
+            }
+        }
+    } else {
+        if dst == work || pool.workspace == dst + 1 { pool.workspace = 0 }
+        resident_rows(states[dst], states[src], count, false, false)
     }
     banks[dst].system_end = 0
     banks[dst].user_start = 0
@@ -593,9 +609,15 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
 // Only the active marker and one checkpoint are needed in that state.
 pub fn create_histories(mut banks: Vec<PrefixCache>, mut states: Vec<KvState>, count: u64,
                         slots: i32, max_ctx: i32, tp: i32, mtp: bool) needs { BlCuda } {
+    allocate_histories(mut banks, mut states, count, slots, max_ctx, max_ctx, tp, mtp)
+}
+
+pub fn allocate_histories(mut banks: Vec<PrefixCache>, mut states: Vec<KvState>, count: u64,
+                          slots: i32, local: i32, max_ctx: i32, tp: i32, mtp: bool) needs { BlCuda } {
+    assert local == max_ctx || (tp == 4 && local.to_i64() * 4 >= max_ctx.to_i64())
     assert count > 0 && slots > 0 && banks.len() == 0 && states.len() == 0
     for _ in 0..count {
-        states.push(create_kv_state(max_ctx, tp, mtp))
+        states.push(create_kv_state(local, tp, mtp))
         banks.push(create_prefix_cache(tp, slots))
     }
     states.push(create_kv_state(max_ctx, tp, mtp))
@@ -639,6 +661,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         for i in 1..histories {
             if banks[i].last_use < banks[dst].last_use { dst = i }
         }
+        if pool.workspace == dst + 1 { pool.workspace = 0 }
         overflow_take(mut pool, index, mut banks[dst], states[dst])
         assert prefix_match(banks[dst], prompt) > hit
         banks[dst].last_use = seq
@@ -649,7 +672,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         banks[best].last_use = seq
         let dst = histories
         if banks[dst].tokens.len() != prompt.len() || prefix_match(banks[dst], prompt) != hit {
-            fork_prefix(mut banks, states, best, dst, hit, prompt)
+            fork_prefix(mut banks, states, best, dst, hit, prompt, mut pool)
         }
         return dst
     }
@@ -659,13 +682,19 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
             if i != best && banks[i].last_use < banks[dst].last_use { dst = i }
         }
         overflow_save(mut pool, banks[dst], states[dst])
-        fork_prefix(mut banks, states, best, dst, hit, prompt)
+        fork_prefix(mut banks, states, best, dst, hit, prompt, mut pool)
         // Reusing an ancestor is a cache access too. Retain it across
         // sibling edits, including the checkpoints before their fork.
         banks[best].last_use = seq
         best = dst
     } else if hit == 0 || shorter {
         overflow_save(mut pool, banks[best], states[best])
+        // On a miss, avoid gathering the evicted rows solely to discard
+        // them at prefill. Keep the warm workspace for other histories.
+        if hit == 0 {
+            prefix_cache_clear(mut banks[best])
+            if pool.workspace == best + 1 { pool.workspace = 0 }
+        }
     }
     banks[best].last_use = seq
     best
