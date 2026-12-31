@@ -69,6 +69,8 @@ curl -fsSN http://127.0.0.1:8888/v1/chat/completions \
   -d '{"model":"nemochonk-flash-422b","messages":[{"role":"user","content":"Why does a transformer hum?"}],"max_tokens":512,"stream":true}'
 ```
 
+For [Mistral’s reasoning settings](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview#reasoning-effort), add `"reasoning_effort":"low"`, `"high"` or `"max"` to the request. Omit the field or send `null` to keep the original BloodChonk prompt. Any other value returns HTTP 400. The setting goes into the prompt before the first user message, so changing it changes the cache key. Lower effort can shorten reasoning and change the answer. The benchmark client accepts `--reasoning-effort low` for a separate run.
+
 A separate Blood task handles socket reads, health and model discovery. It hands complete POSTs to a single inference worker in readiness order. The [HTTP reader](http.blood) supports one request per connection with up to 64 KiB of headers and a 4 MiB body. Clients send `Content-Length`. Queued bodies use RAM.
 
 `GET /health` reports HTTP liveness, `outstanding` (complete inference requests running or waiting) and `progress` (completed prefills and decode rounds since startup). Progress can stay flat throughout a long prefill. Use a real completion to verify model readiness. Before stopping, stop submitting work, let uploads finish and check for zero outstanding requests.

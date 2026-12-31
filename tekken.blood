@@ -502,8 +502,23 @@ pub fn encode_plain_text(tok: TekkenTokenizer, text: str, mut out: Vec<i64>) {
 // Format Mistral v15 chat prompt into exact Tekken token IDs:
 // <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][INST]user[/INST]assistant</s>[INST]user2[/INST]
 pub fn encode_chat_messages(tok: TekkenTokenizer, msgs: Vec<ChatMsg>) -> Vec<i64> {
+    encode_chat_settings(tok, msgs, "")
+}
+
+// With an explicit effort, v15 puts the model settings after the system
+// prompt and before the first user turn. Include the settings in the
+// token stream so a cache hit can never skip a change of effort.
+pub fn encode_chat_settings(tok: TekkenTokenizer, msgs: Vec<ChatMsg>, effort: str) -> Vec<i64> {
     let out: Vec<i64> = [BOS_TOKEN]
+    let written = effort.is_empty()
     for msg in msgs {
+        if !written && msg.role != "system" {
+            out.push(SETTINGS_START)
+            let value = std.json.encode(effort)
+            encode_plain_text(tok, "{\"reasoning_effort\": $value}", mut out)
+            out.push(SETTINGS_END)
+            written = true
+        }
         if msg.role == "system" {
             out.push(SYS_START)
             encode_plain_text(tok, msg.content, mut out)

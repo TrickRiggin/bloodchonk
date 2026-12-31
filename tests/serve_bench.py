@@ -107,12 +107,15 @@ def rotated_orders(sheets=8, edit=False):
             yield f"{label}-{i+1}", messages, 1024, codes[target]
 
 
-def request(url, messages, count, expected=None):
+def request(url, messages, count, expected=None, effort=None):
     parsed = urllib.parse.urlsplit(url)
     cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     conn = cls(parsed.netloc, timeout=600)
-    data = json.dumps(dict(model="nemochonk-flash-422b", messages=messages, stream=True,
-                           max_tokens=count, temperature=0))
+    body = dict(model="nemochonk-flash-422b", messages=messages, stream=True,
+                max_tokens=count, temperature=0)
+    if effort is not None:
+        body["reasoning_effort"] = effort
+    data = json.dumps(body)
     t0 = time.perf_counter()
     conn.request("POST", parsed.path + "/chat/completions", data, {"Content-Type": "application/json"})
     response = conn.getresponse()
@@ -171,6 +174,7 @@ if __name__ == "__main__":
                        help="open dispatch sheets (default 8) and return for a different code on each")
     parser.add_argument("--edit-orders", action="store_true",
                         help="with --rotate-orders, replace each final question on a third pass")
+    parser.add_argument("--reasoning-effort", choices=("low", "high", "max"))
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--reference", type=Path, help="compare all streamed pieces with a previous JSONL run")
     parser.add_argument("--histories", type=int, default=8, help="history count for --isolate-prefill")
@@ -202,7 +206,11 @@ if __name__ == "__main__":
             if name.startswith("pp") and args.isolate_prefill:
                 for i in range(turnover_count(args.histories, args.overflow_mib)):
                     request(args.url, [{"role": "user", "content": f"{i} {name}"}], 4)
-            result = dict(case=name, **request(args.url, messages, count, expected))
+            if args.reference and reference[name].get("reasoning_effort") != args.reasoning_effort:
+                raise ValueError(f"{name} uses a different reasoning effort")
+            result = dict(case=name, **request(args.url, messages, count, expected, args.reasoning_effort))
+            if args.reasoning_effort:
+                result["reasoning_effort"] = args.reasoning_effort
             print(json.dumps(result), flush=True)
             seen.add(name)
             if args.reference:

@@ -19,10 +19,10 @@ def user(text):
     return {"role": "user", "content": text}
 
 
-def post(url, messages, count, stream=False, status=200):
+def post(url, messages, count, stream=False, status=200, **settings):
     cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     conn = cls(url.netloc, timeout=600)
-    data = json.dumps(dict(model=MODEL, messages=messages, max_tokens=count, stream=stream, temperature=0))
+    data = json.dumps(dict(model=MODEL, messages=messages, max_tokens=count, stream=stream, temperature=0, **settings))
     try:
         conn.request("POST", url.path.rstrip("/") + "/chat/completions", data, {"Content-Type": "application/json"})
         response = conn.getresponse()
@@ -67,6 +67,25 @@ def read_stream(response):
                 text[k] = text.get(k, "") + value
         finished = choice["finish_reason"]
     raise AssertionError("stream ended without [DONE]")
+
+
+def check_settings(url):
+    rows = [user("What is 126 times 9?")]
+    plain = post(url, rows, 8)
+    n = plain["usage"]["prompt_tokens"]
+    assert post(url, rows, 8, reasoning_effort=None)["choices"] == plain["choices"]
+    for mode in ("low", "high", "max"):
+        first = post(url, rows, 8, reasoning_effort=mode)
+        # The setting changes token 11. Only the earlier prefix can match.
+        assert first["usage"]["prompt_tokens"] == n + 12
+        assert first["usage"]["prompt_tokens_details"]["cached_tokens"] <= 10
+        again = post(url, rows, 8, reasoning_effort=mode)
+        assert again["usage"]["prompt_tokens_details"]["cached_tokens"] == n + 12
+        assert again["choices"] == first["choices"]
+    for bad in ("medium", "none", "", [], 1, True):
+        assert "error" in post(url, rows, 1, status=400, reasoning_effort=bad)
+    assert post(url, rows, 8)["choices"] == plain["choices"]
+    print("PASS reasoning settings, cache isolation and invalid values")
 
 
 def exercise(url, context, histories, full_context, overflow_mib=0):
@@ -210,6 +229,7 @@ def exercise(url, context, histories, full_context, overflow_mib=0):
     invalid = post(url, [user(" north" * (context-2))], 1, status=400)
     assert str(context+1) in invalid["error"]["message"]
     chat("after-invalid", question, count=2)
+    check_settings(url)
     print("PASS chat cache, eviction, context limit, stream and non-stream parity")
 
 

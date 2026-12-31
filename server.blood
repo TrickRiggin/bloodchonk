@@ -12,19 +12,27 @@ priv const CMD_RUN: i32 = 1
 priv struct ChatReq {
     pub model: str
     pub msgs: Vec<ChatMsg>
-    pub max_tokens: i32
+    pub effort: str
+    pub max_tokens: i64
     pub stream: bool
 }
 
-priv fn parse_chat_body(body: std.bytes.Bytes, max_ctx: i32) -> Option<ChatReq> {
+priv fn parse_chat_body(body: std.bytes.Bytes) -> Option<ChatReq> {
     let cur = std.json.Cursor.new(body.view_of())
     let model = cur.str_or("model", "nemochonk-flash-422b") catch { _ => "nemochonk-flash-422b" }
     let stream = cur.bool_or("stream", false) catch { _ => false }
     let mt = cur.i64_or("max_tokens", 512) catch { _ => 512 }
     let mct = cur.i64_or("max_completion_tokens", mt) catch { _ => mt }
     if mct <= 0 { return .None }
-    let max_t = if mct > max_ctx.to_i64() { max_ctx } else { mct.to_i32() }
 
+    let selected = cur.opt_str("reasoning_effort") catch { _ => return .None }
+    let effort = match selected {
+        .Some(value) => {
+            if value.is_empty() { return .None }
+            value
+        }
+        .None => ""
+    }
     let msgs: Vec<ChatMsg> = []
     let mc_opt = cur.opt_field("messages") catch { _ => .None }
     match mc_opt {
@@ -70,7 +78,19 @@ priv fn parse_chat_body(body: std.bytes.Bytes, max_ctx: i32) -> Option<ChatReq> 
         }
     }
     if msgs.len() == 0 { return .None }
-    .Some(ChatReq { model: model, msgs: msgs, max_tokens: max_t, stream: stream })
+    .Some(ChatReq { model: model, msgs: msgs, effort: effort, max_tokens: mct, stream: stream })
+}
+
+priv fn valid_effort(effort: str) -> bool {
+    effort.is_empty() || effort == "low" || effort == "high" || effort == "max"
+}
+
+pub fn tokenize_request(tok: TekkenTokenizer, request: str) -> Option<Vec<i64>> {
+    let body = std.bytes.Bytes.with_capacity(request.len())
+    body.push_str(request)
+    let .Some(creq) = parse_chat_body(body) else { return .None }
+    if !valid_effort(creq.effort) { return .None }
+    .Some(encode_chat_settings(tok, creq.msgs, creq.effort))
 }
 
 // Give every event in a completion the same request timestamp. Encode
@@ -492,13 +512,18 @@ pub fn cmd_serve(
                 let job = jobs.recv() catch { _ => break }
                 let HttpJob { fd: client, body } = move job
                 defer { let _ = outstanding.fetch_sub(1, .Relaxed) }
-                let .Some(creq) = parse_chat_body(body, max_ctx) else {
+                let .Some(creq) = parse_chat_body(body) else {
                     send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"invalid chat request\"}}")
                     std.sys.Net.close_quiet(move client)
                     continue
                 }
+                if !valid_effort(creq.effort) {
+                    send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"reasoning_effort must be low, high or max\"}}")
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
                 let created = std.time.wall_ns() / 1000000000
-                let prompt = encode_chat_messages(tok, creq.msgs)
+                let prompt = encode_chat_settings(tok, creq.msgs, creq.effort)
                 let plen = prompt.len().to_i32()
                 if plen > max_ctx {
                     send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"prompt has $plen tokens, context is $max_ctx\"}}")
@@ -509,7 +534,7 @@ pub fn cmd_serve(
                 // Prefill already gives us one next token. Each additional
                 // token requires one more slot in the configured KV cache.
                 let avail = max_ctx - plen + 1
-                let max_gen = if creq.max_tokens < avail { creq.max_tokens } else { avail }
+                let max_gen = if creq.max_tokens < avail.to_i64() { creq.max_tokens.to_i32() } else { avail }
 
                 let hdr: Vec<i32> = [CMD_RUN, plen, max_gen, if use_mtp { 1 } else { 0 }]
                 assert BlFabric.bcast_i32(mut hdr, 4, 0) == 0

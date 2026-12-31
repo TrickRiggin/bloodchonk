@@ -22,6 +22,12 @@ An 8,192-token prompt took **2.63 seconds** to process. For a different question
 
 Medians of three sequences per build. Each sequence started with the dispatch sheets absent from cache. The last two questions have different answers from every earlier question. The old single history lost the sheet when the other chat ran. The new engine restored 6,841 of 6,858 tokens and 6,859 of 6,863 respectively. The return and retry rows measure identical prompts.
 
+### Optional reasoning effort
+
+All engine comparisons omit `reasoning_effort`. A separate test asked four short questions and four dispatch lookups at each level, rotating the order across tasks. All 32 requests finished and returned the expected text. Median time to the first answer was 819 ms with the field omitted, 502 ms at `low`, 818 ms at `high` and 960 ms at `max`. The median number of nonempty text deltas dropped from 51 to 24.5 at `low`. These are eight simple tasks. More difficult work can need longer reasoning, and these settings can change the result.
+
+The explicit prompts matched Mistral’s tokenizer (`mistral-common` 1.13.1) for six single-turn, multi-turn and Unicode fixtures at all three settings. The six omitted-field fixtures kept the original template. The [tokenizer tests](tests/test_tokenizer.py) include fixed token IDs. The [HTTP tests](tests/test_serving.py) check repeated and changed settings as well as invalid values.
+
 ### Eight active chats
 
 A second workload opens eight distinct 156-order sheets, then revisits them in the same order with eight **new** questions. Seven conversations intervene between the first and second requests on each sheet. It ran once per build. All 16 requested codes were different, all were correct, and every streamed text sequence matched.

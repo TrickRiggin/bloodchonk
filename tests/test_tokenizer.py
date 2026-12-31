@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare native Tekken IDs against a frozen engine, including long BPE pieces."""
 import argparse
+import json
 import os
 from pathlib import Path
 import random
@@ -24,16 +25,40 @@ def fixtures():
         yield f"random {group}", text
 
 
-def encode(binary, tokenizer, text):
+def encode(binary, tokenizer, text, command="tokenize"):
     exe = binary.resolve()
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = os.pathsep.join(
         [str(exe.parent / "cuda" / "build"), os.environ.get("LD_LIBRARY_PATH", "")]
     )
-    raw = subprocess.check_output([exe, "tokenize", tokenizer, text], env=env)
+    raw = subprocess.check_output([exe, command, tokenizer, text], env=env)
     first, rest = raw.split(b"\n", 1)
     assert first.startswith(b"IDS=") and rest.startswith(b"DECODE=")
     return [int(token) for token in first[4:].split(b",")]
+
+
+def check_settings(binary, tokenizer):
+    # Captured with mistral-common 1.13.1, MistralTokenizer.from_file on
+    # this model's Tekken v15. An omitted setting keeps the original
+    # BloodChonk prompt without inserting the library's default high.
+    turns = [{"role": "system", "content": "You test."},
+             {"role": "user", "content": "Check."},
+             {"role": "assistant", "content": "Done."},
+             {"role": "user", "content": "Again?"}]
+    examples = [
+        ([{"role": "user", "content": "what?"}], [1], [3, 30321, 1063, 4]),
+        (turns, [1, 17, 8683, 3273, 1046, 18], [3, 8956, 1046, 4, 44847, 1046, 2, 3, 120784, 1063, 4]),
+    ]
+    for messages, start, end in examples:
+        for name, token in ((None, None), ("low", 2358), ("high", 34037), ("max", 5332)):
+            body = {"messages": messages}
+            settings = []
+            if name:
+                body["reasoning_effort"] = name
+                settings = [36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, token, 23665, 37]
+            ids = encode(binary, tokenizer, json.dumps(body), "tokenize-chat")
+            assert ids == start + settings + end, (name, ids)
+    print("PASS 8 chat templates with and without model settings")
 
 
 def main():
@@ -51,6 +76,7 @@ def main():
             assert a == b, (label, i, a, b)
         print(f"{label} {len(ids)} IDs", flush=True)
         total += len(ids)
+    check_settings(args.candidate, args.tokenizer)
     print(f"PASS {total} matching token IDs")
 
 
