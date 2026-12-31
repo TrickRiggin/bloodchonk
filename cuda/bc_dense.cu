@@ -841,3 +841,5 @@ int32_t bc_argmax_local_f32(
 }
 
 } // extern "C"
+
+#include "bc_draft.cuh"

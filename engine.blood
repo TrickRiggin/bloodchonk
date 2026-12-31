@@ -837,9 +837,14 @@ pub struct HeadResult {
 
 priv fn score_head(w: ModelWeights, buf: WorkBufs, lm_in: u64, m: i32) -> HeadResult needs { BlCuda, BlFabric } {
     let vocab_l = VOCAB / w.tp_size
+    assert BlCuda.linear_f32(lm_in, w.lm_head, w.lm_head_sc, buf.logits, m, vocab_l, H) == 0
+    rank_head(w, buf, m)
+}
+
+priv fn rank_head(w: ModelWeights, buf: WorkBufs, m: i32) -> HeadResult needs { BlCuda, BlFabric } {
+    let vocab_l = VOCAB / w.tp_size
     let ids: Vec<i32> = Vec.filled(m.to_u64(), 0)
     let gaps: Vec<f32> = Vec.filled(m.to_u64(), 0.0f32)
-    assert BlCuda.linear_f32(lm_in, w.lm_head, w.lm_head_sc, buf.logits, m, vocab_l, H) == 0
     assert BlFabric.greedy(buf.logits, buf.logit_scratch, m, vocab_l, w.rank * vocab_l,
                            mut ids, mut gaps, BlCuda.stream_handle()) == 0
     HeadResult { ids: ids, gaps: gaps }
@@ -938,5 +943,13 @@ pub fn mtp_step_greedy(
     // 4. Final MTP residual + norm -> buf.mtp_h
     assert BlCuda.rmsnorm(buf.update, buf.mtp_res, mtp.norm, NORM_EPS, m, H, buf.mtp_h) == 0
 
+    if w.proposal_index != 0 && m == 1 {
+        // Reuse scratch that is idle between target steps. Scores kept by
+        // propose() use the original FP8 rows. Missing a useful candidate
+        // here only affects speculation, as target verification is exhaustive.
+        assert BlCuda.propose(buf.mtp_h, w.lm_head, w.lm_head_sc, w.proposal_index,
+                              buf.gdp_qkv, buf.logits) == 0
+        return rank_head(w, buf, m)
+    }
     score_head(w, buf, buf.mtp_h, m)
 }

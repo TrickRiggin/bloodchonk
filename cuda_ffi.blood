@@ -4,6 +4,11 @@ namespace bloodchonk
 // Blood owns all GPU device pointers as opaque u64 handles — zero std.Unsafe required.
 
 pub extern service BlCuda {
+    // TP4 draft ranking only. Target argmax always uses linear_f32.
+    fn proposal_bytes(rows: i32, cols: i32) -> u64 = "bc_proposal_bytes"
+    fn build_proposals(w: u64, scales: u64, index: u64) -> i32 = "bc_build_proposals"
+    fn propose(x: u64, w: u64, scales: u64, index: u64, scratch: u64, logits: u64) -> i32 = "bc_propose"
+
     // Lifecycle & timing
     fn init(device_id: i32) -> i32 = "bc_init"
     fn stream_handle() -> u64 = "bc_stream_handle"

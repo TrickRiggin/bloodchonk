@@ -129,6 +129,7 @@ pub struct ModelWeights {
     pub final_norm: u64
     pub lm_head: u64
     pub lm_head_sc: u64
+    pub proposal_index: u64
     pub blocks: Vec<BlockWeights>
     pub mtp: MtpWeights
     pub allocs: Vec<u64>
@@ -379,6 +380,21 @@ pub fn load_rank_weights(
     let lm_sc: u64 = 0
     let lm_head = load_linear_tensor(mm, map, "lm_head", vocab_l, H, dense_fp8, mut allocs, mut total_bytes, mut lm_sc)?
 
+    // One sign bit per FP8 head element plus the row L1 factor. This
+    // auxiliary index only ranks speculative candidates, never target IDs.
+    let proposal_index: u64 = 0
+    if load_mtp && dense_fp8 && tp_size == 4 {
+        let bytes = BlCuda.proposal_bytes(vocab_l, H)
+        if bytes == 0 { fail LoadError { msg: "unexpected TP4 proposal shape" } }
+        proposal_index = BlCuda.alloc(bytes)
+        if proposal_index == 0 { fail LoadError { msg: "OOM building draft proposal index" } }
+        allocs.push(proposal_index)
+        total_bytes += bytes
+        if BlCuda.build_proposals(lm_head, lm_sc, proposal_index) != 0 {
+            fail LoadError { msg: "draft proposal index build failed" }
+        }
+    }
+
     let plan = build_block_plan()
     let blocks: Vec<BlockWeights> = []
     for spec in plan {
@@ -544,6 +560,7 @@ pub fn load_rank_weights(
         final_norm: fnorm,
         lm_head: lm_head,
         lm_head_sc: lm_sc,
+        proposal_index: proposal_index,
         blocks: blocks,
         mtp: mtp,
         allocs: allocs,

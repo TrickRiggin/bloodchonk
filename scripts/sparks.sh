@@ -64,6 +64,7 @@ export PATH="\$HOME/.blood/bin:/usr/local/cuda/bin:\$PATH"
 export LD_LIBRARY_PATH="\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}"
 cd ~/bloodchonk
 $TEST_PYTHON tests/test_kernels.py
+$TEST_PYTHON tests/test_draft.py
 EOF
     ;;
   build-blood)
