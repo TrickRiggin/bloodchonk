@@ -11,7 +11,7 @@ pub extern service BlFabric {
     fn begin_shortcut(slot: u64, m: i32, stream: u64) -> i32 = "bc_fabric_begin_shortcut"
     fn finish_shortcut(gate: u64, latent: u64, rows: i32) -> i32 = "bc_fabric_finish_shortcut"
     fn gather_indices(ids: u64, valid: u64, m: i32, topk: i32, pos0: i32, stream: u64) -> i32 = "bc_fabric_gather_indices"
-    fn reduce_rows(a: u64, b: u64, m: i32, stream: u64) -> i32 = "bc_fabric_reduce_rows"
+    fn reduce_rows(a: u64, cols: i32, m: i32, stream: u64) -> i32 = "bc_fabric_reduce_rows"
     fn rows_slot(m: i32) -> u64 = "bc_fabric_rows_slot"
     fn prepare_rows(slot: u64, m: i32, stream: u64) -> i32 = "bc_fabric_prepare_rows"
     fn gather_rows(slot: u64, m: i32, stream: u64) -> u64 = "bc_fabric_gather_rows"

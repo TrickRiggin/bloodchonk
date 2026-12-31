@@ -50,7 +50,7 @@ def run(rank, master, port):
         "sync": [], "fabric_barrier": [],
         "fabric_gather_indices": [u, u, i, i, i, u],
         "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
-        "fabric_finish_shortcut": [u, u, i], "fabric_reduce_rows": [u, u, i, u],
+        "fabric_finish_shortcut": [u, u, i], "fabric_reduce_rows": [u, i, i, u],
         "fabric_rows_slot": [i], "fabric_prepare_rows": [u, i, u], "fabric_gather_rows": [u, i, u],
     }.items():
         fn = getattr(lib, "bc_" + name)
@@ -168,9 +168,10 @@ def run(rank, master, port):
             ptrs.append(ptr)
             gold.append(repeat(data[k][1], n))
             ok(lib.bc_upload_u8, ptr, repeat(data[k][0], n), n*2)
-        if not pair:
-            ok(lib.bc_fabric_begin_bf16, ptrs[0], m*5632, st)
-        ok(lib.bc_fabric_reduce_rows, ptrs[0], ptrs[1] if pair else 0, m, st)
+        for k in reversed(range(len(ptrs))):
+            ptr, cols = ptrs[k], (5632, 1536)[k]
+            ok(lib.bc_fabric_begin_bf16, ptr, m*cols, st)
+            ok(lib.bc_fabric_reduce_rows, ptr, cols, m, st)
         ok(lib.bc_sync)
         for k, ptr in enumerate(ptrs):
             chunk = len(gold[k])//4
@@ -215,7 +216,7 @@ def run(rank, master, port):
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {len(row_cases)} residual row exchanges")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions")
 
 
 if __name__ == "__main__":
