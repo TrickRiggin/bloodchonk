@@ -149,6 +149,10 @@ EOF
         if [[ -z "${6:-}" ]]; then echo "Specify histories before overflow MiB" >&2; exit 2; fi
         launch_args+=("$7")
       fi
+      if [[ -n "${8:-}" ]]; then
+        if [[ -z "${7:-}" ]]; then echo "Specify overflow MiB before idle delay" >&2; exit 2; fi
+        launch_args+=("$8")
+      fi
       printf -v args '%q ' "${launch_args[@]}"
       printf -v remote_cmd '%q' "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && exec ./bloodchonk_bin serve \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $args"
       ssh -n -o BatchMode=yes "$h" "mkdir -p ~/model-lab-data/logs || exit 1
@@ -180,6 +184,7 @@ EOF
     ;;
   *)
     echo "Usage: $0 {sync|build-willow|test-kernels|build-blood|build|fabric-test|test-reductions|bench|prefill|state-test|replay|serve|stop-serve}"
+    echo "serve [HTTP_PORT] [fp8|bf16] [MTP] [CONTEXT] [FABRIC_PORT] [HISTORIES] [OVERFLOW_MIB] [IDLE_MS]"
     exit 2
     ;;
 esac

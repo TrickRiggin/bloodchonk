@@ -8,6 +8,7 @@ namespace bloodchonk
 
 priv const CMD_STOP: i32 = 0
 priv const CMD_RUN: i32 = 1
+priv const CMD_PREPARE: i32 = 2
 
 priv struct ChatReq {
     pub model: str
@@ -119,14 +120,30 @@ pub fn lockstep_prefill(
 ) -> i32 needs { BlCuda, BlFabric } {
     let n = prompt.len().to_i32()
     let seed_tok: i32 = 0
-    let h_row_bytes = H.to_u64() * 2
-    let prev_last_h = d_h_anchor
-    let start_pos = prefix_cache_restore(mut cache, st, prompt, prev_last_h, mut seed_tok)
+    let start_pos = prefix_cache_restore(mut cache, st, prompt, d_h_anchor, mut seed_tok)
     out_hit_toks = start_pos
     if start_pos == n {
         if seed_tok >= 0 { return seed_tok }
         return greedy_head(w, b1, d_h_anchor, 1)[0]
     }
+    let .Some(token) = append_prefill(w, st, mut cache, b1, b_pf, plan, prompt, 0,
+                                      use_mtp, d_h_anchor, []) else { assert false; return -1 }
+    token
+}
+
+// The input starts at base. Normal requests include the full prompt.
+// Once a reply is being prepared, each broadcast carries only new IDs.
+// Do not compute logits until a request actually needs a seed.
+priv fn append_prefill(
+    w: ModelWeights, st: KvState, mut cache: PrefixCache, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>,
+    prompt: Vec<i64>, base: i32, use_mtp: bool, prev_last_h: u64,
+    jobs: Vec<std.sync.Atomic<u64>>
+) -> Option<i32> needs { BlCuda, BlFabric } {
+    let h_row_bytes = H.to_u64() * 2
+    let seed_tok: i32 = -1
+    let n = base + prompt.len().to_i32()
+    let start_pos = cache.tokens.len().to_i32()
+    assert base <= start_pos && start_pos < n
     let pos: i32 = start_pos
     let user_end = if n > 0 && prompt[prompt.len() - 1] == INST_END { n } else { 0 }
 
@@ -139,13 +156,14 @@ pub fn lockstep_prefill(
         let clen: i32 = if rem > room { room } else { rem }
         let tail = n % PREFILL_BASE
         if tail > 0 && tail <= 8 && pos < n - tail && pos + clen == n { clen -= tail }
-        let chunk = prompt[pos.to_u64()..(pos + clen).to_u64()].to_vec()
-        let is_last = (pos + clen >= n)
+        let chunk = prompt[(pos - base).to_u64()..(pos - base + clen).to_u64()].to_vec()
+        let is_last = jobs.is_empty() && pos + clen >= n
         // A 1..8 token suffix of a wide cold chunk needs the same MMA reductions.
         let wide_tail = clen <= 8 && pos % PREFILL_BASE > 8
         if wide_tail { assert BlCuda.prefill_wide(1) == 0 }
         let cuts = internal_cuts(mut cache, chunk, pos, user_end)
-        let out = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, is_last, cuts)
+        let .Some(out) = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, is_last, cuts, jobs)
+            else { return .None }
 
         let last_h_ptr = b_pf.final_h + (clen - 1).to_u64() * h_row_bytes
         if use_mtp && w.mtp.loaded {
@@ -182,7 +200,7 @@ pub fn lockstep_prefill(
             seed_tok = out[0]
         }
     }
-    seed_tok
+    .Some(seed_tok)
 }
 
 // Request-local prompt lookup. The list for each token links to earlier
@@ -520,9 +538,69 @@ priv fn emit_tok_rank0(
     }
 }
 
+// After a quiet interval, prefill the visible reply in the single rewind
+// workspace. Re-tokenize the text as an assistant message. Decode rows
+// include private reasoning and can use different arithmetic, so never
+// promote them as if they were prompt rows. Keep the original for retries.
+priv fn prepare_reply(
+    w: ModelWeights, states: Vec<KvState>, mut caches: Vec<PrefixCache>,
+    mut pool: PrefixOverflow, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>,
+    prompt: Vec<i64>, use_mtp: bool, d_h_anchor: u64, bank: u64, mut pending: u64,
+    outstanding: Vec<std.sync.Atomic<u64>>
+) -> bool needs { BlCuda, BlFabric } {
+    let work = states.len() - 1
+    assert bank < work && (pending == 0 || pending == bank + 1)
+    if pending == 0 {
+        let hit = caches[bank].tokens.len().to_i32()
+        assert usable_checkpoint(hit, hit + prompt.len().to_i32())
+        fork_prefix(mut caches, states, bank, work, hit, mut pool)
+        restore_checkpoint(caches[work], states[work], 0, d_h_anchor)
+    }
+    let start = caches[work].tokens.len().to_i32()
+    // A partial tile writes only suffix KV and the live recurrent
+    // state. No saved row moves until the entire tile succeeds.
+    assert caches[work].max_ckpts == 1 && prompt.len() <= PREFILL_BASE.to_u64()
+    let result = append_prefill(w, states[work], mut caches[work], b1, b_pf, plan, prompt, start,
+                                use_mtp, d_h_anchor, outstanding)
+    if result.is_none() {
+        if pending > 0 { restore_checkpoint(caches[work], states[work], 0, d_h_anchor) }
+        else { prefix_cache_clear(mut caches[work]) }
+        return false
+    }
+    pending = bank + 1
+    true
+}
+
+// Trust only the tokens actually sent back by the client. The next prompt
+// consumes the candidate or releases the rewind workspace unchanged.
+priv fn use_reply(
+    mut caches: Vec<PrefixCache>, states: Vec<KvState>, mut pool: PrefixOverflow,
+    prompt: Vec<i64>, d_h_anchor: u64, mut pending: u64
+) -> i32 needs { BlCuda, BlFabric } {
+    if pending == 0 { return 0 }
+    let bank = pending - 1
+    pending = 0
+    let work = states.len() - 1
+    let n = caches[work].tokens.len()
+    let reused = 0i32
+    if prefix_match(caches[work], prompt).to_u64() == n {
+        let seed = caches[work].seed_by_slot[0]
+        reused = (n - caches[bank].tokens.len()).to_i32()
+        forget_window(mut pool, bank)
+        resident_rows(states[bank], states[work], n, false, false)
+        if n > states[bank].max_ctx.to_u64() { pool.workspace = bank + 1 }
+        caches[bank].tokens = caches[work].tokens.clone()
+        caches[bank].has_marker = false
+        caches[bank].retry_draft = []
+        prefix_cache_save(mut caches[bank], states[work], d_h_anchor, n.to_i32(), seed)
+    }
+    prefix_cache_clear(mut caches[work])
+    reused
+}
+
 pub fn cmd_serve(
     pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, fabric_port: i32,
-    http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32, histories: u64, overflow_mib: u64
+    http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32, histories: u64, overflow_mib: u64, idle_ns: u64
 ) -> u8
     needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, BlCuda, BlFabric }
     fails { std.sys.IoError, LoadError }
@@ -561,10 +639,13 @@ pub fn cmd_serve(
     let d_h_anchor = BlCuda.alloc(H.to_u64() * 2)
     assert d_h_anchor != 0
 
+    let outstanding: Vec<std.sync.Atomic<u64>> = [std.sync.Atomic.new(0u64)]
+    let pending = 0u64
     let req_seq: u64 = 0
     if rank == 0 {
+        let idle_ms = idle_ns / 1000000
         let vgib = w.total_vram_bytes.to_f64() / (1024.0 * 1024.0 * 1024.0)
-        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp=$use_mtp ctx=$max_ctx chunk=$PREFILL_CHUNK pfx_banks=$histories pfx_ckpts=$PREFIX_MAX_CKPTS overflow_mib=$overflow_mib ${vgib}GiB/Spark in ${load_s}s)\n")?
+        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp=$use_mtp ctx=$max_ctx chunk=$PREFILL_CHUNK pfx_banks=$histories pfx_ckpts=$PREFIX_MAX_CKPTS overflow_mib=$overflow_mib idle_ms=$idle_ms ${vgib}GiB/Spark in ${load_s}s)\n")?
         std.sys.Stdio.write_out("Listening on http://$http_host:$http_port/v1/chat/completions\n")?
 
         let addr = std.sys.SocketAddr.parse_ip(http_host, http_port) catch {
@@ -575,14 +656,62 @@ pub fn cmd_serve(
         defer { std.sys.Net.close_quiet(move listener) }
         let jobs = std.sync.Channel.new<HttpJob>(0)
         defer { std.sync.Channel.close_drain(move jobs) { move job => close_http_job(move job) } }
-        let outstanding = std.sync.Atomic.new(0u64)
         let progress = std.sync.Atomic.new(0u64)
         scope {
-            let io = fork { receive_http(listener, jobs, outstanding, progress)? }
+            let io = fork { receive_http(listener, jobs, outstanding[0], progress)? }
+            let reply = ""
+            let source = 0u64
             loop {
-                let job = jobs.recv() catch { _ => break }
+                let job = if reply.is_empty() {
+                    jobs.recv() catch { _ => break }
+                } else {
+                    let text = reply
+                    reply = ""
+                    match jobs.recv_timeout(idle_ns) {
+                        .Ok(job) => move job
+                        .Err(.Closed) => break
+                        .Err(.Timeout) => {
+                            let suffix: Vec<i64> = []
+                            encode_plain_text(tok, text, mut suffix)
+                            suffix.push(EOS_TOKEN)
+                            let base = caches[source].tokens.len()
+                            let end = base + suffix.len()
+                            if end >= max_ctx.to_u64() || !usable_checkpoint(base.to_i32(), end.to_i32()) { continue }
+                            let begin = BlCuda.timer_ns()
+                            let pos = base
+                            while pos < end && outstanding[0].load(.Relaxed) == 0 {
+                                // Yield to waiting requests. Prepare only
+                                // checkpoints valid for a longer, cold prompt.
+                                let n = pos + PREFILL_BASE.to_u64()
+                                if n > end { n = end }
+                                if !usable_checkpoint(n.to_i32(), max_ctx) {
+                                    n -= n % PREFILL_BASE.to_u64()
+                                }
+                                if n <= pos { break }
+                                let prompt = suffix[(pos - base)..(n - base)].to_vec()
+                                let length = prompt.len().to_i32()
+                                let hdr: Vec<i32> = [CMD_PREPARE, length, source.to_i32(), if use_mtp { 1 } else { 0 }]
+                                assert BlFabric.bcast_i32(mut hdr, 4, 0) == 0
+                                let packed: Vec<i32> = []
+                                for id in prompt { packed.push(id.to_i32()) }
+                                assert BlFabric.bcast_i32(mut packed, length.to_i64(), 0) == 0
+                                if !prepare_reply(w, states, mut caches, mut pool, b1, b_pf, plan,
+                                                  prompt, use_mtp, d_h_anchor, source, mut pending, outstanding) {
+                                    break
+                                }
+                                pos = n
+                            }
+                            let rows = pos - base
+                            let ms = (BlCuda.timer_ns() - begin).to_f64() / 1000000.0
+                            std.sys.Stdio.write_out("[prepare] after=$req_seq rows=$rows time_ms=$ms\n") catch {
+                                e => { std.sync.Channel.close(jobs); std.tasks.Task.cancel(move io); fail e }
+                            }
+                            continue
+                        }
+                    }
+                }
                 let HttpJob { fd: client, body } = move job
-                defer { let _ = outstanding.fetch_sub(1, .Relaxed) }
+                defer { let _ = outstanding[0].fetch_sub(1, .Relaxed) }
                 let .Some(creq) = parse_chat_body(body) else {
                     send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"invalid chat request\"}}")
                     std.sys.Net.close_quiet(move client)
@@ -615,6 +744,7 @@ pub fn cmd_serve(
 
                 let tr0 = BlCuda.timer_ns()
                 let stats = new_stats()
+                let ahead = use_reply(mut caches, states, mut pool, prompt, d_h_anchor, mut pending)
                 let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool, mut stats.prior)
                 let prefix = if creq.stream { sse_prefix(req_id, creq.model, created) } else { "" }
                 let nodelay = creq.stream && stream_nodelay(client)
@@ -687,7 +817,11 @@ pub fn cmd_serve(
                 }
                 let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
                 std.sys.Net.close_quiet(move client)
-                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()} prior=${stats.prior_rounds}/${stats.prior_accepted} checkpoints=${caches[bank].ckpt_pos.len()}/${caches[bank].max_ckpts} compact_bytes=${pool.used} lent_bytes=${pool.capacity - pool.budget}\n") catch {
+                if idle_ns > 0 && bank < histories && hit_eos && !all_cont.is_empty() && prompt[prompt.len() - 1] == INST_END {
+                    reply = all_cont
+                    source = bank
+                }
+                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()} prior=${stats.prior_rounds}/${stats.prior_accepted} ahead=$ahead checkpoints=${caches[bank].ckpt_pos.len()}/${caches[bank].max_ckpts} compact_bytes=${pool.used} lent_bytes=${pool.capacity - pool.budget}\n") catch {
                     e => { std.sync.Channel.close(jobs); std.tasks.Task.cancel(move io); fail e }
                 }
             }
@@ -710,6 +844,12 @@ pub fn cmd_serve(
             let prompt: Vec<i64> = []
             for t in p32 { prompt.push(t.to_i64()) }
 
+            if hdr[0] == CMD_PREPARE {
+                let _ = prepare_reply(w, states, mut caches, mut pool, b1, b_pf, plan,
+                                      prompt, do_mtp, d_h_anchor, max_gen.to_u64(), mut pending, outstanding)
+                continue
+            }
+            let _ = use_reply(mut caches, states, mut pool, prompt, d_h_anchor, mut pending)
             req_seq += 1
             let stats = new_stats()
             let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool, mut stats.prior)

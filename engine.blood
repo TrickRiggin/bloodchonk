@@ -565,8 +565,8 @@ pub fn prefix_match(c: PrefixCache, prompt: Vec<i64>) -> i32 {
 // Preserve a sibling prompt on an edit. The active GDP rolling state has
 // already advanced into its answer, so clone a saved boundary, never that state.
 // Only the matching causal KV rows are live. MTP rows lag by one token.
-priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
-                    src: u64, dst: u64, hit: i32, prompt: Vec<i64>,
+pub fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
+                    src: u64, dst: u64, hit: i32,
                     mut pool: PrefixOverflow) needs { BlCuda, BlFabric } {
     let count = hit.to_u64()
     let j: u64 = 0
@@ -618,7 +618,8 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     banks[dst].user_start = 0
     banks[dst].has_marker = false
     banks[dst].retry_draft = []
-    banks[dst].tokens = prompt[0..count].to_vec()
+    let prefix = banks[src].tokens[0..count].to_vec()
+    banks[dst].tokens = prefix
     banks[dst].ckpt_pos = [hit]
     banks[dst].ckpt_slot = [0]
     banks[dst].seed_by_slot[0] = seed
@@ -732,7 +733,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         banks[best].last_use = seq
         let dst = histories
         if banks[dst].tokens.len() != prompt.len() || prefix_match(banks[dst], prompt) != hit {
-            fork_prefix(mut banks, states, best, dst, hit, prompt, mut pool)
+            fork_prefix(mut banks, states, best, dst, hit, mut pool)
         }
         return dst
     }
@@ -746,7 +747,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         // until park_state runs. Reclaim the destination's free slots
         // before placing that window, never between the fork and the park.
         reclaim_slots(mut pool, mut banks[dst], dst)
-        fork_prefix(mut banks, states, best, dst, hit, prompt, mut pool)
+        fork_prefix(mut banks, states, best, dst, hit, mut pool)
         // Reusing an ancestor is a cache access too. Retain it across
         // sibling edits, including the checkpoints before their fork.
         banks[best].last_use = seq
@@ -802,18 +803,22 @@ pub fn prefix_cache_restore(
     if c.user_start > best_pos { c.user_start = 0 }
     let best_slot = c.ckpt_slot[c.ckpt_slot.len() - 1]
     let su = best_slot.to_u64()
+    cached_seed = c.seed_by_slot[su]
+    restore_checkpoint(c, st, su, d_prev_last_h)
+    best_pos
+}
+
+pub fn restore_checkpoint(c: PrefixCache, st: KvState, su: u64, d_prev_last_h: u64) needs { BlCuda } {
     let ng = N_GDP.to_u64()
     let cb = c.conv_bytes_layer
     let sb = c.ssm_bytes_layer
     let saved = checkpoint_at(c, su, 0)
-    cached_seed = c.seed_by_slot[su]
     assert BlCuda.copy_d2d(st.gdp_conv[0], saved.conv, ng * cb) == 0
     assert BlCuda.copy_d2d(st.gdp_ssm[0], saved.ssm, ng * sb) == 0
     if d_prev_last_h != 0 {
         let hb = H.to_u64() * 2
         assert BlCuda.copy_d2d(d_prev_last_h, saved.hidden, hb) == 0
     }
-    best_pos
 }
 
 // The initial [THINK] marker is hidden by the API. On an identical retry
@@ -849,7 +854,9 @@ pub fn forward_step_greedy(
     w: ModelWeights, st: KvState, buf: WorkBufs, plan: Vec<BlockSpec>,
     tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool
 ) -> Vec<i32> needs { BlCuda, BlFabric } {
-    forward_chunk(w, st, buf, plan, tokens, pos0, compute_all_logits, save_gdp_snap, true, [])
+    let .Some(ids) = forward_chunk(w, st, buf, plan, tokens, pos0, compute_all_logits,
+                                   save_gdp_snap, true, [], []) else { assert false; return [] }
+    ids
 }
 
 // A broad prefill exchanges quarters. A small FP8 decode exchanges
@@ -920,8 +927,8 @@ priv fn project_rows(x: u64, w: u64, scale: u64, y: u64, cols: i32, begin: i32, 
 pub fn forward_chunk(
     w: ModelWeights, st: KvState, buf: WorkBufs, plan: Vec<BlockSpec>,
     tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool,
-    score: bool, cuts: Vec<PrefixCut>
-) -> Vec<i32> needs { BlCuda, BlFabric } {
+    score: bool, cuts: Vec<PrefixCut>, jobs: Vec<std.sync.Atomic<u64>>
+) -> Option<Vec<i32>> needs { BlCuda, BlFabric } {
     let m = tokens.len().to_i32()
     assert m > 0 && m <= buf.max_m && pos0 >= 0 && pos0 + m <= st.max_ctx
     let stream = BlCuda.stream_handle()
@@ -1272,16 +1279,28 @@ pub fn forward_chunk(
             assert BlCuda.wide_transition(streams, buf.update, extra, write, ret, MAX_FORGET,
                 w.wide_readout_logit, w.final_norm, dst, 0, 0, 0, NORM_EPS, local_m, H) == 0
         }
+        // Idle prefill can yield after a group of complete blocks. Finish
+        // both halves of any row exchange before reusing either send slot.
+        let check_job = !jobs.is_empty() && (next % 4 == 0 || last)
         if by_rows {
-            if !last && (plan[next].ffn_kind == FFN_MOE || overlap_qkv) {
+            if !last && !check_job && (plan[next].ffn_kind == FFN_MOE || overlap_qkv) {
                 // Start the next block's shortcut and local projection
                 // while the normalized attention inputs are gathered.
                 assert BlFabric.prepare_rows(dst, exchanged, stream) == 0
                 pending_input = dst
             } else { gather_transition(dst, target, exchanged, stream) }
         }
+        if check_job {
+            assert !score && cuts.is_empty() && pending_input == 0
+            let stop: Vec<i32> = [if jobs[0].load(.Relaxed) > 0 { 1i32 } else { 0i32 }]
+            assert BlCuda.sync() == 0
+            assert BlFabric.bcast_i32(mut stop, 1, 0) == 0
+            if stop[0] != 0 {
+                assert BlCuda.prefill_wide(0) == 0
+                return .None
+            }
+        }
     }
-
     for cut in cuts {
         let row = buf.final_h + (cut.end_row - 1).to_u64() * H.to_u64() * 2
         assert BlCuda.copy_d2d(cut.hidden, row, H.to_u64() * 2) == 0
@@ -1289,7 +1308,7 @@ pub fn forward_chunk(
     // Intermediate chunks do not emit logits. Restore their hidden row
     // and run the head once only if a later prompt ends exactly there.
     assert BlCuda.prefill_wide(0) == 0
-    if !score { return [] }
+    if !score { return .Some([]) }
     // For prefill chunks we only need the last token's logits; for decode / spec verify we compute all m!
     let lm_m: i32 = if compute_all_logits { m } else { 1 }
     let lm_in: u64 = if compute_all_logits {
@@ -1298,7 +1317,7 @@ pub fn forward_chunk(
         buf.final_h + ((m - 1).to_u64() * H.to_u64() * 2)
     }
 
-    greedy_head(w, buf, lm_in, lm_m)
+    .Some(greedy_head(w, buf, lm_in, lm_m))
 }
 
 pub fn greedy_head(w: ModelWeights, buf: WorkBufs, lm_in: u64, lm_m: i32) -> Vec<i32> needs { BlCuda, BlFabric } {

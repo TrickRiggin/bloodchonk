@@ -51,11 +51,13 @@ set -o pipefail
 4. Start the server from the controller. The wrapper launches all four ranks asynchronously. Allow time for weight loading, then check the endpoint on rank 0.
 
 ```bash
-# serve HTTP_PORT DENSE_FORMAT MTP CONTEXT FABRIC_PORT HISTORIES OVERFLOW_MIB
+# serve HTTP_PORT DENSE_FORMAT MTP CONTEXT FABRIC_PORT HISTORIES OVERFLOW_MIB [IDLE_MS]
 ./scripts/sparks.sh serve 8888 fp8 1 131072 29557 8 4096
 ```
 
-This example keeps eight active histories and reserves another 4,096 MiB **per Spark** for older conversations. Under pressure the pool can borrow up to 7,230.5 MiB from those eight histories, leaving fewer checkpoints for deep edits. Omit the last argument or use `0` to disable compact storage and loans. The [cache guide](docs/cache.md) shows how many older chats fit and what happens on an edit. The server reports both settings when it is ready.
+This example keeps eight active histories and reserves another 4,096 MiB **per Spark** for older conversations. Under pressure the pool can borrow up to 7,230.5 MiB from those eight histories, leaving fewer checkpoints for deep edits. Use `0` for `OVERFLOW_MIB` to disable compact storage and loans. The [cache guide](docs/cache.md) shows how many older chats fit and what happens on an edit. The server reports these settings when it is ready.
+
+For chat clients that return the last visible answer, append `200` after the compact memory budget to [prepare the next turn](BENCHMARKS.md#preparing-a-reply-during-a-pause) after a 200 ms pause. This uses additional GPU time and can slightly delay an intervening request. Omit the delay or use `0` to keep preparation off.
 
 ```bash
 ssh willow 'curl -fsS http://127.0.0.1:8888/health'

@@ -43,6 +43,40 @@ The long multilingual sample exercises costly tokenization. Ordinary English sav
 
 Run `python3 tests/serve_bench.py --message-reuse --reasoning-effort low` against a fresh 131,072-position server. Save the JSON lines and add `--reference` with that file on the second run. The timing covers HTTP and tokenization as well as model work. The test checks identical retries and equivalence across builds. It does not grade the content of the answers.
 
+### Preparing a reply during a pause
+
+After a response, chat clients usually return the visible assistant message with their next question. The optional final `serve` parameter sets an idle delay in milliseconds. With a positive delay the server can process that message in its rewind workspace. It starts only after a complete user turn, normal end of generation and a quiet interval. The default is **0**, which disables this extra GPU work.
+
+The server retokenizes the visible reply, adds the end marker and runs ordinary prefill on those IDs. It excludes hidden reasoning. Generated rows use different arithmetic and cannot serve as prompt checkpoints. Work advances in batches of at most 1,024 rows. A waiting request can interrupt it after a group of four model blocks. The server discards an incomplete batch and can still use the last complete one. The next request must supply the same token prefix before that state can be committed. A mismatch discards the candidate. No reply is served from it.
+
+We compared a 200 ms delay with preparation off. In one streaming run, all 42 responses matched. Across five follow-ups after a pause, median first text fell from **277.39 to 103.68 ms** and the first visible answer from **422.42 to 255.31 ms**. Two requests deliberately sent during preparation took an extra 9.3 and 4.3 ms to first text. The earlier version that finished the current batch before yielding added 109.8 and 15.0 ms.
+
+A separate [nonstreaming test](tests/test_preparation.py) used low reasoning effort and compared the complete responses, including two replies longer than 1,024 visible tokens. All 33 completions matched. These are individual follow-ups, timed through the end of the reply. They exclude the wait between turns.
+
+| Follow-up | Prompt tokens | Reused tokens, off → on | Finished in ms, off → on |
+| --- | ---: | ---: | ---: |
+| After a pause | 927 | 481 → 914 | 500.1 → 298.1 |
+| Edited assistant reply | 425 | 229 → 229 | 416.0 → 410.7 |
+| Sent immediately | 855 | 445 → 445 | 489.9 → 495.6 |
+| Arrived during preparation | 855 | 445 → 445 | 501.6 → 508.6 |
+| Another chat intervened | 325 | 180 → 180 | 338.1 → 354.2 |
+| Prompt over 32K | 33,514 | 33,212 → 33,501 | 486.2 → 321.0 |
+| Two complete batches | 3,231 | 1,633 → 3,218 | 859.6 → 295.1 |
+| One batch before interruption | 3,375 | 1,705 → 2,729 | 905.2 → 582.3 |
+
+The fully prepared long reply took 770 ms of background work to save about 565 ms on the next response. Preparation can help interactive clients that send the answer back. It wastes work if the session ends, changes chats or sends a different message. An immediate request can be a little slower if it interrupts that work. Server logs show `[prepare]` with completed rows and elapsed time, then `ahead` on the request that reused them.
+
+To repeat on a dedicated endpoint, start a fresh server for each pass. Forward rank 0's port to the client, then capture the reference and compare it to the second pass.
+
+```bash
+# First serve with 8888 fp8 1 131072 29557 8 4096
+python3 tests/test_preparation.py --large-replies > /tmp/replies-off.jsonl
+
+# Then serve with 8888 fp8 1 131072 29557 8 4096 200
+python3 tests/test_preparation.py --large-replies --idle-ms 200 \
+  --reference /tmp/replies-off.jsonl > /tmp/replies-on.jsonl
+```
+
 ### Eight active chats
 
 A second workload opens eight distinct 156-order sheets, then revisits them in the same order with eight **new** questions. Seven conversations intervene between the first and second requests on each sheet. It ran once per build. All 16 requested codes were different, all were correct, and every streamed text sequence matched.
