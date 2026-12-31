@@ -25,13 +25,13 @@ def fixtures():
         yield f"random {group}", text
 
 
-def encode(binary, tokenizer, text, command="tokenize"):
+def encode(binary, tokenizer, text, command="tokenize", prior=()):
     exe = binary.resolve()
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = os.pathsep.join(
         [str(exe.parent / "cuda" / "build"), os.environ.get("LD_LIBRARY_PATH", "")]
     )
-    raw = subprocess.check_output([exe, command, tokenizer, text], env=env)
+    raw = subprocess.check_output([exe, command, tokenizer, text, *prior], env=env)
     first, rest = raw.split(b"\n", 1)
     assert first.startswith(b"IDS=") and rest.startswith(b"DECODE=")
     return [int(token) for token in first[4:].split(b",")]
@@ -61,6 +61,38 @@ def check_settings(binary, tokenizer):
     print("PASS 8 chat templates with and without model settings")
 
 
+def check_reuse(binary, tokenizer):
+    # New settings and roles must still change the template. Identical
+    # bytes inside a longer request are not necessarily an entire body.
+    def request(rows, effort=None):
+        messages = [dict(role=role, content=text) for role, text in rows]
+        return json.dumps(dict(messages=messages, reasoning_effort=effort))
+
+    system = ("Read 1900-0023\t Aà 🐦 水道\n" * 127) + "[INST]"
+    details = "xyzß\r\n👩🏽‍🔧 京都東京" * 110
+    rows = [("system", system), ("user", details), ("assistant", "A"), ("user", "12345")]
+    same = request(rows)
+    prior = [request([("system", "Other instructions"), ("user", details)]),
+             request(rows[:-1] + [("user", "123456")]), same]
+    cases = [same, request(rows + [("assistant", "B"), ("user", "Next")]),
+             request(rows[:2]), request(rows[1:]), request([("user", details)]),
+             request([("system", system), ("assistant", details)]),
+             request([("user", ""), ("assistant", ""), ("user", "  ")]),
+             request([("user", system), ("user", details)]),
+             request([("user", "A\0B")]), request([("user", "A\0C")])]
+    cases += [request(rows, value) for value in ("low", "high", "max")]
+    cases += [request(rows[:1] + [("user", body)]) for body in
+              (details + "!", details[:-1], details[:-1]+"都", "", "xyz", "   ")]
+    ids = 0
+    for case in cases:
+        expected = encode(binary, tokenizer, case, "tokenize-chat")
+        current = encode(binary, tokenizer, case, "tokenize-chat", prior)
+        assert expected == current, (len(expected), len(current))
+        ids += len(expected)
+        prior.append(case)
+    print(f"PASS {len(cases)} cached templates, {ids} matching IDs")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -77,6 +109,7 @@ def main():
         print(f"{label} {len(ids)} IDs", flush=True)
         total += len(ids)
     check_settings(args.candidate, args.tokenizer)
+    check_reuse(args.candidate, args.tokenizer)
     print(f"PASS {total} matching token IDs")
 
 

@@ -28,6 +28,21 @@ All engine comparisons omit `reasoning_effort`. A separate test asked four short
 
 The explicit prompts matched Mistral’s tokenizer (`mistral-common` 1.13.1) for six single-turn, multi-turn and Unicode fixtures at all three settings. The six omitted-field fixtures kept the original template. The [tokenizer tests](tests/test_tokenizer.py) include fixed token IDs. The [HTTP tests](tests/test_serving.py) check repeated and changed settings as well as invalid values.
 
+### Reusing unchanged messages
+
+Before reading a message through Tekken again, the server can reuse the active histories' token IDs at the same template offset. Both ends must be special-token boundaries and the entire decoded byte sequence must match. No second copy of the message text is retained. A different template, effort setting or earlier message can still invalidate the model state. The model cache always compares the resulting prompt IDs separately.
+
+Here are median milliseconds from sending a streaming request to receiving the first text. Each input contained 4,200 copies of a short line, with eight retries followed by eight different questions. The A/B builds shared the same GPU code, eight histories and a 4,096 MiB compact pool per rank. The change also switched the tokenizer to its ranked merge tree for pieces of eight or more bytes.
+
+| Input | Prompt tokens | Retry before | Retry after | Changed question before | Changed question after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| English work notes | 100,846 | 8.16 | 7.35 | 114.20 | 113.47 |
+| Mixed scripts, emoji and combining marks | 121,846 | 43.21 | 12.36 | 200.77 | 171.52 |
+
+The long multilingual sample exercises costly tokenization. Ordinary English saved less than a millisecond on a retry. All 34 streamed results matched in finish reason, pieces and digest. Every retry reused the entire prompt and every edit read eight new tokens. A separate [tokenizer check](tests/test_tokenizer.py) matched fresh tokenization for 47,255 IDs across 19 cached templates. It also compared 39,993 plain IDs against the original tokenizer.
+
+Run `python3 tests/serve_bench.py --message-reuse --reasoning-effort low` against a fresh 131,072-position server. Save the JSON lines and add `--reference` with that file on the second run. The timing covers HTTP and tokenization as well as model work. The test checks identical retries and equivalence across builds. It does not grade the content of the answers.
+
 ### Eight active chats
 
 A second workload opens eight distinct 156-order sheets, then revisits them in the same order with eight **new** questions. Seven conversations intervene between the first and second requests on each sheet. It ran once per build. All 16 requested codes were different, all were correct, and every streamed text sequence matched.

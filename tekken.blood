@@ -384,7 +384,7 @@ priv fn encode_piece_bpe(tok: TekkenTokenizer, b: [u8], s: u64, e: u64, mut out:
         out.push((TEKKEN_SPECIAL_OFFSET + whole).to_i64())
         return
     }
-    if n >= 32 {
+    if n >= 8 {
         merge_long_piece(tok, b, s, e, mut out)
         return
     }
@@ -509,6 +509,46 @@ pub fn encode_chat_messages(tok: TekkenTokenizer, msgs: Vec<ChatMsg>) -> Vec<i64
 // prompt and before the first user turn. Include the settings in the
 // token stream so a cache hit can never skip a change of effort.
 pub fn encode_chat_settings(tok: TekkenTokenizer, msgs: Vec<ChatMsg>, effort: str) -> Vec<i64> {
+    encode_chat_cached(tok, msgs, effort, [])
+}
+
+// Plain bodies in saved prompts are independent BPE inputs. Both ends
+// must be delimiters. A matching substring cut out of a larger message
+// can have a different tokenization even when its bytes are identical.
+priv fn message_end(tok: TekkenTokenizer, ids: Vec<i64>, start: u64, text: [u8]) -> u64 {
+    let first = TEKKEN_SPECIAL_OFFSET.to_i64()
+    if start == 0 || start >= ids.len() || ids[start - 1] >= first { return 0 }
+    let pos = start
+    let at = 0u64
+    while at < text.len() && pos < ids.len() {
+        let id = ids[pos]
+        if id < first { return 0 }
+        let index = (id - first).to_u64()
+        if index >= tok.vocab_bytes.len() { return 0 }
+        let next = at + tok.vocab_bytes[index].len()
+        if next > text.len() || !bytes_eq_slice(tok.vocab_bytes[index], text, at, next) { return 0 }
+        at = next
+        pos += 1
+    }
+    if at == text.len() && pos < ids.len() && ids[pos] < first { pos } else { 0 }
+}
+
+priv fn write_body(tok: TekkenTokenizer, text: str, history: Vec<PrefixCache>, mut out: Vec<i64>) {
+    if text.is_empty() { return }
+    let start = out.len()
+    let input = std.bytes.of_str(text)
+    for cache in history {
+        let end = message_end(tok, cache.tokens, start, input)
+        if end > start {
+            for i in start..end { out.push(cache.tokens[i]) }
+            return
+        }
+    }
+    encode_plain_text(tok, text, mut out)
+}
+
+pub fn encode_chat_cached(tok: TekkenTokenizer, msgs: Vec<ChatMsg>, effort: str,
+                          history: Vec<PrefixCache>) -> Vec<i64> {
     let out: Vec<i64> = [BOS_TOKEN]
     let written = effort.is_empty()
     for msg in msgs {
@@ -521,14 +561,14 @@ pub fn encode_chat_settings(tok: TekkenTokenizer, msgs: Vec<ChatMsg>, effort: st
         }
         if msg.role == "system" {
             out.push(SYS_START)
-            encode_plain_text(tok, msg.content, mut out)
+            write_body(tok, msg.content, history, mut out)
             out.push(SYS_END)
         } else if msg.role == "user" {
             out.push(INST_START)
-            encode_plain_text(tok, msg.content, mut out)
+            write_body(tok, msg.content, history, mut out)
             out.push(INST_END)
         } else if msg.role == "assistant" {
-            encode_plain_text(tok, msg.content, mut out)
+            write_body(tok, msg.content, history, mut out)
             out.push(EOS_TOKEN)
         }
     }

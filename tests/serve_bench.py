@@ -152,6 +152,23 @@ def pasted_orders(sheets=16):
             yield f"{label}-{i + 1}", messages, 1024, codes[order]
 
 
+def message_reuse():
+    """Retokenize a long unchanged body, then vary only the final question."""
+    samples = [
+        "W-1234 San Juan #212-42 cable [OH-A1-6] 12.3 KV \n",
+        "海賊王に俺はなる 🏴‍☠️ mañana piñata e\u0301 - 20311292031.   \n\t",
+    ]
+    for idx, text in enumerate(samples):
+        notes = ("Reference notes:\n" + text * 4200 +
+                 "\nEnd of notes. Reply with only the two uppercase letters in the question. No punctuation.")
+        keys = ["AB"] * 9 + ["CL", "DM", "EN", "FO", "GP", "HQ", "IR", "JS"]
+        for i, key in enumerate(keys):
+            group = "open" if i == 0 else "retry" if i <= 8 else "edit"
+            rows = [{"role": "system", "content": notes},
+                    {"role": "user", "content": f"Repeat the code {key} and nothing else."}]
+            yield f"{idx}-{group}-{i}", rows, 96, None
+
+
 def request(url, messages, count, expected=None, effort=None):
     parsed = urllib.parse.urlsplit(url)
     cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
@@ -217,6 +234,8 @@ if __name__ == "__main__":
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
                        help="open dispatch sheets (default 8) and return for a different code on each")
+    suite.add_argument("--message-reuse", action="store_true",
+                       help="retry and edit prompts with unchanged English and multilingual bodies (131072 context)")
     suite.add_argument("--long-orders", action="store_true",
                        help="switch among four 20K–116K documents, edit, retry and extend (131072 context)")
     suite.add_argument("--pasted-orders", type=int, nargs="?", const=16, metavar="SHEETS",
@@ -250,12 +269,15 @@ if __name__ == "__main__":
         if args.pasted_orders < 1:
             parser.error("--pasted-orders needs at least one sheet")
         rows = pasted_orders(args.pasted_orders)
+    elif args.message_reuse:
+        rows = message_reuse()
     elif args.long_orders:
         rows = long_orders()
     elif args.orders:
         rows = service_orders()
     else:
         rows = (row + (None,) for row in cases(not args.decode_only))
+    body_checks = {}
     evict_pasted = args.pasted_orders is not None
     for name, messages, count, expected in rows:
         if not args.only or name in args.only:
@@ -273,10 +295,16 @@ if __name__ == "__main__":
             result = dict(case=name, **request(args.url, messages, count, expected, args.reasoning_effort))
             if args.reasoning_effort:
                 result["reasoning_effort"] = args.reasoning_effort
+            if args.message_reuse:
+                doc, group, _ = name.split("-")
+                if group == "open":
+                    body_checks[doc] = result["sha256"]
+                elif group == "retry" and doc in body_checks and result["sha256"] != body_checks[doc]:
+                    raise AssertionError(f"{name} changed the response on an identical retry")
             print(json.dumps(result), flush=True)
             seen.add(name)
             if args.reference:
-                for field in ("max_tokens", "pieces", "sha256"):
+                for field in ("finish", "max_tokens", "pieces", "sha256"):
                     if result[field] != reference[name][field]:
                         raise AssertionError(f"{name} changed {field}")
     if args.only and set(args.only) != seen:

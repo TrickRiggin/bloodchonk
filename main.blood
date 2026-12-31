@@ -327,12 +327,24 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
                 }
                 if args[0] == "tokenize" || args[0] == "tokenize-chat" {
                     if args.len() < 3 {
-                        std.sys.Stdio.write_out("usage: bloodchonk tokenize <tekken.json> <text> or tokenize-chat <tekken.json> <request-json>\n")?
+                        std.sys.Stdio.write_out("usage: bloodchonk tokenize <tekken.json> <text> or tokenize-chat <tekken.json> <request-json> [prior-json ...]\n")?
                         return 2
                     }
                     let tok = load_tekken(args[1])?
                     let ids = if args[0] == "tokenize-chat" {
-                        let .Some(pr) = tokenize_request(tok, args[2]) else {
+                        // Optional previous prompts exercise the same message
+                        // reuse as serving, with no model or GPU allocation.
+                        let history: Vec<PrefixCache> = []
+                        for j in 3..args.len() {
+                            let .Some(old) = tokenize_request(tok, args[j], []) else {
+                                std.sys.Stdio.write_out("Invalid previous chat request.\n")?
+                                return 2
+                            }
+                            let cache = create_prefix_cache(1, 0)
+                            cache.tokens = old
+                            history.push(cache)
+                        }
+                        let .Some(pr) = tokenize_request(tok, args[2], history) else {
                             std.sys.Stdio.write_out("Invalid chat request or unsupported reasoning_effort.\n")?
                             return 2
                         }
