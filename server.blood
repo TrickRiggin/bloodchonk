@@ -200,7 +200,10 @@ pub fn lockstep_prefill(
 
     while pos < n {
         let rem = n - pos
-        let room = b_pf.max_m - pos % b_pf.max_m
+        // A warm suffix can straddle a workspace boundary. Submit one
+        // batch when it fits. Preserve short 1024-row tails below, and
+        // still split the shifted MTP updates at their original positions.
+        let room = if rem <= b_pf.max_m { rem } else { b_pf.max_m - pos % b_pf.max_m }
         let clen: i32 = if rem > room { room } else { rem }
         let tail = n % PREFILL_BASE
         if tail > 0 && tail <= 8 && pos < n - tail && pos + clen == n { clen -= tail }
@@ -209,7 +212,8 @@ pub fn lockstep_prefill(
         // A 1..8 token suffix of a wide cold chunk needs the same MMA reductions.
         let wide_tail = clen <= 8 && pos % PREFILL_BASE > 8
         if wide_tail { assert BlCuda.prefill_wide(1) == 0 }
-        let cuts = internal_cuts(mut cache, chunk, pos)
+        let final_user = is_last && chunk[chunk.len() - 1] == INST_END
+        let cuts = internal_cuts(mut cache, chunk, pos, final_user)
         let out = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, is_last, cuts)
 
         let last_h_ptr = b_pf.final_h + (clen - 1).to_u64() * h_row_bytes

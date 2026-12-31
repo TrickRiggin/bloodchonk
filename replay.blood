@@ -290,6 +290,14 @@ pub fn state_cases(
         2049, 2329, 2177, 2255, 2329, 2329, 2329, 4095, 4096, 4097, 4104, 4105, 4106,
         8192, 8193, 8195, 8200, 8201, 8224, 8225, 8228, 8236, 8256, 8256,
     ]
+    // Actual template ending with [INST_END]. Append to the same user
+    // message, edit successively earlier tokens, then replace that user
+    // message and return to an earlier point on the original branch.
+    let edit_hits: Vec<i32> = [0, 4095, 4128, 4088, 4064, 4032, 3968, 878, 878, 1792]
+    let first_edit = lens.len()
+    if b_pf.max_ctx >= 4128 {
+        for n in [4096i32, 4128, 4128, 4096, 4096, 4096, 4096, 944, 944, 4096] { lens.push(n) }
+    }
     let cases: i32 = 0
     for step in 0..lens.len() {
         let len = lens[step]
@@ -302,11 +310,34 @@ pub fn state_cases(
         if step == 15 || len == 4095 || len == 8192 {
             for j in 0..banks.len() { prefix_cache_clear(mut banks[j]) }
         }
+        if step >= first_edit {
+            let i = step - first_edit
+            if i == 0 { for j in 0..banks.len() { prefix_cache_clear(mut banks[j]) } }
+            pr[1] = SYS_START
+            pr[877] = SYS_END
+            pr[878] = INST_START
+            if len >= 4096 { pr[2176] = 5571; pr[2255] = 5572 }
+            pr[pr.len() - 1] = INST_END
+            if i == 3 { pr[4092] = 37662 }
+            if i == 4 { pr[4076] = 37662 }
+            if i == 5 { pr[4036] = 37662 }
+            if i == 6 { pr[3976] = 37662 }
+            if i == 7 || i == 8 { pr[879] = 9908 + i.to_i64() * 3 }
+            if i == 9 { pr[1930] = 2456 }
+        }
+        let begin = BlCuda.timer_ns()
         let slot = prefix_select(mut banks, states, pr, step + 1)
         let hit: i32 = 0
         let ref_hit: i32 = 0
         let st = states[slot]
         let seed = lockstep_prefill(w, st, mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        if step >= first_edit {
+            assert BlCuda.sync() == 0
+            let ms = (BlCuda.timer_ns() - begin).to_f64() / 1000000.0
+            let want = edit_hits[step - first_edit]
+            if w.rank == 0 { std.sys.Stdio.write_out("STATE_EDIT step=${step-first_edit} len=$len hit=$hit want=$want ms=$ms\n")? }
+            if hit != want { fail LoadError { msg: "wrong edit checkpoint at step $step" } }
+        }
         let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut ref_hit)
         if w.rank == 0 { std.sys.Stdio.write_out("STATE_TEST step=$step len=$len hit=$hit seed=$seed ref=$expected\n")? }
         if seed != expected || ref_hit != 0 { fail LoadError { msg: "state test seed mismatch step $step" } }

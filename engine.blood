@@ -352,7 +352,7 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
         let j: u64 = 1
         while j + 1 < n_cur {
             let at = c.ckpt_pos[j]
-            let boundary = at == c.system_end || at == c.user_start
+            let boundary = at == c.system_end || at == c.user_start || pos - at <= 128
             let gap = c.ckpt_pos[j + 1] - c.ckpt_pos[j - 1]
             if j == 1 || (best_boundary && !boundary) || (boundary == best_boundary && gap < best_gap) {
                 best_gap = gap
@@ -386,7 +386,7 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
     slot
 }
 
-pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32) -> Vec<PrefixCut> {
+pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, final_user: bool) -> Vec<PrefixCut> {
     let cuts: Vec<PrefixCut> = []
     if c.max_ckpts <= 1 { return cuts }
     // Save the shared system prompt and the history preceding the last
@@ -398,7 +398,12 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32) -> Vec<Pref
     if last_user == 0 { c.user_start = pos0 }
     for i in 1..chunk.len() {
         let pos = pos0 + i.to_i32()
-        let boundary = pos % PREFIX_STRIDE == 0 || chunk[i - 1] == SYS_END || i.to_i32() == last_user
+        // When a user amends their last message, the closing template
+        // token moves. Keep the preceding row and a few progressively
+        // earlier rows to absorb edits and tokenization changes near the end.
+        let tail = chunk.len() - i
+        let amend = final_user && (tail == 1 || tail == 8 || tail == 32 || tail == 64 || tail == 128)
+        let boundary = amend || pos % PREFIX_STRIDE == 0 || chunk[i - 1] == SYS_END || i.to_i32() == last_user
         if boundary && (pos % PREFILL_BASE > 9 || pos % PREFILL_BASE == 0) {
             if chunk[i - 1] == SYS_END { c.system_end = pos }
             if i.to_i32() == last_user { c.user_start = pos }
@@ -496,8 +501,8 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
 }
 
 // Longest usable prefix wins. For equal hits, extend a complete history
-// in place if possible. Otherwise keep the most recently used match.
-// On a miss or a fork reuse the least recently used independent history.
+// in place if possible. A branch borrows the most richly checkpointed
+// matching history, breaking ties by recency. Replace the LRU other bank.
 pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
                      prompt: Vec<i64>, seq: u64) -> u64 needs { BlCuda } {
     let best: u64 = 0
@@ -508,6 +513,9 @@ pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
         let was_full = banks[best].tokens.len() == hit.to_u64()
         let prefer = if cp == 0 { banks[i].last_use < banks[best].last_use }
                      else if full != was_full { full }
+                     else if !full && banks[i].ckpt_pos.len() != banks[best].ckpt_pos.len() {
+                        banks[i].ckpt_pos.len() > banks[best].ckpt_pos.len()
+                     }
                      else { banks[i].last_use > banks[best].last_use }
         if cp > hit || (cp == hit && prefer) {
             best = i
@@ -520,6 +528,9 @@ pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
             if i != best && banks[i].last_use < banks[dst].last_use { dst = i }
         }
         fork_prefix(mut banks, states, best, dst, hit, prompt)
+        // Reusing an ancestor is a cache access too. Retain it across
+        // sibling edits, including the checkpoints before their fork.
+        banks[best].last_use = seq
         best = dst
     }
     banks[best].last_use = seq
