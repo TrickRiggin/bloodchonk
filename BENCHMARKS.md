@@ -328,11 +328,49 @@ On GB10 the decoder can unpack pairs of four-bit expert weights directly. We tri
 
 With a single token both new versions take the same path. Differences that small are within run-to-run variation.
 
+### Skipping zero groups in expert projections
+
+The four-way loader now reorders each expert down matrix and its scales in GPU memory. Groups of 32 neighboring outputs store the same four consecutive input weights together. If every one of those four inputs is zero for the rows being evaluated, a warp can skip that read. The partial sums, scale multiplications, and final sum across ten experts use the same order. The original files and the raw tensor API keep their existing layout.
+
+This table measures one complete target pass in milliseconds, excluding proposal generation. Each width ran eight times per variant in rotating order within one model load. The experiments kept two layouts at once for the comparison. The deployed layout is built in place. The one-row and two-row columns count routed assignments processed together, including repeated assignments to the same expert.
+
+| Rows | Before (ms) | One assignment | One, more unrolling | Two assignments |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 29.595 | 28.589 | 28.626 | 29.067 |
+| 2 | 35.474 | 33.939 | 33.997 | 34.064 |
+| 3 | 39.179 | 37.510 | 37.198 | 37.482 |
+| 4 | 42.754 | 40.388 | 40.421 | 40.205 |
+| 5 | 45.754 | 43.844 | 43.669 | 44.325 |
+| 6 | 48.763 | 46.839 | 46.522 | 46.392 |
+| 7 | 51.257 | 49.424 | 49.244 | 49.091 |
+| 8 | 54.164 | 51.268 | 51.639 | 50.707 |
+
+We kept one assignment through five rows and two for larger batches. At width three, this reduced the median from 39.18 to 37.51 ms. At width eight, it fell from 54.16 to 50.71 ms. The final single-token path also avoids the experimental version's extra grouping step. These are component timings. Fresh generation rates include the draft and rejected tokens.
+
+Prompt processing still uses tensor cores. For this separate six-run comparison the new arrangement delivered broadly similar times at long lengths. Exchanging weight words between lanes or sorting intermediate activations cost time at 8,192 and 16,384 rows, so the engine keeps the activations in their original slot order.
+
+| Prompt rows | Original layout (ms) | Reordered (ms) | Reordered with lane exchange (ms) |
+| ---: | ---: | ---: | ---: |
+| 9 | 66.446 | 64.892 | 64.968 |
+| 32 | 97.403 | 94.629 | 95.360 |
+| 64 | 123.295 | 122.114 | 121.129 |
+| 256 | 201.065 | 198.608 | 198.401 |
+| 1,024 | 430.550 | 428.978 | 429.444 |
+| 2,048 | 724.534 | 728.536 | 724.594 |
+| 4,096 | 1,314.172 | 1,304.634 | 1,324.459 |
+| 6,840 | 2,106.462 | 2,092.854 | 2,132.658 |
+| 8,192 | 2,475.745 | 2,467.170 | 2,510.421 |
+| 16,384 | 4,812.501 | 4,819.470 | 4,903.390 |
+
+The [CPU comparison](tests/test_sparse_down.cu) checks signed zeros, sparse and dense inputs, uneven group lengths, scale bytes 0 through 254, all three kernel variants and the untouched gaps between rows. It found six deliberately injected differences. CUDA memory, synchronization, race and initialization checks were clean. The [differential tests](tests/test_exact.py) also compare every byte of a 748,683,264-byte weight and scale pair against an independent transpose. They check the intermediate activations, FP32 contributions before the weighted sum, the final BF16 values and caller-owned buffer bounds.
+
+The combined build passed 3,442 exact fixtures, 67 state comparisons and 20 active-history tests. A GPU trace of live requests confirmed all three sparse kernel variants ran. Ten initial document questions, ten follow-ups, ten edits and ten retries produced identical streams against the previous reference. The shuffled eight-document sequence retained all 48 hits.
+
 ## What was checked
 
 The target is the original model's greedy path with the same precision and weights. Exact comparisons below are against that engine. The independent FP64 and PyTorch checks use numerical tolerances where the formats differ.
 
-- The four release builds produced matching machine instructions for 175 GPU functions. The compiler reported zero spill stores and loads. Relative to the baseline, 38 matching functions had identical instructions, nine changed, 21 older specializations disappeared and 128 appeared.
+- The four initial release builds produced matching machine instructions for 175 GPU functions. The compiler reported zero spill stores and loads. Relative to the baseline, 38 matching functions had identical instructions, nine changed, 21 older specializations disappeared and 128 appeared.
 - [The independent kernel suite](tests/test_kernels.py) passed 51 checks with planted faults. [The draft test](tests/test_draft.py) exercised 13 cases, including the exact rescore of 1,024 shortlisted logits per rank. Proposal errors can reduce acceptance. The final choice always comes from target verification.
 - [Raw GPU differential tests](tests/test_exact.py) passed 2,609 comparisons with a frozen CUDA library, covering awkward dimensions, causal boundaries, invalid slots, nonfinite inputs, exact reductions and large prompt tiles. The independent negative controls rejected single-bit changes.
 - [Real-weight tests](tests/test_real_layers.py) passed five layer checks against PyTorch using checkpoint shards 1 and 13. Cosine similarity was at least 0.9994 and all ten router IDs agreed. [Tokenizer tests](tests/test_tokenizer.py) matched 39,993 IDs, including long numbers, punctuation and multilingual text.

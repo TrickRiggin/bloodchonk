@@ -487,8 +487,16 @@ pub fn load_rank_weights(
             bw.sh_w2_sc = sc_s2
             bw.exp_w1_u8 = load_raw_tensor(mm, map, "$p.exp_w1_u8", mut allocs, mut total_bytes)?
             bw.exp_w1_sf = load_raw_tensor(mm, map, "$p.exp_w1_sf", mut allocs, mut total_bytes)?
+            let down_start = total_bytes
             bw.exp_w2_u8 = load_raw_tensor(mm, map, "$p.exp_w2_u8", mut allocs, mut total_bytes)?
+            let scale_start = total_bytes
             bw.exp_w2_sf = load_raw_tensor(mm, map, "$p.exp_w2_sf", mut allocs, mut total_bytes)?
+            if tp_size == 4 {
+                if BlCuda.prepare_expert_down(bw.exp_w2_u8, bw.exp_w2_sf,
+                                               scale_start - down_start, total_bytes - scale_start) != 0 {
+                    fail LoadError { msg: "invalid expert down projection or device reorder failure" }
+                }
+            }
         }
         blocks.push(bw)
     }
@@ -544,8 +552,16 @@ pub fn load_rank_weights(
         mtp.sh_w2_sc = ss2
         mtp.exp_w1_u8 = load_raw_tensor(mm, map, "mtp.exp_w1_u8", mut allocs, mut total_bytes)?
         mtp.exp_w1_sf = load_raw_tensor(mm, map, "mtp.exp_w1_sf", mut allocs, mut total_bytes)?
+        let down_start = total_bytes
         mtp.exp_w2_u8 = load_raw_tensor(mm, map, "mtp.exp_w2_u8", mut allocs, mut total_bytes)?
+        let scale_start = total_bytes
         mtp.exp_w2_sf = load_raw_tensor(mm, map, "mtp.exp_w2_sf", mut allocs, mut total_bytes)?
+        if tp_size == 4 {
+            if BlCuda.prepare_expert_down(mtp.exp_w2_u8, mtp.exp_w2_sf,
+                                           scale_start - down_start, total_bytes - scale_start) != 0 {
+                fail LoadError { msg: "invalid expert down projection or device reorder failure" }
+            }
+        }
     }
 
     let _ = BlCuda.mmap_close(mm)

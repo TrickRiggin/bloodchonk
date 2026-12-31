@@ -1127,11 +1127,11 @@ pub fn forward_chunk(
             if by_rows {
                 // Run the up projection during attention reduction. The
                 // down projection can wait for the next network exchange.
-                assert BlCuda.moe_begin(buf.lat_in, buf.exp_ids, blk.exp_w1_u8, blk.exp_w1_sf, buf.moe_act,
+                assert BlCuda.moe_begin(tp, buf.lat_in, buf.exp_ids, blk.exp_w1_u8, blk.exp_w1_sf, buf.moe_act,
                                          m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
                 assert BlFabric.reduce_rows(buf.update, H, exchanged, stream) == 0
             } else {
-                assert BlCuda.moe_mxfp4_forward(buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
+                assert BlCuda.moe_mxfp4_forward(tp, buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
                     blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, buf.lat_out,
                     m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
                 assert BlFabric.finish_bf16() == 0
@@ -1158,7 +1158,7 @@ pub fn forward_chunk(
                     assert BlFabric.prepare_rows(dst, exchanged, stream) == 0
                     // Project half the routed columns while the shared
                     // input is gathered. The second half can wait.
-                    assert BlCuda.moe_columns(buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                    assert BlCuda.moe_columns(tp, buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
                         buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT, 0, pivot) == 0
                 }
                 gather_transition(dst, buf.x_in, exchanged, stream)
@@ -1178,7 +1178,7 @@ pub fn forward_chunk(
                 // Hide the larger shared reduction behind the remaining
                 // expert columns, then exchange only the narrow latent.
                 assert BlFabric.begin_projection(shared, buf.shared_out, m, stream) == 0
-                assert BlCuda.moe_columns(buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                assert BlCuda.moe_columns(tp, buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
                     buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT, pivot, MOE_LATENT) == 0
                 assert BlFabric.reduce_rows(buf.shared_out, H, exchanged, stream) == 0
                 assert BlFabric.begin_bf16(buf.lat_out, exchanged.to_i64() * MOE_LATENT.to_i64(), stream) == 0
@@ -1346,7 +1346,7 @@ pub fn mtp_step_greedy(
     assert BlCuda.router_topk(buf.x_in, mtp.gate_w, mtp.router_bias, buf.router_lg,
                                buf.exp_ids, buf.exp_wts, m, H, MOE_EXPERTS, MOE_TOPK, ROUTED_SCALE) == 0
     assert BlCuda.linear(buf.x_in, mtp.down_proj, mtp.down_proj_sc, buf.lat_in, m, MOE_LATENT, H) == 0
-    assert BlCuda.moe_mxfp4_forward(buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
+    assert BlCuda.moe_mxfp4_forward(tp, buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
         mtp.exp_w1_u8, mtp.exp_w1_sf, mtp.exp_w2_u8, mtp.exp_w2_sf, buf.moe_act, buf.lat_out,
         m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
     assert BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),

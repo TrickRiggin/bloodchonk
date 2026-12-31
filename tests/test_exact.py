@@ -227,12 +227,34 @@ def dense(c, full):
             c.release()
 
 
+def packed_down(c, w, sf):
+    """Check every in-memory expert word and scale in the four-way layout."""
+    words = gpu_download(w, (512 * 1536 // 32, 32, 1792 // 4), np.uint16)
+    scales = gpu_download(sf, (512 * 1536 // 32, 32, 1792 // 32), np.uint8)
+    wp, sp = c.put(words), c.put(scales)
+    lib.bc_prepare_expert_down.argtypes = [C.c_uint64] * 4
+    assert lib.bc_prepare_expert_down(wp, sp, words.nbytes - 2, scales.nbytes) != 0
+    assert lib.bc_prepare_expert_down(wp, sp, words.nbytes, scales.nbytes - 1) != 0
+    c.call(lib, "bc_prepare_expert_down", wp, sp, words.nbytes, scales.nbytes)
+    assert lib.bc_sync() == 0
+    for name, src, dst in (("weights", words, wp), ("scales", scales, sp)):
+        expected = src.swapaxes(1, 2)
+        obtained = gpu_download(dst, expected.shape, expected.dtype)
+        assert np.array_equal(obtained, expected), name
+        c.gate("transpose-" + name, "i32", expected[0].tobytes(), obtained[0].tobytes())
+    return wp, sp
+
+
 def experts(c, full, verify=False):
     lib.bc_moe_mxfp4_forward.argtypes = [C.c_uint64] * 9 + [C.c_int32] * 4 + [C.c_float]
     lib.bc_moe_begin.argtypes = [C.c_uint64] * 5 + [C.c_int32] * 4 + [C.c_float]
     lib.bc_moe_columns.argtypes = [C.c_uint64] * 5 + [C.c_int32] * 6
     lib.bc_moe_forward_into.argtypes = [C.c_uint64] + lib.bc_moe_mxfp4_forward.argtypes
     lib.bc_moe_columns_into.argtypes = [C.c_uint64] + lib.bc_moe_columns.argtypes
+    lib.bc_moe_model_forward.argtypes = [C.c_int32] + lib.bc_moe_forward_into.argtypes
+    lib.bc_moe_model_begin.argtypes = [C.c_int32] + lib.bc_moe_begin.argtypes
+    lib.bc_moe_model_columns.argtypes = [C.c_int32] + lib.bc_moe_columns_into.argtypes
+    lib.bc_prefill_wide.argtypes = [C.c_int32]
     for size in (['test', 'model'] if full else ['test']):
         large = size == 'model'
         ne, n, k = (512, 1792, 1536) if large else (23, 96, 160)
@@ -248,6 +270,8 @@ def experts(c, full, verify=False):
 
         w1, s1 = weights(n, k)
         w2, s2 = weights(k, n)
+        if large:
+            wp, sp = packed_down(c, w2, s2)
         rows = (1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 64, 128, 256, 512, 1023, 1024, 1025, 2048,
                 3071, 3072, 3073, 4096, 6554, 8191, 8192, 8193, 16384) if large else MATRIX
         if verify:
@@ -307,6 +331,31 @@ def experts(c, full, verify=False):
             label = "verify-experts" if verify else "experts"
             c.compare(f"{label} m={m} n={n} k={k}", both,
                       [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)], reps)
+            if large:
+                def model(impl, slots=0, count=m):
+                    if impl is lib:
+                        c.call(impl, "bc_moe_model_forward", 4, slots, dx, di, dw, w1, s1,
+                               wp, sp, da, dy, count, topk, n, k, 16.)
+                    else:
+                        both(impl)
+
+                outputs = [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)]
+                c.compare(f"packed-{label} m={m}", model, outputs)
+                if not verify and m == 16:
+                    # A short extension of a longer prompt must still use
+                    # the tensor-core path of the original cold prompt.
+                    for width in range(1, 9):
+                        def suffix(impl):
+                            if impl is not lib:
+                                return both(impl)
+                            c.call(lib, "bc_prefill_wide", 1)
+                            try:
+                                model(impl, count=width)
+                            finally:
+                                c.call(lib, "bc_prefill_wide", 0)
+                        c.compare(f"packed-suffix m={width}", suffix,
+                                  [(da, (width * topk, n), act.dtype), (dy, (width, k), y.dtype)])
+
             if large and not verify and m >= 256:
                 def interleaved(impl, cuts=(0, k // 2, k), slots=0):
                     if impl is not lib:
@@ -350,6 +399,24 @@ def experts(c, full, verify=False):
                     assert np.array_equal(gpu_download(address, guard.shape, guard.dtype), guard)
                 for address in (slots, slots + size_bytes - guard.size):
                     assert not np.array_equal(gpu_download(address, guard.shape, guard.dtype), guard)
+                if large:
+                    # Compare all FP32 partials before their weighted sum.
+                    # The raw single-token kernel has no partial buffer.
+                    def routed(impl):
+                        if impl is not lib:
+                            c.call(lib, "bc_moe_forward_into", slots, dx, di, dw, w1, s1,
+                                   w2, s2, da, dy, m, topk, n, k, 16.)
+                        elif verify or m < 256:
+                            model(impl, slots)
+                        else:
+                            c.call(lib, "bc_moe_model_begin", 4, dx, di, w1, s1, da, m, topk, n, k, 16.)
+                            for lo, hi in ((0, 64), (64, 192), (192, k)):
+                                c.call(lib, "bc_moe_model_columns", 4, slots, da, dw, wp, sp,
+                                       dy, m, topk, n, k, lo, hi)
+                    c.compare(f"packed-slots-{label} m={m}", routed,
+                              [(slots, (m * topk, k), np.float32), (dy, y.shape, y.dtype)])
+                    for address in (arena, slots + size_bytes):
+                        assert np.array_equal(gpu_download(address, guard.shape, guard.dtype), guard)
                 assert lib.bc_free(c.allocs.pop()) == 0
             for _ in range(5):
                 assert lib.bc_free(c.allocs.pop()) == 0

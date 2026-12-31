@@ -170,6 +170,8 @@ __device__ __forceinline__ void bc_decode_octet(uint32_t p, float (&out)[8]) {
 }
 #endif
 
+#include "bc_moe_tp4.cuh"
+
 __global__ void bc_moe_mxfp4_up_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
     const int32_t* __restrict__ topk_ids,
@@ -634,7 +636,7 @@ struct ExpertTile {
     static_assert(BN * BK == threads * 32); // one MXFP4 block per thread
 };
 
-template<bool IS_UP, class Tile, int First>
+template<bool IS_UP, class Tile, int First, bool Packed>
 __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     const __nv_bfloat16* __restrict__ X,
     const int32_t* __restrict__ uniq_exp,
@@ -652,7 +654,7 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
 ) {
     constexpr int BM = Tile::rows, BN = Tile::cols, BK = Tile::depth;
     constexpr int WM = Tile::warp_m, WN = Tile::warp_n, NT = Tile::threads;
-    constexpr bool fixed = BM > BC_EXPERT_TILE;
+    constexpr bool fixed = Packed || BM > BC_EXPERT_TILE;
     const int N_dim = fixed ? (IS_UP ? 1792 : 1536) : n;
     const int K_dim = fixed ? (IS_UP ? 1536 : 1792) : k;
     const int topk = fixed ? 10 : routes;
@@ -670,7 +672,10 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     }
     const int expert = uniq_exp[u];
     const int bytes = K_dim / 2, blocks = K_dim / 32;
-    const int r = tid / (BK / 32), sub = tid % (BK / 32);
+    constexpr int slices = BK / 32;
+    constexpr bool transposed = Packed && !IS_UP;
+    const int r = transposed ? (warp / slices) * 32 + lane : tid / slices;
+    const int sub = transposed ? warp % slices : tid % slices;
     const int64_t row = (int64_t)expert * N_dim + min(bn + r, N_dim - 1);
     const uint8_t* w = w_u8 + row * bytes;
     const uint8_t* scales = w_sf + row * blocks;
@@ -699,7 +704,11 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     uint4 raw;
     uint8_t e_sf;
     auto stage = [&](int off, int phase) {
-        if (fixed || (bn + r < N_dim && off + sub * 32 < K_dim)) {
+        if constexpr (transposed) {
+            const int block = (int(row) / 32) * blocks + off / 32 + sub;
+            raw = bc_down_block(w_u8, block, lane);
+            e_sf = w_sf[block * 32 + lane];
+        } else if (fixed || (bn + r < N_dim && off + sub * 32 < K_dim)) {
             raw = *reinterpret_cast<const uint4*>(w + off/2 + sub * 16);
             e_sf = scales[off/32 + sub];
         } else {
@@ -796,13 +805,18 @@ static int expert_tile_shift(int m, int topk, int hidden, int latent) {
 template<bool IS_UP>
 static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns,
                               const __nv_bfloat16* x, const uint8_t* w, const uint8_t* sf,
-                              void* y, int topk, int n, int k, float clamp, float inv) {
+                              void* y, int topk, int n, int k, float clamp, float inv, bool packed) {
     auto launch = [&](auto tile, auto first) {
         using Tile = decltype(tile);
         dim3 grid((columns + Tile::cols - 1) / Tile::cols, max_u);
-        bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile, decltype(first)::value><<<grid, Tile::threads, 0, st>>>(
-            x, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
-            w, sf, y, topk, n, k, clamp, inv);
+        auto run = [&](auto order) {
+            bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile, decltype(first)::value, decltype(order)::value>
+                <<<grid, Tile::threads, 0, st>>>(
+                    x, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx,
+                    g_moe_sc.d_num_uniq, w, sf, y, topk, n, k, clamp, inv);
+        };
+        if (packed) run(std::true_type{});
+        else run(std::false_type{});
     };
     constexpr std::integral_constant<int, 0> all{};
     if (shift == 7) {
@@ -822,11 +836,22 @@ static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns
 
 extern "C" {
 
+// This permutation is private to an engine weight load. Raw tensor
+// callers retain the original entry points and on-disk row order.
+int32_t bc_prepare_expert_down(uint64_t w, uint64_t sf, uint64_t bytes, uint64_t scale_bytes) {
+    constexpr uint64_t rows = 512 * 1536;
+    if (!w || !sf || (w & 1) || bytes != rows * (1792 / 2) || scale_bytes != rows * (1792 / 32)) {
+        return -1;
+    }
+    bc_pack_down_kernel<<<rows / 32, 256, 0, bc_get_stream()>>>((uint16_t*)w, (uint8_t*)sf);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 static int32_t moe_up(bool combined,
     uint64_t d_x_latent_bf16, uint64_t d_topk_ids_i32,
     uint64_t d_w1_u8, uint64_t d_w1_sf_u8,
     uint64_t d_out_act_bf16,
-    int32_t m, int32_t topk, int32_t n_local, int32_t k_latent, float clamp_scale
+    int32_t m, int32_t topk, int32_t n_local, int32_t k_latent, float clamp_scale, bool packed = false
 ) {
     cudaStream_t st = bc_get_stream();
     if ((!combined && m > 1024) || (!bc_wide_suffix && m <= 1) || m > BC_MOE_MAX_M || (m * topk) > BC_MOE_MAX_PAIRS) {
@@ -868,7 +893,7 @@ static int32_t moe_up(bool combined,
             (const __nv_bfloat16*)d_x_latent_bf16,
             (const uint8_t*)d_w1_u8, (const uint8_t*)d_w1_sf_u8,
             (void*)d_out_act_bf16,
-            topk, n_local, k_latent, clamp_scale, 1.0f / clamp_scale);
+            topk, n_local, k_latent, clamp_scale, 1.0f / clamp_scale, packed);
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
@@ -885,7 +910,7 @@ static int32_t down_accum(bool grouped,
     uint64_t d_w2_u8, uint64_t d_w2_sf_u8,
     uint64_t d_out_lat_bf16,
     int32_t m, int32_t topk, int32_t n_latent, int32_t k_local,
-    int first = 0, int last = 0, float* slots = nullptr
+    int first = 0, int last = 0, float* slots = nullptr, bool packed = false
 ) {
     cudaStream_t st = bc_get_stream();
     // Ranges share the grouping and row strides from moe_begin. Only
@@ -895,7 +920,7 @@ static int32_t down_accum(bool grouped,
             first < 0 || last <= first || last > n_latent || first % 64 ||
             last % 64 || k_local % 32 || m * topk > BC_MOE_MAX_PAIRS) return -1;
     } else last = n_latent;
-    if ((!grouped && m > 1024) || (!bc_wide_suffix && m <= 1) || m > BC_MOE_MAX_M || (m * topk) > BC_MOE_MAX_PAIRS) {
+    if ((!grouped && m > 1024) || (!packed && !bc_wide_suffix && m <= 1) || m > BC_MOE_MAX_M || (m * topk) > BC_MOE_MAX_PAIRS) {
         dim3 grid((n_latent + 3) / 4, m);
         size_t smem = (size_t)k_local * sizeof(__nv_bfloat16);
         bc_moe_mxfp4_down_accum_kernel<<<grid, 128, smem, st>>>(
@@ -923,7 +948,19 @@ static int32_t down_accum(bool grouped,
             g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
     }
     int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + ((m * topk) >> shift));
-    if (!bc_wide_suffix && bc_verifying && m >= 24 &&
+    if (packed && !bc_wide_suffix && (m <= 8 || bc_verifying)) {
+        auto launch = [&](auto batch, auto direct) {
+            bc_moe_down_sparse_kernel<decltype(batch)::value, decltype(direct)::value>
+                <<<dim3(1536 / 32, max_u), 512, 0, st>>>(
+                    (const __nv_bfloat16*)d_act_bf16,
+                    direct ? (const int*)d_topk_ids_i32 : g_moe_sc.d_uniq_exp,
+                    g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
+                    (const uint16_t*)d_w2_u8, (const uint8_t*)d_w2_sf_u8, slots);
+        };
+        if (m == 1) launch(std::integral_constant<int, 1>{}, std::true_type{});
+        else if (m <= 5) launch(std::integral_constant<int, 1>{}, std::false_type{});
+        else launch(std::integral_constant<int, 2>{}, std::false_type{});
+    } else if (!bc_wide_suffix && bc_verifying && m >= 24 &&
         topk == 10 && n_latent == 1536 && k_local == 1792) {
         bc_decode_expert_group<false><<<dim3(1536 / 4, max_u), 128, 0, st>>>(
             (const __nv_bfloat16*)d_act_bf16, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off,
@@ -943,7 +980,7 @@ static int32_t down_accum(bool grouped,
             (const uint8_t*)d_w2_u8 + (size_t)first * (k_local / 2),
             (const uint8_t*)d_w2_sf_u8 + (size_t)first * (k_local / 32),
             (void*)(slots + first),
-            topk, n_latent, k_local, 0.0f, 0.0f);
+            topk, n_latent, k_local, 0.0f, 0.0f, packed);
     }
     if (last < n_latent) return cudaGetLastError() == cudaSuccess ? 0 : -1;
     dim3 rgrid((n_latent + 255) / 256, m);
@@ -1000,6 +1037,33 @@ int32_t bc_moe_mxfp4_forward(
     int32_t m, int32_t topk, int32_t n, int32_t k, float clamp_scale
 ) {
     return bc_moe_forward_into(0, x, ids, weights, w1, sf1, w2, sf2, act, out, m, topk, n, k, clamp_scale);
+}
+
+// The model passes its tensor-parallel degree on every call. Only the
+// four-way loader changes the order of the down projection. Validate the
+// fixed expert shape before using the specialized kernels.
+static bool model_shape(int tp, int m, int topk, int n, int k) {
+    return tp > 0 && m > 0 && m <= BC_MOE_MAX_M && topk == 10 && n * int64_t(tp) == 7168 && k == 1536;
+}
+
+int32_t bc_moe_model_begin(int tp, uint64_t x, uint64_t ids, uint64_t w1, uint64_t sf1, uint64_t act,
+                           int m, int topk, int n, int k, float clamp) {
+    if (!model_shape(tp, m, topk, n, k)) return -1;
+    return moe_up(true, x, ids, w1, sf1, act, m, topk, n, k, clamp, tp == 4);
+}
+
+int32_t bc_moe_model_columns(int tp, uint64_t slots, uint64_t act, uint64_t weights, uint64_t w2,
+                             uint64_t sf2, uint64_t out, int m, int topk, int n, int k, int first, int last) {
+    if (!model_shape(tp, m, topk, n, k) || first >= last) return -1;
+    return down_accum(true, act, 0, weights, w2, sf2, out, m, topk, k, n, first, last, (float*)slots, tp == 4);
+}
+
+int32_t bc_moe_model_forward(
+    int tp, uint64_t slots, uint64_t x, uint64_t ids, uint64_t weights, uint64_t w1, uint64_t sf1,
+    uint64_t w2, uint64_t sf2, uint64_t act, uint64_t out, int m, int topk, int n, int k, float clamp
+) {
+    if (bc_moe_model_begin(tp, x, ids, w1, sf1, act, m, topk, n, k, clamp)) return -1;
+    return down_accum(true, act, ids, weights, w2, sf2, out, m, topk, k, n, 0, 0, (float*)slots, tp == 4);
 }
 
 } // extern "C"
