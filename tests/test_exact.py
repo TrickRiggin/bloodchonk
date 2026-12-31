@@ -172,6 +172,8 @@ HAZARDS = [0, 0x8000, 1, 0x8001, 0x7f7f, 0x7f80, 0xff80, 0x7fc1]
 
 def dense(c, full):
     shapes = [(m, 40, 5632) for m in (1, 2, 3, 4, 7, 8, 9, 13, 16, 32)]
+    shapes += [(m, n, 5632) for n in (40, 136) for m in (9, 17, 33, 127, 255, 256,
+                                                           257, 511, 512, 1023, 1024, 1025)]
     shapes += [(m, TAILS[i % len(TAILS)], 256) for i, m in enumerate(MATRIX)]
     shapes += [(17, n, k) for n, k in zip(TAILS, reversed(TAILS))]
     shapes += [(m, 128, 256) for m in (9, 13, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128,

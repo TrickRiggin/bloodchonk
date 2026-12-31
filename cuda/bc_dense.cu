@@ -575,6 +575,30 @@ __global__ void bc_gemv_tail_kernel(
     }
 }
 
+// These two skinny BF16 projections have a long K dimension. A single
+// warp can own a complete 16 x 8 output tile and skip the block barriers.
+// This is still the same sequence of k16 MMA operations as cold prefill.
+__global__ void bc_skinny_bf16_kernel(
+    const uint32_t* __restrict__ x, const uint32_t* __restrict__ w,
+    __nv_bfloat162* __restrict__ y, int m, int n
+) {
+    constexpr int K = 5632 / 2;  // pairs
+    int row = threadIdx.x / 4, pair = threadIdx.x & 3;
+    int r = blockIdx.x * 16 + row, c = blockIdx.y * 8;
+    const uint32_t* lo = x + min(r, m - 1) * K + pair;
+    const uint32_t* hi = x + min(r + 8, m - 1) * K + pair;
+    const uint32_t* b = w + (c + row) * K + pair;
+    float z0 = 0, z1 = 0, z2 = 0, z3 = 0;
+    #pragma unroll 16
+    for (int k = 0; k < K; k += 8) {
+        bc_mma_m16n8k16_bf16(z0, z1, z2, z3,
+            lo[k], hi[k], lo[k + 4], hi[k + 4], b[k], b[k + 4]);
+    }
+    int col = c / 2 + pair;
+    if (r < m) y[r * (n / 2) + col] = __floats2bfloat162_rn(z0, z1);
+    if (r + 8 < m) y[(r + 8) * (n / 2) + col] = __floats2bfloat162_rn(z2, z3);
+}
+
 template<bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
 static int32_t dispatch_linear(
     const __nv_bfloat16* X, const void* W, const float* W_scale, void* Y,
@@ -595,6 +619,14 @@ static int32_t dispatch_linear(
         return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
     if (!vectors) {
+        if constexpr (!IS_FP8 && !OUT_F32 && !APPLY_ACT) {
+            if (K == 5632 && ((N == 40 && M <= 1024) || (N == 136 && M <= 256)) &&
+                !(((uintptr_t)X | (uintptr_t)W | (uintptr_t)Y) & 3)) {
+                bc_skinny_bf16_kernel<<<dim3((M + 15) / 16, N / 8), 32, 0, st>>>(
+                    (const uint32_t*)X, (const uint32_t*)W, (__nv_bfloat162*)Y, M, N);
+                return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            }
+        }
         // Keep the exact k16 reduction sequence, including narrow suffixes
         // that must match a tensor-core cold prefill.
         if (M <= 16 && N % 64 == 0 && K % 64 == 0) {
