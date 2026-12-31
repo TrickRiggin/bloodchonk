@@ -336,7 +336,7 @@ priv fn check_overflow(
     for step in 0..(slots + 6) {
         let revisit = step >= slots + 2
         let id = if revisit { step - slots - 2 } else { step }
-        let n = if id == 0 { 1034u64 } else if id == 1 { 511u64 } else if id == 4 { 178u64 } else { 32 + id }
+        let n = if id == 0 { 1034u64 } else if id == 1 { 511u64 } else if id == 4 { 800u64 } else { 32 + id }
         let count = if revisit && id == 1 { n + 55 } else { n }
         let pr = stream[0..count].to_vec()
         pr[1] = 2001 + id.to_i64()
@@ -367,12 +367,17 @@ priv fn check_overflow(
     // Force a second checkpoint into the same record. Test a changed
     // question, an extension of an ineligible one-row final chunk, an
     // exact retry and a rewind to the point before the question.
-    for kind in 0..4u64 {
+    // Also amend a long pasted document with and without a short system turn.
+    for kind in 0..6u64 {
         let end = if kind == 1 { 1025u64 } else { 1034u64 }
         let pr = stream[0..end].to_vec()
-        pr[1] = SYS_START
-        pr[999] = SYS_END
-        pr[1000] = INST_START
+        if kind == 4 { pr[1] = INST_START }
+        else {
+            let start = if kind == 5 { 20u64 } else { 1000u64 }
+            pr[1] = SYS_START
+            pr[start - 1] = SYS_END
+            pr[start] = INST_START
+        }
         pr[end - 1] = INST_END
         for i in 0..banks.len() { prefix_cache_clear(mut banks[i]) }
         pool.entries = []
@@ -382,12 +387,19 @@ priv fn check_overflow(
         assert hit == 0
         banks[0].retry_draft = [4321]
         overflow_save(mut pool, banks[0], states[0])
-        assert pool.entries.len() == 1 && pool.entries[0].branch == 1000
+        let branch = if kind >= 4 { 970i32 } else { 1000i32 }
+        assert pool.entries.len() == 1 && pool.entries[0].branch == branch
         prefix_cache_clear(mut banks[0])
+        if kind >= 4 {
+            let other = pr.clone()
+            other[969] += 1
+            assert overflow_match(pool, other, 0) is .None
+            pr[970] += 1
+        }
         if kind == 0 { pr[1021] += 1 }
         if kind == 1 { pr.push(1941) }
         if kind == 3 { pr.truncate(1000) }
-        let wanted = if kind == 2 { end.to_i32() } else { 1000i32 }
+        let wanted = if kind == 2 { end.to_i32() } else { branch }
         assert overflow_match(pool, pr, wanted) is .None
         let slot = select_prefix(mut banks, states, pr, kind + 1, mut pool)
         assert pool.restored
@@ -400,7 +412,7 @@ priv fn check_overflow(
         }
         check_live_state(states[slot], gold, no_cache, d_h, anchor, pr.len().to_i32(), prime)?
     }
-    if w.rank == 0 { std.sys.Stdio.write_out("OVERFLOW_TEST_PASS exact extend edit wrap branch tail retry rewind\n")? }
+    if w.rank == 0 { std.sys.Stdio.write_out("OVERFLOW_TEST_PASS exact extend edit wrap branch tail retry rewind pasted\n")? }
 }
 
 pub fn state_cases(

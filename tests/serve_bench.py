@@ -107,6 +107,24 @@ def rotated_orders(sheets=8, edit=False):
             yield f"{label}-{i+1}", messages, 1024, codes[target]
 
 
+def pasted_orders(sheets=16):
+    """Replace a question at the end of a long single user message."""
+    for label in ("original", "edited"):
+        for i in range(sheets):
+            base = 860000 + 5000 * i
+            doc, codes = order_sheet(base)
+            k = (37 * i + 31 + (93 if label == "edited" else 0)) % len(codes)
+            order = base + 7 * k
+            messages = []
+            if i % 2:
+                messages.append({"role": "system", "content":
+                                 "You are helping a dispatcher with material releases. "
+                                 "Check the service order carefully. Always return just its six-letter pickup code."})
+            msg = f"Release file {base}.\n" + doc["content"] + "\n\n" + ask_order(order)["content"]
+            messages.append({"role": "user", "content": msg})
+            yield f"{label}-{i + 1}", messages, 1024, codes[order]
+
+
 def request(url, messages, count, expected=None, effort=None):
     parsed = urllib.parse.urlsplit(url)
     cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
@@ -172,12 +190,14 @@ if __name__ == "__main__":
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
                        help="open dispatch sheets (default 8) and return for a different code on each")
+    suite.add_argument("--pasted-orders", type=int, nargs="?", const=16, metavar="SHEETS",
+                       help="paste each sheet and question together, evict active histories and edit the question")
     parser.add_argument("--edit-orders", action="store_true",
                         help="with --rotate-orders, replace each final question on a third pass")
     parser.add_argument("--reasoning-effort", choices=("low", "high", "max"))
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--reference", type=Path, help="compare all streamed pieces with a previous JSONL run")
-    parser.add_argument("--histories", type=int, default=8, help="history count for --isolate-prefill")
+    parser.add_argument("--histories", type=int, default=8, help="active histories for --isolate-prefill or --pasted-orders")
     parser.add_argument("--overflow-mib", type=int, default=0,
                         help="server's compact prefix memory in MiB for --isolate-prefill")
     parser.add_argument("--isolate-prefill", action="store_true",
@@ -197,12 +217,23 @@ if __name__ == "__main__":
         if args.rotate_orders < 1:
             parser.error("--rotate-orders needs at least one sheet")
         rows = rotated_orders(args.rotate_orders, args.edit_orders)
+    elif args.pasted_orders is not None:
+        if args.pasted_orders < 1:
+            parser.error("--pasted-orders needs at least one sheet")
+        rows = pasted_orders(args.pasted_orders)
     elif args.orders:
         rows = service_orders()
     else:
         rows = (row + (None,) for row in cases(not args.decode_only))
+    evict_pasted = args.pasted_orders is not None
     for name, messages, count, expected in rows:
         if not args.only or name in args.only:
+            if evict_pasted and name.startswith("edited-"):
+                # A shared system message can keep an early conversation
+                # active. Make every edited sheet exercise compact storage.
+                for i in range(args.histories):
+                    request(args.url, [{"role": "user", "content": f"{i} archive turnover probe"}], 4)
+                evict_pasted = False
             if name.startswith("pp") and args.isolate_prefill:
                 for i in range(turnover_count(args.histories, args.overflow_mib)):
                     request(args.url, [{"role": "user", "content": f"{i} {name}"}], 4)

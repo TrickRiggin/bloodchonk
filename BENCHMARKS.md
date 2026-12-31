@@ -41,7 +41,7 @@ The original engine hit **0 of 8** previous prompts. The tuned server reused the
 
 ### Returning to older conversations
 
-We rotated through 32 different dispatch sheets, asked a new question on each, then edited each second question. The comparison here starts from the **already tuned eight-history server** with the revised HTTP reader. It had to reread each sheet by the time we came back. The next build shares temporary buffers and adds 2,048 MiB of compact storage per rank. Both ran once with a 131,072-token context. All 96 pickup codes were distinct and correct. The two builds produced identical streams, including reasoning.
+We rotated through 32 different dispatch sheets, asked a new question on each, then edited each second question. The comparison here starts from the **already tuned eight-history server** with the revised HTTP reader. It had to reread each sheet by the time we came back. The [32-chat build](https://github.com/TrickRiggin/bloodchonk/tree/7aa321a) shares temporary buffers and adds 2,048 MiB of compact storage per rank. Both ran once with a 131,072-token context. All 96 pickup codes were distinct and correct. The two builds produced identical streams, including reasoning.
 
 | Median of 32 requests | Prompt hits | First text | First answer | Finished |
 | --- | ---: | ---: | ---: | ---: |
@@ -50,6 +50,14 @@ We rotated through 32 different dispatch sheets, asked a new question on each, t
 | Edit | 0 → 32 | 2,346.2 → 116.8 ms | 3,145.8 → 899.7 ms | 3,193.0 → 942.6 ms |
 
 The follow-ups reused 218,871 tokens and read 557 new ones. The edits reused 219,012 and read 416, exactly 13 per edit. A separate pass repeated those edited requests. All 32 matched their original streams after promotion from compact storage. Median first text was 41.2 ms and first answer was 278.8 ms. These were exact retries.
+
+### Returning to a pasted document
+
+For an edit to the question at the end of a long user message, preserving just the start of the message forces the server to read the document again. The compact record now favors an existing checkpoint at least 64 tokens before the end when the final user message covers most of the prompt. Each ID up to the checkpoint must match. An edit one token before it invalidates that checkpoint.
+
+We opened 16 synthetic 156-order sheets pasted into user messages. Eight also had brief system instructions. We then changed each question. One sheet stayed active on both builds because the shared system instructions kept its history in use. Across the other 15, the median fresh input fell from 6,841 tokens to 64. First text fell from 2,321 ms to 181 ms and first answer from 3,268 ms to 1,136 ms. All 32 responses matched through the end, including reasoning. These runs used the same 4,096 MiB compact pool per rank and differed in which checkpoint they kept.
+
+The [pasted document test](tests/serve_bench.py) also fills every active slot with unrelated prompts between the two passes, forcing a restore even for the shared system message. All 16 edited sheets then came from compact storage. The median fell from 6,842 new tokens to 64, from 2,320 ms to 179 ms for first text and from 3,292 ms to 1,145 ms for the first answer. The two runs produced the same 32 complete streams and all pickup codes were correct.
 
 ## Fresh decode
 
@@ -175,7 +183,9 @@ The 131,072-token test used eight resident histories, 96 recurrent checkpoints p
 
 The original rollout kept one history and 64 checkpoints. With shared scratch and 2,048 MiB of compact storage, the 32-chat test used **89,081 MiB per rank**, down 266 MiB from the earlier eight-history server. The sixth argument of the serve wrapper sets active histories. Its optional seventh argument sets compact storage in MiB per rank and defaults to zero.
 
-A compact record stores a 14,808,064-byte final checkpoint plus 8,580 bytes per prompt token with speculation enabled, less one 660-byte shifted row. A saved question boundary costs another checkpoint. The circular buffer rounds placements up to whole MiB. Actual capacity depends on prompt length, the presence of those boundaries and the order in which records expire.
+The 32-chat build stored a full copy of the replicated attention rows on every rank. The current TP4 layout divides those rows evenly across the four ranks. Each Spark now stores a 14,808,064-byte final checkpoint plus 2,145 bytes per prompt token with speculation enabled, less 165 bytes for the missing first shifted row. The corresponding row costs used to be 8,580 and 660 bytes. An optional question boundary costs another checkpoint. The circular buffer rounds placements up to whole MiB. Actual capacity depends on prompt length, the presence of those boundaries and the order in which records expire.
+
+In a separate restore test, we saved two prefixes across the four Sparks, cleared the destination buffers and compared the restored state with an independent prefill. The 16,384-token record occupied 49,951,579 bytes per rank and took about 10 ms to restore. The 131,072-token record occupied 295,957,339 bytes per rank and took about 60 ms. Both used one checkpoint. Each live byte and the next token matched. These figures exclude request handling and response generation.
 
 The model still generates one response at a time. It caches exact prefixes in GPU memory across requests and discards them at shutdown. Decoded rows that would change cold prefill arithmetic are never substituted for prompt rows.
 
@@ -245,6 +255,7 @@ python3 tests/serve_bench.py --isolate-prefill --overflow-mib 2048 --reference /
 python3 tests/serve_bench.py --orders --reference /tmp/bloodchonk-orders-before.jsonl
 python3 tests/serve_bench.py --rotate-orders --reference /tmp/bloodchonk-eight-before.jsonl
 python3 tests/serve_bench.py --rotate-orders 32 --edit-orders --reference /tmp/bloodchonk-32-before.jsonl
+python3 tests/serve_bench.py --pasted-orders 16
 python3 tests/test_serving.py --full-context --overflow-mib 2048
 python3 tests/test_responsiveness.py
 ```

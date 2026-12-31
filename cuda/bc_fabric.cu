@@ -1107,6 +1107,43 @@ int32_t bc_fabric_reduce_rows(uint64_t a, int32_t cols, int32_t m, uint64_t stre
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
+// The single KV head and the index keys are replicated in all TP4 packs.
+// Save disjoint, equal byte ranges. On promotion, concatenate them in rank
+// order without applying any numerical conversion or reduction. An index
+// slice can start inside a row and have an odd byte count.
+int32_t bc_fabric_prefix_bytes(uint64_t packed, uint64_t live, uint64_t bytes,
+                               int32_t restore, uint64_t stream) {
+    if (!g_fab.initialized || g_fab.world != BC_WORLD || !packed || !live ||
+        !bytes || bytes % BC_WORLD || g_fab.pending_rows || g_fab.pending_buf >= 0) return -1;
+    auto st = (cudaStream_t)stream;
+    size_t part = bytes / BC_WORLD;
+    auto* local = (uint8_t*)packed;
+    auto* full = (uint8_t*)live;
+    if (!restore) {
+        auto* src = full + g_fab.rank * part;
+        return cudaMemcpyAsync(local, src, part, cudaMemcpyDeviceToDevice, st) == cudaSuccess ? 0 : -1;
+    }
+    for (size_t off = 0; off < part; ) {
+        size_t chunk = part - off < BC_SLOT_BYTES ? part - off : BC_SLOT_BYTES;
+        size_t base = (g_fab.call_idx++ & 1u) * BC_ARENA_BYTES;
+        auto* arena = g_fab.dev_arena + base;
+        auto* self = arena + g_fab.rank * chunk;
+        if (cudaMemcpyAsync(self, local + off, chunk, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess ||
+            fabric_allgather_slots(chunk, base, chunk)) return -1;
+        if (chunk == part) {
+            if (cudaMemcpyAsync(full, arena, bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) return -1;
+        } else {
+            for (int r = 0; r < BC_WORLD; ++r) {
+                if (cudaMemcpyAsync(full + r * part + off, arena + r * chunk, chunk,
+                                    cudaMemcpyDeviceToDevice, st) != cudaSuccess) return -1;
+            }
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
 // The fifth slot packs all four row ranges contiguously. It belongs to this
 // stream until the following two exchanges have been submitted.
 uint64_t bc_fabric_rows_slot(int32_t m) {

@@ -75,7 +75,8 @@ pub fn packed_size(c: PrefixCache, st: KvState, count: u64) -> u64 {
     assert count > 0
     let row = (DSA_FP8_ROW_BYTES + IDX_ROW_BYTES).to_u64()
     let mtp = if st.mtp_kv != 0 { count - 1 } else { 0u64 }
-    checkpoint_bytes(c) + (N_DSA.to_u64() * count + mtp) * row
+    let copies = if st.tp_size == 4 { 4u64 } else { 1u64 }
+    checkpoint_bytes(c) + (N_DSA.to_u64() * count + mtp) * row / copies
 }
 
 priv fn transfer(mut cursor: u64, live: u64, bytes: u64, restore: bool) needs { BlCuda } {
@@ -95,20 +96,31 @@ priv fn transfer_checkpoint(start: u64, c: PrefixCache, slot: u64, restore: bool
     assert ptr == start + checkpoint_bytes(c)
 }
 
+// Each rank keeps all of its own recurrent state but only one quarter
+// of each replicated tensor. The checkpoint therefore stays rank-local.
+priv fn transfer_rows(mut cursor: u64, live: u64, bytes: u64, tp: i32, restore: bool)
+    needs { BlCuda, BlFabric } {
+    if tp == 4 {
+        let load = if restore { 1i32 } else { 0i32 }
+        assert BlFabric.prefix_bytes(cursor, live, bytes, load, BlCuda.stream_handle()) == 0
+        cursor += bytes / 4
+    } else { transfer(mut cursor, live, bytes, restore) }
+}
+
 priv fn transfer_prefix(start: u64, bytes: u64, c: PrefixCache, st: KvState,
-                        slot: u64, count: u64, restore: bool) needs { BlCuda } {
+                        slot: u64, count: u64, restore: bool) needs { BlCuda, BlFabric } {
     assert count <= st.max_ctx.to_u64() && bytes == packed_size(c, st, count)
     transfer_checkpoint(start, c, slot, restore)
     let ptr = start + checkpoint_bytes(c)
     let kv = DSA_FP8_ROW_BYTES.to_u64()
     let ix = IDX_ROW_BYTES.to_u64()
     for j in 0..N_DSA.to_u64() {
-        transfer(mut ptr, st.dsa_kv[j], count * kv, restore)
-        transfer(mut ptr, st.idx_k[j], count * ix, restore)
+        transfer_rows(mut ptr, st.dsa_kv[j], count * kv, st.tp_size, restore)
+        transfer_rows(mut ptr, st.idx_k[j], count * ix, st.tp_size, restore)
     }
     if st.mtp_kv != 0 && count > 1 {
-        transfer(mut ptr, st.mtp_kv, (count - 1) * kv, restore)
-        transfer(mut ptr, st.mtp_idx_k, (count - 1) * ix, restore)
+        transfer_rows(mut ptr, st.mtp_kv, (count - 1) * kv, st.tp_size, restore)
+        transfer_rows(mut ptr, st.mtp_idx_k, (count - 1) * ix, st.tp_size, restore)
     }
     assert ptr == start + bytes
 }
@@ -123,7 +135,7 @@ pub fn reserved_size(bytes: u64) -> u64 {
 // would overlap the winning record, borrow idle prefill scratch to move
 // it out of the way. Every transfer uses the same ordered CUDA stream.
 priv fn store_prefix(mut pool: PrefixOverflow, c: PrefixCache, st: KvState,
-                     protect: u64, size: u64) -> u64 needs { BlCuda } {
+                     protect: u64, size: u64) -> u64 needs { BlCuda, BlFabric } {
     let src = pool.base + protect
     if pool.capacity == 0 || c.tokens.is_empty() { return src }
     let n = c.tokens.len()
@@ -136,12 +148,27 @@ priv fn store_prefix(mut pool: PrefixOverflow, c: PrefixCache, st: KvState,
     let branch_slot = 0u64
     let bytes = main
     if c.max_ckpts >= 2 && main + checkpoint_bytes(c) <= pool.capacity {
+        let tail_slot = 0u64
+        let tail = 0i32
         for j in 0..last {
             let pos = c.ckpt_pos[j]
-            if (pos == c.user_start || pos == c.system_end) && usable_checkpoint(pos, c.tokens.len().to_i32()) {
+            if !usable_checkpoint(pos, n.to_i32()) { continue }
+            if pos == c.user_start || pos == c.system_end {
                 branch = pos
                 branch_slot = c.ckpt_slot[j].to_u64()
             }
+            if pos.to_u64() + 64 <= n {
+                tail = pos
+                tail_slot = c.ckpt_slot[j].to_u64()
+            }
+        }
+        // A document and question often arrive as one long user message.
+        // If it accounts for most of the input, keep the last 64-token
+        // edit point instead of the short initial instructions. A missing
+        // or changed earlier prefix still has to be processed normally.
+        if c.tokens[n-1] == INST_END && branch.to_u64() * 2 < n && tail > branch {
+            branch = tail
+            branch_slot = tail_slot
         }
         if branch > 0 { bytes += checkpoint_bytes(c) }
     }
@@ -173,12 +200,12 @@ priv fn store_prefix(mut pool: PrefixOverflow, c: PrefixCache, st: KvState,
     src
 }
 
-pub fn overflow_save(mut pool: PrefixOverflow, c: PrefixCache, st: KvState) needs { BlCuda } {
+pub fn overflow_save(mut pool: PrefixOverflow, c: PrefixCache, st: KvState) needs { BlCuda, BlFabric } {
     let _ = store_prefix(mut pool, c, st, 0, 0)
 }
 
 pub fn overflow_take(mut pool: PrefixOverflow, index: u64, mut c: PrefixCache, st: KvState)
-    needs { BlCuda } {
+    needs { BlCuda, BlFabric } {
     let entry = pool.entries.swap_remove(index) catch { _ => { assert false; return } }
     let src = store_prefix(mut pool, c, st, entry.offset, entry.bytes)
     let n = entry.tokens.len()

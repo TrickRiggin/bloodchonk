@@ -219,8 +219,8 @@ def exercise(url, context, histories, full_context, overflow_mib=0):
         # Trigger a circular overwrite with the largest possible prompt.
         # One record needs the terminal TP4 checkpoint, 12 attention layers
         # and (when enabled) the shifted draft rows. At 128K this exercises
-        # two consecutive restores of >1 GiB with a 2 GiB pool.
-        packed = 14_808_064 + 660 * (13 * context - 1)
+        # two consecutive restores of >1 GiB from four packed quarters.
+        packed = 14_808_064 + 165 * (13 * context - 1)
         if overflow_mib * 2**20 >= packed:
             chat("push-full-out", [user("Make room for a new conversation.")], 0, count=1)
             for i in range(min(histories, 2)):

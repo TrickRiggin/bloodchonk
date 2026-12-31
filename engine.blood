@@ -606,13 +606,13 @@ pub fn create_histories(mut banks: Vec<PrefixCache>, mut states: Vec<KvState>, c
 // in place if possible. A branch borrows the most richly checkpointed
 // matching history, breaking ties by recency. Replace the LRU other bank.
 pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
-                     prompt: Vec<i64>, seq: u64) -> u64 needs { BlCuda } {
+                     prompt: Vec<i64>, seq: u64) -> u64 needs { BlCuda, BlFabric } {
     let empty = create_overflow(0, 0, 0)
     select_prefix(mut banks, states, prompt, seq, mut empty)
 }
 
 pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: Vec<i64>,
-                     seq: u64, mut pool: PrefixOverflow) -> u64 needs { BlCuda } {
+                     seq: u64, mut pool: PrefixOverflow) -> u64 needs { BlCuda, BlFabric } {
     assert banks.len() > 1 && banks.len() == states.len()
     let histories = banks.len() - 1
     pool.restored = false

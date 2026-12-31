@@ -47,7 +47,7 @@ def run(rank, master, port):
         "alloc": [u], "free": [u], "upload_u8": [u, p, u], "download_u8": [p, u, u],
         "fabric_allreduce_bf16": [u, u, u], "fabric_allreduce2_bf16": [u, u, u, u, u],
         "fabric_begin_bf16": [u, u, u], "fabric_finish_bf16": [], "stream_handle": [],
-        "sync": [], "fabric_barrier": [],
+        "sync": [], "fabric_barrier": [], "fabric_prefix_bytes": [u, u, u, i, u],
         "fabric_gather_indices": [u, u, i, i, i, u],
         "fabric_projection_slot": [i], "fabric_begin_projection": [u, u, i, u],
         "fabric_stage_indices": [u, i, i, u], "fabric_collect_indices": [u, i],
@@ -73,6 +73,35 @@ def run(rank, master, port):
     cases += [(5632*m, 1536*m, False) for m in (1, 7, 64, 128, 512, 2048, 4096, 16384)]
     cases += [(17, 31, False), (524289, 257, False), (524288, 128, False)]
     errors = []
+    # Poison nonlocal quarters. Both a local full-copy fallback and a
+    # swapped peer would now yield the wrong bytes. Check unaligned storage,
+    # exact sizes, the inline and dual-rail thresholds, and both row types.
+    chunks = (1, 33, 132, 255, 256, 257, 4095, 4096, 4097, 33*6865, 132*131072)
+    for part in chunks:
+        size = 4 * part
+        gold = random.Random(part).randbytes(size)
+        src = bytearray(b"\x19" * size)
+        start = rank * part
+        src[start:start+part] = gold[start:start+part]
+        live = lib.bc_alloc(size)
+        packed = lib.bc_alloc(part + 2)
+        assert live and packed
+        ok(lib.bc_upload_u8, live, bytes(src), size)
+        ok(lib.bc_upload_u8, packed, b"\x75" * (part+2), part+2)
+        assert lib.bc_fabric_prefix_bytes(packed + 1, live, size - 1, 0, st) != 0
+        ok(lib.bc_fabric_prefix_bytes, packed + 1, live, size, 0, st)
+        tiny = C.create_string_buffer(part + 2)
+        ok(lib.bc_download_u8, tiny, packed, part + 2)
+        if tiny.raw != b"u" + gold[start:start+part] + b"u":
+            errors.append(("packed quarter", part))
+        ok(lib.bc_upload_u8, live, b"\xA5" * size, size)
+        ok(lib.bc_fabric_prefix_bytes, packed + 1, live, size, 1, st)
+        out = C.create_string_buffer(size)
+        ok(lib.bc_download_u8, out, live, size)
+        if out.raw != gold:
+            errors.append(("gathered quarters", part))
+        ok(lib.bc_free, live)
+        ok(lib.bc_free, packed)
     for case, (na, nb, overlap) in enumerate(cases):
         buffers = []
         for k, n in enumerate((na, nb)):
@@ -256,7 +285,7 @@ def run(rank, master, port):
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections")
 
 
 if __name__ == "__main__":
