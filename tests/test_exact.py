@@ -227,7 +227,8 @@ def experts(c, full, verify=False):
 
         w1, s1 = weights(n, k)
         w2, s2 = weights(k, n)
-        rows = (1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 6554, 8192, 16384) if large else MATRIX
+        rows = (1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1023, 1024, 1025, 2048,
+                4096, 6554, 8191, 8192, 8193, 16384) if large else MATRIX
         if verify:
             rows = ((9, 16, 24, 31, 32, 33, 48, 63, 64) if large
                     else (9, 12, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 49, 55, 63, 64))
@@ -267,16 +268,21 @@ def experts(c, full, verify=False):
             c.compare(f"{label} m={m} n={n} k={k}", both,
                       [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)], reps)
             if large and not verify and m >= 256:
-                def interleaved(impl):
+                def interleaved(impl, cuts=(0, k // 2, k)):
                     if impl is not lib:
                         both(impl)
                         return
                     c.call(impl, 'bc_moe_begin', dx, di, w1, s1, da, m, topk, n, k, 16.)
-                    for lo, hi in ((0, k // 2), (k // 2, k)):
+                    for lo, hi in zip(cuts, cuts[1:]):
                         c.call(impl, 'bc_moe_columns', da, dw, w2, s2, dy, m, topk, n, k, lo, hi)
 
-                c.compare(f"columns m={m} n={n} k={k}", interleaved,
-                          [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)])
+                buffers = [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)]
+                c.compare(f"columns m={m} n={n} k={k}", interleaved, buffers)
+                if m in (4096, 8193, 16384):
+                    # The registered down path allows 64-column slices even
+                    # when the corresponding up projection uses 128-row tiles.
+                    c.compare(f"columns64 m={m} n={n} k={k}",
+                              lambda impl: interleaved(impl, (0, 64, 192, k)), buffers)
             for _ in range(5):
                 assert lib.bc_free(c.allocs.pop()) == 0
         c.release()

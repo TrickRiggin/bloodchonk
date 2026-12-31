@@ -4,7 +4,7 @@
 // Exact OCP MXFP4 packing: low nibble = even col, high nibble = odd col, 1 UE8M0 scale byte per 32 cols.
 //
 // Single-token decode streams the active experts. Multi-token calls group
-// assignments by expert. Tensor-core tiles share up to 32 rows per CTA.
+// assignments by expert. Tensor-core tiles share 32 to 128 rows per CTA.
 
 #include "bc_common.cuh"
 #include <algorithm>
@@ -14,10 +14,7 @@ extern "C" cudaStream_t bc_get_stream();
 static constexpr int BC_MOE_MAX_EXPERTS = 512;
 static constexpr int BC_MOE_MAX_M = 16384;
 static constexpr int BC_MOE_MAX_PAIRS = BC_MOE_MAX_M * 10;
-static constexpr int BC_EXPERT_TILE = 32;
-static constexpr int BM = BC_EXPERT_TILE, BN = 64, BK = 128, WM = 16, WN = 16;
-static constexpr int NT = (BM / WM) * (BN / WN) * 32;
-static_assert(BN * BK == NT * 32); // one MXFP4 block per thread
+static constexpr int BC_EXPERT_TILE = 32;  // smallest grouping, worst-case workspace
 static constexpr int BC_MOE_TILES = BC_MOE_MAX_EXPERTS + BC_MOE_MAX_PAIRS / BC_EXPERT_TILE;
 
 struct MoeGroupScratch {
@@ -49,7 +46,7 @@ static int ensure_moe_scratch(int32_t m, int32_t n_latent) {
 
 __global__ void bc_moe_group_experts_kernel(
     const int32_t* __restrict__ topk_ids,
-    int32_t total_pairs,
+    int32_t total_pairs, int tile_shift,
     int32_t* __restrict__ uniq_exp,
     int32_t* __restrict__ exp_off,
     int32_t* __restrict__ pair_idx,
@@ -73,9 +70,9 @@ __global__ void bc_moe_group_experts_kernel(
     }
     __syncthreads();
     int count = cursor[e];
-    // Give each group of 32 rows its own CTA range. Hot experts can
+    // Give each tile of rows its own CTA range. Hot experts can
     // occupy multiple SMs and consecutive groups share weights via L2.
-    int tiles = (count + BC_EXPERT_TILE - 1) / BC_EXPERT_TILE;
+    int tiles = (count + (1 << tile_shift) - 1) >> tile_shift;
     int own = count + tiles * step;
     int prefix = own;
     #pragma unroll
@@ -104,7 +101,7 @@ __global__ void bc_moe_group_experts_kernel(
         cursor[e] = off & (step - 1);
         for (int j = 0; j < tiles; ++j) {
             uniq_exp[(off >> shift) + j] = e;
-            exp_off[(off >> shift) + j] = (off & (step - 1)) + j * BC_EXPERT_TILE;
+            exp_off[(off >> shift) + j] = (off & (step - 1)) + (j << tile_shift);
         }
     }
     __syncthreads();
@@ -574,7 +571,15 @@ __device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_
     }
 }
 
-template<bool IS_UP>
+template<int BM, int BN, int BK, int WM, int WN>
+struct ExpertTile {
+    static constexpr int rows = BM, cols = BN, depth = BK;
+    static constexpr int warp_m = WM, warp_n = WN;
+    static constexpr int threads = (BM / WM) * (BN / WN) * 32;
+    static_assert(BN * BK == threads * 32); // one MXFP4 block per thread
+};
+
+template<bool IS_UP, class Tile>
 __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     const __nv_bfloat16* __restrict__ X,
     const int32_t* __restrict__ uniq_exp,
@@ -584,12 +589,18 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     const uint8_t* __restrict__ w_u8,
     const uint8_t* __restrict__ w_sf,
     void* __restrict__ Y,
-    int32_t topk,
-    int32_t N_dim,
-    int32_t K_dim,
+    int32_t routes,
+    int32_t n,
+    int32_t k,
     float clamp_scale,
     float inv_clamp_scale
 ) {
+    constexpr int BM = Tile::rows, BN = Tile::cols, BK = Tile::depth;
+    constexpr int WM = Tile::warp_m, WN = Tile::warp_n, NT = Tile::threads;
+    constexpr bool fixed = BM > BC_EXPERT_TILE;
+    const int N_dim = fixed ? (IS_UP ? 1792 : 1536) : n;
+    const int K_dim = fixed ? (IS_UP ? 1536 : 1792) : k;
+    const int topk = fixed ? 10 : routes;
     const int u = blockIdx.y;
     if (u >= *num_uniq) return;
     const int bn = blockIdx.x * BN;
@@ -606,21 +617,29 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     __shared__ __align__(16) __nv_bfloat16 sa[2][BM][BK];
     __shared__ __align__(16) __nv_bfloat16 sb[BN][BK];
     __shared__ int s_pairs[BM];
-    if (tid < BM) s_pairs[tid] = tid < count ? pair_idx[beg + tid] : -1;
-    __syncthreads();
+    // Large tiles use up to 48 KiB of shared memory for inputs and weights.
+    // Look up their routing entries directly in the read-only list.
+    if constexpr (!fixed) {
+        if (tid < BM) s_pairs[tid] = tid < count ? pair_idx[beg + tid] : -1;
+        __syncthreads();
+    }
+    auto pair_at = [&](int i) {
+        if constexpr (fixed) return i < count ? pair_idx[beg+i] : -1;
+        else return i < BM ? s_pairs[i] : -1;
+    };
     constexpr int NP = (BM * BK / 8 + NT - 1) / NT;
     const __nv_bfloat16* rows[NP];
     #pragma unroll
     for (int i = 0; i < NP; ++i) {
         int rr = (tid + i*NT) / (BK/8);
-        int pair = rr < BM ? s_pairs[rr] : -1;
+        int pair = pair_at(rr);
         int xrow = pair >= 0 ? (IS_UP ? pair / topk : pair) : 0;
         rows[i] = X + (int64_t)xrow * K_dim;
     }
     uint4 raw;
     uint8_t e_sf;
     auto stage = [&](int off, int phase) {
-        if (bn + r < N_dim && off + sub * 32 < K_dim) {
+        if (fixed || (bn + r < N_dim && off + sub * 32 < K_dim)) {
             raw = *reinterpret_cast<const uint4*>(w + off/2 + sub * 16);
             e_sf = scales[off/32 + sub];
         } else {
@@ -631,7 +650,7 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
         for (int i = 0; i < NP; ++i) {
             int rr = (tid + i * NT) / (BK / 8), col = ((tid + i*NT) % (BK / 8)) * 8;
             if (rr < BM) {
-                int sz = rr < count && off + col < K_dim ? 16 : 0;
+                int sz = rr < count && (fixed || off + col < K_dim) ? 16 : 0;
                 unsigned addr = (unsigned)__cvta_generic_to_shared(&sa[phase][rr][bc_tile_col<BK>(rr, col)]);
                 const auto* src = rows[i] + (sz ? off + col : 0);
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
@@ -646,6 +665,7 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     bc_unpack_mx_block(raw, e_sf, sb[r], bc_tile_col<BK>(r, sub*32));
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
+    #pragma unroll 1
     for (int start = 0; start < K_dim; start += BK) {
         bool next = start + BK < K_dim;
         if (next) stage(start + BK, phase ^ 1);
@@ -680,27 +700,58 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     for (int i = 0; i < WM / 16; ++i) {
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            int p = s_pairs[wm + i * 16 + group + half * 8];
+            int p = pair_at(wm + i * 16 + group + half * 8);
             if (p >= 0) {
                 #pragma unroll
                 for (int j = 0; j < WN / 8; ++j) {
                     int col = bn + wn + j*8 + t4 * 2;
-                    if (col < N_dim) {
+                    if (fixed || col < N_dim) {
                         float a = acc[i][j][half*2], b = acc[i][j][half*2+1];
                         int64_t idx = (int64_t)p * N_dim + col;
                         if constexpr (IS_UP) {
                             a = bc_clamped_relu2_f32(a, clamp_scale, inv_clamp_scale);
                             b = bc_clamped_relu2_f32(b, clamp_scale, inv_clamp_scale);
                             ((__nv_bfloat16*)Y)[idx] = __float2bfloat16_rn(a);
-                            if (col+1 < N_dim) ((__nv_bfloat16*)Y)[idx+1] = __float2bfloat16_rn(b);
+                            if (fixed || col+1 < N_dim) ((__nv_bfloat16*)Y)[idx+1] = __float2bfloat16_rn(b);
                         } else {
                             ((float*)Y)[idx] = a;
-                            if (col+1 < N_dim) ((float*)Y)[idx+1] = b;
+                            if (fixed || col+1 < N_dim) ((float*)Y)[idx+1] = b;
                         }
                     }
                 }
             }
         }
+    }
+}
+
+// Larger expert lists can amortize each weight block across more rows.
+// Both projections must pick the same grouping, including split down calls.
+static int expert_tile_shift(int m, int topk, int hidden, int latent) {
+    // The shifts encode 32, 64 or 128 rows. Only the two model-sized
+    // projections divide evenly into the larger unguarded tiles.
+    if (m < 1024 || topk != 10 || hidden != 1792 || latent != 1536 || bc_verifying) return 5;
+    return m >= 8192 ? 7 : 6;
+}
+
+template<bool IS_UP>
+static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns,
+                              const __nv_bfloat16* x, const uint8_t* w, const uint8_t* sf,
+                              void* y, int topk, int n, int k, float clamp, float inv) {
+    auto launch = [&](auto tile) {
+        using Tile = decltype(tile);
+        dim3 grid((columns + Tile::cols - 1) / Tile::cols, max_u);
+        bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile><<<grid, Tile::threads, 0, st>>>(
+            x, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
+            w, sf, y, topk, n, k, clamp, inv);
+    };
+    if (shift == 7) {
+        // The down projection also accepts a range of 64-aligned columns.
+        if (!IS_UP && columns % 128) launch(ExpertTile<128, 64, 64, 64, 32>{});
+        else launch(ExpertTile<128, 128, 64, 64, 32>{});
+    } else if (shift == 6) {
+        launch(ExpertTile<64, 64, 128, 32, 16>{});
+    } else {
+        launch(ExpertTile<32, 64, 128, 16, 16>{});
     }
 }
 
@@ -726,10 +777,11 @@ static int32_t moe_up(bool combined,
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
     if (ensure_moe_scratch(m, k_latent) != 0) return -1;
+    const int shift = expert_tile_shift(m, topk, n_local, k_latent);
     bc_moe_group_experts_kernel<<<1, BC_MOE_MAX_EXPERTS, 0, st>>>(
-        (const int32_t*)d_topk_ids_i32, m * topk,
+        (const int32_t*)d_topk_ids_i32, m * topk, shift,
         g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
-    int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + m * topk / BC_EXPERT_TILE);
+    int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + ((m * topk) >> shift));
     if (!bc_wide_suffix && (m <= 8 || bc_verifying)) {
         dim3 grid((n_local + 3) / 4, max_u);
         bc_moe_mxfp4_up_grouped_kernel<<<grid, 128, 0, st>>>(
@@ -739,10 +791,8 @@ static int32_t moe_up(bool combined,
             (__nv_bfloat16*)d_out_act_bf16,
             topk, n_local, k_latent, clamp_scale, 1.0f / clamp_scale);
     } else {
-        dim3 grid((n_local + BN - 1) / BN, max_u);
-        bc_moe_mxfp4_mma_grouped_kernel<true><<<grid, NT, 0, st>>>(
+        launch_expert_mma<true>(st, shift, max_u, n_local,
             (const __nv_bfloat16*)d_x_latent_bf16,
-            g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
             (const uint8_t*)d_w1_u8, (const uint8_t*)d_w1_sf_u8,
             (void*)d_out_act_bf16,
             topk, n_local, k_latent, clamp_scale, 1.0f / clamp_scale);
@@ -769,8 +819,8 @@ static int32_t down_accum(bool grouped,
     // the final range reduces the ten slots, in original token order.
     if (first || last) {
         if (!grouped || m <= 8 || bc_verifying || m > BC_MOE_MAX_M ||
-            first < 0 || last <= first || last > n_latent || first % BN ||
-            last % BN || k_local % 32 || m * topk > BC_MOE_MAX_PAIRS) return -1;
+            first < 0 || last <= first || last > n_latent || first % 64 ||
+            last % 64 || k_local % 32 || m * topk > BC_MOE_MAX_PAIRS) return -1;
     } else last = n_latent;
     if ((!grouped && m > 1024) || (!bc_wide_suffix && m <= 1) || m > BC_MOE_MAX_M || (m * topk) > BC_MOE_MAX_PAIRS) {
         dim3 grid((n_latent + 3) / 4, m);
@@ -786,12 +836,13 @@ static int32_t down_accum(bool grouped,
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
     if (ensure_moe_scratch(m, n_latent) != 0) return -1;
+    const int shift = expert_tile_shift(m, topk, k_local, n_latent);
     if (!grouped) {
         bc_moe_group_experts_kernel<<<1, BC_MOE_MAX_EXPERTS, 0, st>>>(
-            (const int32_t*)d_topk_ids_i32, m * topk,
+            (const int32_t*)d_topk_ids_i32, m * topk, shift,
             g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
     }
-    int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + m * topk / BC_EXPERT_TILE);
+    int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + ((m * topk) >> shift));
     if (!bc_wide_suffix && (m <= 8 || bc_verifying)) {
         dim3 grid((n_latent + 3) / 4, max_u);
         bc_moe_mxfp4_down_grouped_kernel<<<grid, 128, 0, st>>>(
@@ -801,10 +852,8 @@ static int32_t down_accum(bool grouped,
             g_moe_sc.d_pair_lat,
             n_latent, k_local);
     } else {
-        dim3 grid((last - first + BN - 1) / BN, max_u);
-        bc_moe_mxfp4_mma_grouped_kernel<false><<<grid, NT, 0, st>>>(
+        launch_expert_mma<false>(st, shift, max_u, last - first,
             (const __nv_bfloat16*)d_act_bf16,
-            g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
             (const uint8_t*)d_w2_u8 + (size_t)first * (k_local / 2),
             (const uint8_t*)d_w2_sf_u8 + (size_t)first * (k_local / 32),
             (void*)(g_moe_sc.d_pair_lat + first),
