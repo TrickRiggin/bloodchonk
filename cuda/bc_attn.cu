@@ -166,13 +166,13 @@ __global__ void bc_indexer_q_prep_kernel(
     }
 }
 
-template<int TILE>
+template<int TILE, int LANES = 32>
 __device__ __forceinline__ float bc_packed_sum(float (&d)[TILE]) {
-    constexpr int GROUP = 32 / TILE;
+    constexpr int GROUP = LANES / TILE;
     int lane = threadIdx.x & 31;
     // Pack the independent dot products into disjoint lane groups
     // as each XOR butterfly halves the live partial sums. The offsets
-    // and the arithmetic for every output stay 16, 8, 4, 2, 1.
+    // and arithmetic match the serial butterfly for the given lane group.
     #pragma unroll
     for (int live = TILE / 2; live > 0; live /= 2) {
         int offset = live * GROUP;
@@ -191,7 +191,7 @@ __device__ __forceinline__ float bc_packed_sum(float (&d)[TILE]) {
     return dot;
 }
 
-static constexpr int BC_SCORE_TILE = 8;
+static constexpr int BC_SCORE_TILE = 16;
 
 __global__ void bc_indexer_score_kernel(
     const uint8_t* __restrict__ q_fp8,
@@ -202,11 +202,14 @@ __global__ void bc_indexer_score_kernel(
     int32_t pos0,
     int32_t max_len
 ) {
-    // One warp evaluates several keys per query. Each head is unpacked
-    // once and the independent scores use the original warp reduction tree.
-    constexpr int TILE = BC_SCORE_TILE;
+    // Each eight-lane group covers four keys. Fold offsets 16 and 8
+    // within a lane and then 4, 2 and 1 within that group. This is the
+    // original FP32 reduction tree, including the four-product FMA order.
+    constexpr int L = 4, T = 4, G = 32 / L, TILE = BC_SCORE_TILE;
+    static_assert(TILE == L * T);
     const int tok = blockIdx.y;
-    const int start = (blockIdx.x * 4 + threadIdx.x / 32) * TILE;
+    const int block = blockIdx.x + blockIdx.z * gridDim.x;
+    const int start = (block * 4 + threadIdx.x / 32) * TILE;
     const int lane = threadIdx.x & 31;
     const int limit = pos0 + tok + 1;
     if (start >= max_len || tok >= M) return;
@@ -215,34 +218,43 @@ __global__ void bc_indexer_score_kernel(
         if (lane < TILE && start + lane < max_len) dst[start + lane] = -INFINITY;
         return;
     }
-    const uint8_t* q = q_fp8 + (int64_t)tok * BC_IDX_N_HEADS * BC_IDX_HEAD_DIM + lane * 4;
+    const uint8_t* q = q_fp8 + (int64_t)tok * BC_IDX_N_HEADS * BC_IDX_HEAD_DIM + lane % G * 4;
     const float* weights = w_eff + (int64_t)tok * BC_IDX_N_HEADS;
-    float2 k01[TILE], k23[TILE];
-    static_assert(TILE == 4 || TILE == 8 || TILE == 16);
-    constexpr int GROUP = 32 / TILE;
+    float2 k01[T][L], k23[T][L];
+    constexpr int GROUP = G / T;
     const int key = start + lane / GROUP;
     const auto* row = idx_k_cache + (int64_t)min(key, limit - 1) * BC_IDX_ROW_BYTES;
     const float scale = *reinterpret_cast<const float*>(row + 128);
     float total = 0.0f;
     #pragma unroll
-    for (int i = 0; i < TILE; ++i) {
-        const uint8_t* k = idx_k_cache + (int64_t)min(start + i, limit - 1) * BC_IDX_ROW_BYTES;
-        uint32_t kp = *reinterpret_cast<const uint32_t*>(k + lane * 4);
-        k01[i] = bc_fp8x2_to_f32x2((uint16_t)kp);
-        k23[i] = bc_fp8x2_to_f32x2((uint16_t)(kp >> 16));
+    for (int i = 0; i < T; ++i) {
+        const uint8_t* k = idx_k_cache + (int64_t)min(start + (lane / G) * T + i, limit - 1) * BC_IDX_ROW_BYTES;
+        #pragma unroll
+        for (int j = 0; j < L; ++j) {
+            uint32_t kp = *reinterpret_cast<const uint32_t*>(k + (lane % G + j * G) * 4);
+            k01[i][j] = bc_fp8x2_to_f32x2((uint16_t)kp);
+            k23[i][j] = bc_fp8x2_to_f32x2((uint16_t)(kp >> 16));
+        }
     }
     #pragma unroll
     for (int h = 0; h < BC_IDX_N_HEADS; ++h) {
-        uint32_t qp = *reinterpret_cast<const uint32_t*>(q + h * BC_IDX_HEAD_DIM);
-        float2 a = bc_fp8x2_to_f32x2((uint16_t)qp);
-        float2 b = bc_fp8x2_to_f32x2((uint16_t)(qp >> 16));
-        float d[TILE];
+        float v[T][L];
         #pragma unroll
-        for (int i = 0; i < TILE; ++i) {
-            d[i] = fmaf(a.x, k01[i].x, fmaf(a.y, k01[i].y, fmaf(b.x, k23[i].x, b.y * k23[i].y)));
+        for (int j = 0; j < L; ++j) {
+            uint32_t qp = *reinterpret_cast<const uint32_t*>(q + h * BC_IDX_HEAD_DIM + j * G * 4);
+            float2 a = bc_fp8x2_to_f32x2((uint16_t)qp);
+            float2 b = bc_fp8x2_to_f32x2((uint16_t)(qp >> 16));
+            #pragma unroll
+            for (int i = 0; i < T; ++i) {
+                v[i][j] = fmaf(a.x, k01[i][j].x, fmaf(a.y, k01[i][j].y, fmaf(b.x, k23[i][j].x, b.y * k23[i][j].y)));
+            }
         }
-
-        float dot = bc_packed_sum(d);
+        float d[T];
+        #pragma unroll
+        for (int i = 0; i < T; ++i) {
+            d[i] = (v[i][0] + v[i][2]) + (v[i][1] + v[i][3]);
+        }
+        float dot = bc_packed_sum<T, G>(d);
         if (dot > 0.0f) total = fmaf(weights[h], dot, total);
     }
     if (lane % GROUP == 0 && key < max_len)
@@ -875,7 +887,10 @@ int32_t bc_indexer_workspace(
             (const __nv_bfloat16*)d_q_bf16, (const __nv_bfloat16*)d_kw_bf16,
             (uint8_t*)d_q_fp8_scratch, (float*)d_weff_scratch, m, kw_row_stride);
         constexpr int width = BC_SCORE_TILE * 4;
-        dim3 sgrid((max_len + width - 1) / width, m);
+        // Reuse a strip of keys across nearby queries while it is in L2.
+        int blocks = (max_len + width - 1) / width;
+        int strip = m >= 32 ? min(blocks, 8) : blocks;
+        dim3 sgrid(strip, m, (blocks + strip - 1) / strip);
         bc_indexer_score_kernel<<<sgrid, 128, 0, st>>>(
             (const uint8_t*)d_q_fp8_scratch, (const float*)d_weff_scratch,
             (const uint8_t*)d_idx_k_cache_u8, (float*)d_scores_scratch, m, pos0, max_len);
