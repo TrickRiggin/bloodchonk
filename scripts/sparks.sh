@@ -143,11 +143,13 @@ EOF
       if [[ -n "${6:-}" ]]; then launch_args+=("$6"); fi
       printf -v args '%q ' "${launch_args[@]}"
       printf -v remote_cmd '%q' "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && exec ./bloodchonk_bin serve \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $args"
-      ssh -n -o BatchMode=yes "$h" "setsid bash -c $remote_cmd > /tmp/bloodchonk_serve.log 2>&1 < /dev/null &" &
+      ssh -n -o BatchMode=yes "$h" "mkdir -p ~/model-lab-data/logs || exit 1
+        nohup setsid bash -c $remote_cmd > ~/model-lab-data/logs/bloodchonk_serve.log 2>&1 < /dev/null &" &
       jobs_to_wait+=($!)
     done
     wait_all
-    echo "Started BloodChonk 422B OpenAI server on willow:127.0.0.1:$HTTP_PORT (logs: /tmp/bloodchonk_serve.log on each Spark)"
+    echo "Launching BloodChonk on 4 Sparks. See ~/model-lab-data/logs/bloodchonk_serve.log on each Spark."
+    echo "Check readiness on Willow with curl -fsS http://127.0.0.1:$HTTP_PORT/health"
     ;;
   stop-serve)
     # Match the installed binary and its command, never a shell containing the pattern.
