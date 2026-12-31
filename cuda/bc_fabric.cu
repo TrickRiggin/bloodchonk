@@ -115,6 +115,7 @@ struct FabricState {
     cudaEvent_t stage_ready = nullptr;
     int pending_buf = -1;
     bool pending_shortcut = false;
+    uint64_t pending_rows = 0;
     int64_t pending_elems = 0;
     uint64_t pending_dst = 0;
     cudaStream_t pending_stream = nullptr;
@@ -812,6 +813,7 @@ int32_t bc_fabric_close() {
         if (g_fab.stage_ready) cudaEventDestroy(g_fab.stage_ready);
         g_fab.stage_ready = nullptr;
         g_fab.pending_buf = -1;
+        g_fab.pending_rows = 0;
         if (g_fab.copy_stream) cudaStreamDestroy(g_fab.copy_stream);
         if (g_fab.host_arena)  cudaFreeHost(g_fab.host_arena);
         g_fab.copy_stream = nullptr;
@@ -859,12 +861,15 @@ static constexpr size_t BC_SHORTCUT_BYTES = (BC_GATE_VECS + BC_LATENT_VECS) * si
 uint64_t bc_fabric_shortcut_slot(int32_t m) {
     if (!g_fab.initialized || g_fab.world != 4 || g_fab.pending_buf >= 0 ||
         m <= 0 || m * BC_SHORTCUT_BYTES > BC_SLOT_BYTES) return 0;
-    return (uint64_t)(g_fab.dev_arena + (g_fab.call_idx & 1u) * BC_ARENA_BYTES +
+    // While the previous input gather is being staged, the new shortcut
+    // can already write to the next arena. Exchange the inputs first.
+    const uint32_t idx = g_fab.call_idx + (g_fab.pending_rows != 0);
+    return (uint64_t)(g_fab.dev_arena + (idx & 1u) * BC_ARENA_BYTES +
                       (size_t)g_fab.rank * BC_SLOT_BYTES);
 }
 
 int32_t bc_fabric_begin_shortcut(uint64_t slot, int32_t m, uint64_t stream_handle) {
-    if (!slot || slot != bc_fabric_shortcut_slot(m)) return -1;
+    if (g_fab.pending_rows || !slot || slot != bc_fabric_shortcut_slot(m)) return -1;
     g_fab.pending_buf = (int)(g_fab.call_idx++ & 1u);
     g_fab.pending_shortcut = true;
     g_fab.pending_elems = m;
@@ -1080,18 +1085,31 @@ uint64_t bc_fabric_rows_slot(int32_t m) {
                       4 * BC_SLOT_BYTES + g_fab.rank * bytes);
 }
 
+// Record only the rows just written. Independent expert and shortcut
+// matrices queued after this event can run during the two network hops.
+int32_t bc_fabric_prepare_rows(uint64_t slot, int32_t m, uint64_t stream) {
+    if (!slot || g_fab.pending_rows || slot != bc_fabric_rows_slot(m)) return -1;
+    g_fab.pending_stream = (cudaStream_t)stream;
+    g_fab.pending_rows = slot;
+    return cudaEventRecord(g_fab.stage_ready, g_fab.pending_stream) == cudaSuccess ? 0 : -1;
+}
+
 uint64_t bc_fabric_gather_rows(uint64_t slot, int32_t m, uint64_t stream) {
     if (!slot || slot != bc_fabric_rows_slot(m)) return 0;
     size_t base = (g_fab.call_idx++ & 1u) * BC_ARENA_BYTES + 4 * BC_SLOT_BYTES;
     size_t bytes = (size_t)m * BC_H * 2 / 4;
-    if (cudaStreamSynchronize((cudaStream_t)stream) != cudaSuccess ||
-        fabric_allgather_slots(bytes, base, bytes)) return 0;
+    if (g_fab.pending_rows) {
+        if (slot != g_fab.pending_rows || (cudaStream_t)stream != g_fab.pending_stream ||
+            cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return 0;
+        g_fab.pending_rows = 0;
+    } else if (cudaStreamSynchronize((cudaStream_t)stream) != cudaSuccess) return 0;
+    if (fabric_allgather_slots(bytes, base, bytes)) return 0;
     return (uint64_t)(g_fab.dev_arena + base);
 }
 
 static int32_t stage_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_handle) {
     if (!g_fab.initialized || g_fab.world == 1 || n_elems <= 0) return 0;
-    if (g_fab.pending_buf >= 0) {
+    if (g_fab.pending_rows || g_fab.pending_buf >= 0) {
         fprintf(stderr, "[bc_fabric] previous staged reduction still pending\n");
         return -1;
     }

@@ -815,8 +815,18 @@ int32_t bc_moe_mxfp4_down_accum(
                       d_out_lat_bf16, m, topk, n_latent, k_local);
 }
 
-// Both projections use the same routed pairs. Keep the standalone APIs
-// independent; reuse the grouping only inside this one stream-ordered call.
+// Only the paired calls share grouping scratch. No intervening expert
+// operation is allowed. The Blood worker issues both on the same stream.
+int32_t bc_moe_begin(uint64_t x, uint64_t ids, uint64_t w1, uint64_t sf1, uint64_t act,
+                     int32_t m, int32_t topk, int32_t n, int32_t k, float clamp_scale) {
+    return moe_up(true, x, ids, w1, sf1, act, m, topk, n, k, clamp_scale);
+}
+
+int32_t bc_moe_finish(uint64_t act, uint64_t ids, uint64_t weights, uint64_t w2,
+                      uint64_t sf2, uint64_t out, int32_t m, int32_t topk, int32_t n, int32_t k) {
+    return down_accum(true, act, ids, weights, w2, sf2, out, m, topk, k, n);
+}
+
 int32_t bc_moe_mxfp4_forward(
     uint64_t x, uint64_t ids, uint64_t weights, uint64_t w1, uint64_t sf1,
     uint64_t w2, uint64_t sf2, uint64_t act, uint64_t out,

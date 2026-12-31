@@ -51,7 +51,7 @@ def run(rank, master, port):
         "fabric_gather_indices": [u, u, i, i, i, u],
         "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
         "fabric_finish_shortcut": [u, u, i], "fabric_reduce_rows": [u, u, i, u],
-        "fabric_rows_slot": [i], "fabric_gather_rows": [u, i, u],
+        "fabric_rows_slot": [i], "fabric_prepare_rows": [u, i, u], "fabric_gather_rows": [u, i, u],
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
@@ -183,17 +183,39 @@ def run(rank, master, port):
         slot = lib.bc_fabric_rows_slot(m)
         assert slot
         ok(lib.bc_upload_u8, slot, gold[0][rank*chunk:(rank+1)*chunk], chunk)
+        if pair:
+            ok(lib.bc_fabric_prepare_rows, slot, m, st)
+            assert lib.bc_fabric_prepare_rows(slot, m, st) != 0
+            # Fill the *next* two projections before the first exchange
+            # finishes. Neither exchange may overwrite the other.
+            future = lib.bc_fabric_shortcut_slot(m)
+            assert future and future != slot
+            output = [repeat(random.Random(m+n).randbytes(4093), 2*m*n) for n in (512, 768)]
+            raw = b"".join(v[rank*len(v)//4:(rank+1)*len(v)//4] for v in output)
+            ok(lib.bc_upload_u8, future, raw, len(raw))
         combined = lib.bc_fabric_gather_rows(slot, m, st)
         assert combined and combined + rank*chunk == slot
         out = C.create_string_buffer(chunk*4)
         ok(lib.bc_download_u8, out, combined, chunk*4)
         if out.raw != gold[0]:
             errors.append(("gather rows", m, pair))
+        if pair:
+            assert lib.bc_fabric_shortcut_slot(m) == future
+            dest = [lib.bc_alloc(len(whole)) for whole in output]
+            assert all(dest)
+            ok(lib.bc_fabric_begin_shortcut, future, m, st)
+            ok(lib.bc_fabric_finish_shortcut, *dest, 1)
+            for ptr, whole in zip(dest, output):
+                out = C.create_string_buffer(len(whole))
+                ok(lib.bc_download_u8, out, ptr, len(whole))
+                if out.raw != whole:
+                    errors.append(("overlapped shortcut", m))
+                ok(lib.bc_free, ptr)
     ok(lib.bc_fabric_barrier)
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(widths)} index, {len(widths)+5} shortcut and {len(row_cases)} residual row exchanges")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {len(row_cases)} residual row exchanges")
 
 
 if __name__ == "__main__":

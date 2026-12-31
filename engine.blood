@@ -679,6 +679,7 @@ pub fn forward_chunk(
     let local_off = if by_rows { (w.rank * local_m * H).to_u64() * 2 } else { 0u64 }
     let streams = buf.streams + local_off * NUM_STREAMS.to_u64()
     let sc_in = buf.sc_in + local_off
+    let pending_input: u64 = 0
     for spec in plan {
         let blk = w.blocks[spec.block_idx.to_u64()]
 
@@ -702,6 +703,10 @@ pub fn forward_chunk(
                 let down = blk.down_proj + off * H.to_u64() * stride
                 assert BlCuda.linear_f32(buf.sc_in, gate_w, 0, slot, m, gates, H) == 0
                 assert BlCuda.linear(buf.sc_in, down, scale, slot + (m * gates).to_u64() * 4, m, latent, H) == 0
+            }
+            if pending_input != 0 {
+                gather_transition(pending_input, buf.x_in, m, stream)
+                pending_input = 0
             }
             assert BlFabric.begin_shortcut(slot, m, stream) == 0
         }
@@ -804,11 +809,18 @@ pub fn forward_chunk(
                                            buf.exp_ids, buf.exp_wts, m, H, MOE_EXPERTS, MOE_TOPK, ROUTED_SCALE) == 0
                 assert BlCuda.linear(buf.sc_in, blk.down_proj, blk.down_proj_sc, buf.lat_in, m, MOE_LATENT, H) == 0
             }
-            assert BlCuda.moe_mxfp4_forward(buf.lat_in, buf.exp_ids, buf.exp_wts,
-                blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, buf.lat_out,
-                m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
-            if by_rows { assert BlFabric.reduce_rows(buf.update, 0, m, stream) == 0 }
-            else { assert BlFabric.finish_bf16() == 0 }
+            if by_rows {
+                // Run the up projection during attention reduction. The
+                // down projection can wait for the next network exchange.
+                assert BlCuda.moe_begin(buf.lat_in, buf.exp_ids, blk.exp_w1_u8, blk.exp_w1_sf, buf.moe_act,
+                                         m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
+                assert BlFabric.reduce_rows(buf.update, 0, m, stream) == 0
+            } else {
+                assert BlCuda.moe_mxfp4_forward(buf.lat_in, buf.exp_ids, buf.exp_wts,
+                    blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, buf.lat_out,
+                    m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
+                assert BlFabric.finish_bf16() == 0
+            }
         } else {
             reduce_transition(buf.update, by_rows, m, stream)
         }
@@ -826,7 +838,14 @@ pub fn forward_chunk(
             assert dst != 0
             assert BlCuda.wide_transition(streams, buf.update, 0, blk.attn_write_logit, blk.attn_ret_logit,
                 MAX_FORGET, blk.ffn_read_logit, blk.ffn_norm, dst, 0, 0, 0, NORM_EPS, local_m, H) == 0
-            if by_rows { gather_transition(dst, buf.x_in, m, stream) }
+            if by_rows {
+                if spec.ffn_kind == FFN_MOE {
+                    assert BlFabric.prepare_rows(dst, m, stream) == 0
+                    assert BlCuda.moe_finish(buf.moe_act, buf.exp_ids, buf.exp_wts, blk.exp_w2_u8,
+                                             blk.exp_w2_sf, buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT) == 0
+                }
+                gather_transition(dst, buf.x_in, m, stream)
+            }
         }
         if spec.ffn_kind == FFN_DENSE {
             assert BlCuda.linear_clamped_relu2(buf.x_in, blk.dense_w1, blk.dense_w1_sc, buf.dense_h, m, dense_i_l, H, CLAMP_SCALE) == 0
@@ -867,7 +886,14 @@ pub fn forward_chunk(
             assert BlCuda.wide_transition(streams, buf.update, extra, write, ret, MAX_FORGET,
                 w.wide_readout_logit, w.final_norm, dst, 0, 0, 0, NORM_EPS, local_m, H) == 0
         }
-        if by_rows { gather_transition(dst, target, m, stream) }
+        if by_rows {
+            if !last && plan[next].ffn_kind == FFN_MOE {
+                // The next block's gate and latent inputs are local.
+                // Gather its normalized attention inputs during those GEMMs.
+                assert BlFabric.prepare_rows(dst, m, stream) == 0
+                pending_input = dst
+            } else { gather_transition(dst, target, m, stream) }
+        }
     }
 
     for cut in cuts {
