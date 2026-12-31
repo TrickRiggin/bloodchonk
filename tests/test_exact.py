@@ -205,6 +205,8 @@ def dense(c, full):
 
 def experts(c, full, verify=False):
     lib.bc_moe_mxfp4_forward.argtypes = [C.c_uint64] * 9 + [C.c_int32] * 4 + [C.c_float]
+    lib.bc_moe_begin.argtypes = [C.c_uint64] * 5 + [C.c_int32] * 4 + [C.c_float]
+    lib.bc_moe_columns.argtypes = [C.c_uint64] * 5 + [C.c_int32] * 6
     for size in (['test', 'model'] if full else ['test']):
         large = size == 'model'
         ne, n, k = (512, 1792, 1536) if large else (23, 96, 160)
@@ -258,6 +260,17 @@ def experts(c, full, verify=False):
             label = "verify-experts" if verify else "experts"
             c.compare(f"{label} m={m} n={n} k={k}", both,
                       [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)], reps)
+            if large and not verify and m >= 256:
+                def interleaved(impl):
+                    if impl is not lib:
+                        both(impl)
+                        return
+                    c.call(impl, 'bc_moe_begin', dx, di, w1, s1, da, m, topk, n, k, 16.)
+                    for lo, hi in ((0, k // 2), (k // 2, k)):
+                        c.call(impl, 'bc_moe_columns', da, dw, w2, s2, dy, m, topk, n, k, lo, hi)
+
+                c.compare(f"columns m={m} n={n} k={k}", interleaved,
+                          [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)])
             for _ in range(5):
                 assert lib.bc_free(c.allocs.pop()) == 0
         c.release()

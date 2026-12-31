@@ -765,6 +765,7 @@ pub fn forward_chunk(
     let sc_in = buf.sc_in + local_off
     // The extra partial GEMM pays for itself at about 2.5K rows.
     let overlap_qkv = by_rows && m >= 2560
+    let pivot = MOE_LATENT / 2
     let local_begin = w.rank * local_m
     let local_end = if local_begin + local_m > m { m } else { local_begin + local_m }
     let pending_input: u64 = 0
@@ -948,8 +949,10 @@ pub fn forward_chunk(
             if by_rows {
                 if spec.ffn_kind == FFN_MOE {
                     assert BlFabric.prepare_rows(dst, exchanged, stream) == 0
-                    assert BlCuda.moe_finish(buf.moe_act, buf.exp_ids, buf.exp_wts, blk.exp_w2_u8,
-                                             blk.exp_w2_sf, buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT) == 0
+                    // Project half the routed columns while the shared
+                    // input is gathered. The second half can wait.
+                    assert BlCuda.moe_columns(buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                        buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT, 0, pivot) == 0
                 }
                 gather_transition(dst, buf.x_in, exchanged, stream)
             }
@@ -959,18 +962,18 @@ pub fn forward_chunk(
             assert BlCuda.linear(buf.dense_h, blk.dense_w2, blk.dense_w2_sc, buf.update, m, H, dense_i_l) == 0
             reduce_transition(buf.update, by_rows, exchanged, stream)
         } else if spec.ffn_kind == FFN_MOE {
-            if by_rows {
-                // Exchange the routed expert output during the two
-                // shared projections. Exchange the shared output while
-                // the routed quarter is normalized and expanded.
-                assert BlFabric.begin_bf16(buf.lat_out, exchanged.to_i64() * MOE_LATENT.to_i64(), stream) == 0
-            }
             assert BlCuda.linear_clamped_relu2(buf.x_in, blk.sh_w1, blk.sh_w1_sc, buf.sh_h, m, moe_i_l, H, CLAMP_SCALE) == 0
             assert BlCuda.linear(buf.sh_h, blk.sh_w2, blk.sh_w2_sc, buf.shared_out, m, H, moe_i_l) == 0
 
             if by_rows {
-                assert BlFabric.reduce_rows(buf.lat_out, MOE_LATENT, exchanged, stream) == 0
+                // Hide the larger shared reduction behind the remaining
+                // expert columns, then exchange only the narrow latent.
                 assert BlFabric.begin_bf16(buf.shared_out, exchanged.to_i64() * H.to_i64(), stream) == 0
+                assert BlCuda.moe_columns(buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                    buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT, pivot, MOE_LATENT) == 0
+                assert BlFabric.reduce_rows(buf.shared_out, H, exchanged, stream) == 0
+                assert BlFabric.begin_bf16(buf.lat_out, exchanged.to_i64() * MOE_LATENT.to_i64(), stream) == 0
+                assert BlFabric.reduce_rows(buf.lat_out, MOE_LATENT, exchanged, stream) == 0
             } else if overlap {
                 assert BlFabric.finish_bf16() == 0
                 assert BlFabric.begin_bf16(buf.shared_out, m.to_i64() * H.to_i64(), stream) == 0
@@ -980,9 +983,7 @@ pub fn forward_chunk(
             }
             assert BlCuda.rmsnorm(buf.lat_out, 0, blk.latent_norm, NORM_EPS, local_m, MOE_LATENT, buf.lat_in) == 0
             assert BlCuda.linear(buf.lat_in, blk.up_proj, blk.up_proj_sc, buf.update, local_m, H, MOE_LATENT) == 0
-            if by_rows {
-                assert BlFabric.reduce_rows(buf.shared_out, H, exchanged, stream) == 0
-            } else if overlap { assert BlFabric.finish_bf16() == 0 }
+            if overlap { assert BlFabric.finish_bf16() == 0 }
         }
 
         let write = if spec.ffn_kind == FFN_NONE { blk.attn_write_logit } else { blk.ffn_write_logit }

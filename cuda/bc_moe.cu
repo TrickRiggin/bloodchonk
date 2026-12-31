@@ -758,9 +758,17 @@ static int32_t down_accum(bool grouped,
     uint64_t d_act_bf16, uint64_t d_topk_ids_i32, uint64_t d_topk_wts_f32,
     uint64_t d_w2_u8, uint64_t d_w2_sf_u8,
     uint64_t d_out_lat_bf16,
-    int32_t m, int32_t topk, int32_t n_latent, int32_t k_local
+    int32_t m, int32_t topk, int32_t n_latent, int32_t k_local,
+    int first = 0, int last = 0
 ) {
     cudaStream_t st = bc_get_stream();
+    // Ranges share the grouping and row strides from moe_begin. Only
+    // the final range reduces the ten slots, in original token order.
+    if (first || last) {
+        if (!grouped || m <= 8 || bc_verifying || m > BC_MOE_MAX_M ||
+            first < 0 || last <= first || last > n_latent || first % BN ||
+            last % BN || k_local % 32 || m * topk > BC_MOE_MAX_PAIRS) return -1;
+    } else last = n_latent;
     if ((!grouped && m > 1024) || (!bc_wide_suffix && m <= 1) || m > BC_MOE_MAX_M || (m * topk) > BC_MOE_MAX_PAIRS) {
         dim3 grid((n_latent + 3) / 4, m);
         size_t smem = (size_t)k_local * sizeof(__nv_bfloat16);
@@ -790,14 +798,16 @@ static int32_t down_accum(bool grouped,
             g_moe_sc.d_pair_lat,
             n_latent, k_local);
     } else {
-        dim3 grid((n_latent + BN - 1) / BN, max_u);
+        dim3 grid((last - first + BN - 1) / BN, max_u);
         bc_moe_mxfp4_mma_grouped_kernel<false><<<grid, NT, 0, st>>>(
             (const __nv_bfloat16*)d_act_bf16,
             g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
-            (const uint8_t*)d_w2_u8, (const uint8_t*)d_w2_sf_u8,
-            (void*)g_moe_sc.d_pair_lat,
+            (const uint8_t*)d_w2_u8 + (size_t)first * (k_local / 2),
+            (const uint8_t*)d_w2_sf_u8 + (size_t)first * (k_local / 32),
+            (void*)(g_moe_sc.d_pair_lat + first),
             topk, n_latent, k_local, 0.0f, 0.0f);
     }
+    if (last < n_latent) return cudaGetLastError() == cudaSuccess ? 0 : -1;
     dim3 rgrid((n_latent + 255) / 256, m);
     bc_moe_reduce_slots_kernel<<<rgrid, 256, 0, st>>>(
         g_moe_sc.d_pair_lat, (const float*)d_topk_wts_f32, (__nv_bfloat16*)d_out_lat_bf16,
@@ -825,6 +835,11 @@ int32_t bc_moe_begin(uint64_t x, uint64_t ids, uint64_t w1, uint64_t sf1, uint64
 int32_t bc_moe_finish(uint64_t act, uint64_t ids, uint64_t weights, uint64_t w2,
                       uint64_t sf2, uint64_t out, int32_t m, int32_t topk, int32_t n, int32_t k) {
     return down_accum(true, act, ids, weights, w2, sf2, out, m, topk, k, n);
+}
+
+int32_t bc_moe_columns(uint64_t act, uint64_t weights, uint64_t w2, uint64_t sf2,
+                     uint64_t out, int32_t m, int32_t topk, int32_t n, int32_t k, int first, int last) {
+    return down_accum(true, act, 0, weights, w2, sf2, out, m, topk, k, n, first, last);
 }
 
 int32_t bc_moe_mxfp4_forward(
