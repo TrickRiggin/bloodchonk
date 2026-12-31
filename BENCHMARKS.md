@@ -43,6 +43,21 @@ The long multilingual sample exercises costly tokenization. Ordinary English sav
 
 Run `python3 tests/serve_bench.py --message-reuse --reasoning-effort low` against a fresh 131,072-position server. Save the JSON lines and add `--reference` with that file on the second run. The timing covers HTTP and tokenization as well as model work. The test checks identical retries and equivalence across builds. It does not grade the content of the answers.
 
+### Editing text inside one message
+
+The same notes and the question can also arrive as one user message. A change near the end used to run all those bytes through byte-pair encoding again. Now the tokenizer checks earlier messages in active and compact histories, then backs up to a complete piece before the first difference. Both sides of the boundary have to match. For example, appending a digit can change the start of a run of numbers. After matching at least 64 bytes with at most 64 left to encode, the search can stop early. The full token IDs still determine which model state can be reused.
+
+These are medians in milliseconds across eight different questions per input with low reasoning effort. Both builds had the same eight uncached prompt tokens per edit. First text includes any reasoning. First answer starts with the first nonempty visible response.
+
+| Input | Typical prompt tokens | Text before | Text after | Answer before | Answer after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| English work notes | 100,844 | 115.61 | 113.74 | 415.14 | 414.83 |
+| Mixed scripts, emoji and combining marks | 121,844 | 184.04 | 171.15 | 494.03 | 486.42 |
+
+The 34 streams covering both openings, 16 identical retries and 16 changed questions matched in full. Run `python3 tests/serve_bench.py --inline-edits --reasoning-effort low` on a fresh 131,072-position server. This measures latency and checks repeatability, without grading the model's responses.
+
+The [tokenizer test](tests/test_tokenizer.py) includes 13 message edits with 4,352 matching IDs. In a separate randomized check, 200,000 comparisons to full tokenization matched all 7,306,480 IDs. A version that allowed arbitrary split points failed on the seventh case.
+
 ### Preparing a reply during a pause
 
 After a response, chat clients usually return the visible assistant message with their next question. The optional final `serve` parameter sets an idle delay in milliseconds. With a positive delay the server can process that message in its rewind workspace. It starts only after a complete user turn, normal end of generation and a quiet interval. The default is **0**, which disables this extra GPU work.

@@ -444,9 +444,12 @@ priv fn is_nl(c: u8) -> bool { c == 10 || c == 13 }
 //   | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
 //   |  ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 pub fn encode_plain_text(tok: TekkenTokenizer, text: str, mut out: Vec<i64>) {
-    let b = std.bytes.of_str(text)
+    encode_suffix(tok, std.bytes.of_str(text), 0, mut out)
+}
+
+priv fn encode_suffix(tok: TekkenTokenizer, b: [u8], offset: u64, mut out: Vec<i64>) {
     let n = b.len()
-    let p: u64 = 0
+    let p = offset
     while p < n {
         let start = p
         let c = b[p]
@@ -509,46 +512,89 @@ pub fn encode_chat_messages(tok: TekkenTokenizer, msgs: Vec<ChatMsg>) -> Vec<i64
 // prompt and before the first user turn. Include the settings in the
 // token stream so a cache hit can never skip a change of effort.
 pub fn encode_chat_settings(tok: TekkenTokenizer, msgs: Vec<ChatMsg>, effort: str) -> Vec<i64> {
-    encode_chat_cached(tok, msgs, effort, [])
+    encode_chat_cached(tok, msgs, effort, [], [])
 }
 
-// Plain bodies in saved prompts are independent BPE inputs. Both ends
-// must be delimiters. A matching substring cut out of a larger message
-// can have a different tokenization even when its bytes are identical.
-priv fn message_end(tok: TekkenTokenizer, ids: Vec<i64>, start: u64, text: [u8]) -> u64 {
+// Only reuse complete pre-tokenizer pieces. In particular, a group of
+// digits can change at the start when more digits are added at the end.
+priv fn stable_break(left: u8, right: u8) -> bool {
+    (is_ascii_letter(left) && !is_ascii_letter(right)) ||
+    (is_ascii_digit(left) && !is_ascii_digit(right)) ||
+    (is_nl(left) && (is_ascii_letter(right) || is_ascii_digit(right)))
+}
+
+priv struct BodyPrefix {
+    pub source: u64
+    pub end: u64
+    pub bytes: u64
+}
+
+// Consult active histories first. Compare one borrowed vector at a time
+// so a miss never copies the entire collection of packed token IDs.
+priv fn match_body(tok: TekkenTokenizer, ids: Vec<i64>, start: u64, text: [u8],
+                   source: u64, mut best: BodyPrefix) -> bool {
     let first = TEKKEN_SPECIAL_OFFSET.to_i64()
-    if start == 0 || start >= ids.len() || ids[start - 1] >= first { return 0 }
+    if start == 0 || start >= ids.len() || ids[start - 1] >= first { return false }
     let pos = start
     let at = 0u64
     while at < text.len() && pos < ids.len() {
         let id = ids[pos]
-        if id < first { return 0 }
+        if id < first { break }
         let index = (id - first).to_u64()
-        if index >= tok.vocab_bytes.len() { return 0 }
+        if index >= tok.vocab_bytes.len() { break }
         let next = at + tok.vocab_bytes[index].len()
-        if next > text.len() || !bytes_eq_slice(tok.vocab_bytes[index], text, at, next) { return 0 }
+        if next > text.len() || !bytes_eq_slice(tok.vocab_bytes[index], text, at, next) { break }
         at = next
         pos += 1
     }
-    if at == text.len() && pos < ids.len() && ids[pos] < first { pos } else { 0 }
+    if at == text.len() && pos < ids.len() && ids[pos] < first {
+        best = BodyPrefix { source: source, end: pos, bytes: at }
+        return true
+    }
+    // Both sides of a break must have matched, including the first
+    // byte of the next piece. Never cut a word, digit run or UTF-8 pair.
+    while at > best.bytes && pos > start {
+        pos -= 1
+        at -= tok.vocab_bytes[(ids[pos] - first).to_u64()].len()
+        if at > best.bytes && stable_break(text[at - 1], text[at]) {
+            best = BodyPrefix { source: source, end: pos, bytes: at }
+            // Encoding a short tail costs less than checking hundreds
+            // of near-duplicates. No change to the normal BPE rules.
+            return at >= 64 && text.len() - at <= 64
+        }
+    }
+    false
 }
 
-priv fn write_body(tok: TekkenTokenizer, text: str, history: Vec<PrefixCache>, mut out: Vec<i64>) {
+priv fn message_prefix(tok: TekkenTokenizer, history: Vec<PrefixCache>, packed: Vec<PackedPrefix>,
+                       start: u64, text: [u8]) -> BodyPrefix {
+    let best = BodyPrefix { source: 0, end: start, bytes: 0 }
+    for i in 0..history.len() {
+        if match_body(tok, history[i].tokens, start, text, i, mut best) { return best }
+    }
+    for i in 0..packed.len() {
+        if match_body(tok, packed[i].tokens, start, text, i + history.len(), mut best) { return best }
+    }
+    best
+}
+
+priv fn write_body(tok: TekkenTokenizer, text: str, history: Vec<PrefixCache>,
+                   packed: Vec<PackedPrefix>, mut out: Vec<i64>) {
     if text.is_empty() { return }
     let start = out.len()
     let input = std.bytes.of_str(text)
-    for cache in history {
-        let end = message_end(tok, cache.tokens, start, input)
-        if end > start {
-            for i in start..end { out.push(cache.tokens[i]) }
-            return
-        }
+    let prefix = message_prefix(tok, history, packed, start, input)
+    let src = prefix.source
+    if src < history.len() {
+        for i in start..prefix.end { out.push(history[src].tokens[i]) }
+    } else {
+        for i in start..prefix.end { out.push(packed[src - history.len()].tokens[i]) }
     }
-    encode_plain_text(tok, text, mut out)
+    if prefix.bytes < input.len() { encode_suffix(tok, input, prefix.bytes, mut out) }
 }
 
 pub fn encode_chat_cached(tok: TekkenTokenizer, msgs: Vec<ChatMsg>, effort: str,
-                          history: Vec<PrefixCache>) -> Vec<i64> {
+                          history: Vec<PrefixCache>, packed: Vec<PackedPrefix>) -> Vec<i64> {
     let out: Vec<i64> = [BOS_TOKEN]
     let written = effort.is_empty()
     for msg in msgs {
@@ -561,14 +607,14 @@ pub fn encode_chat_cached(tok: TekkenTokenizer, msgs: Vec<ChatMsg>, effort: str,
         }
         if msg.role == "system" {
             out.push(SYS_START)
-            write_body(tok, msg.content, history, mut out)
+            write_body(tok, msg.content, history, packed, mut out)
             out.push(SYS_END)
         } else if msg.role == "user" {
             out.push(INST_START)
-            write_body(tok, msg.content, history, mut out)
+            write_body(tok, msg.content, history, packed, mut out)
             out.push(INST_END)
         } else if msg.role == "assistant" {
-            write_body(tok, msg.content, history, mut out)
+            write_body(tok, msg.content, history, packed, mut out)
             out.push(EOS_TOKEN)
         }
     }

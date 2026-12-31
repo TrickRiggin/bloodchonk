@@ -93,6 +93,43 @@ def check_reuse(binary, tokenizer):
     print(f"PASS {len(cases)} cached templates, {ids} matching IDs")
 
 
+def check_partial(binary, tokenizer):
+    # Appending a digit can regroup an entire numeric run. A word or
+    # punctuation edit can change earlier merges inside the same piece.
+    # Reuse is safe only before a break confirmed on both sides.
+    pairs = [
+        ("41122334455", "411223344556"),
+        ("AAabcID009", "AAabcId009"),
+        ("foo\t\t bar", "foo\t\t  bar"),
+        ("foo\n///--//", "foo\n///--//@"),
+        ("foo  雙線🚧", "foo  雙線🚥"),
+        ("1e-7\r\n   ", "1e-7\r\n   alpha"),
+        ("a  b", "a  "),
+        ("  \t🚍‍🚙🚍‍🚙.  |'🛠🏽", "  \t🚍‍🚙🚍‍🚙.  |'B"),
+        ("north" * 107, "north" * 106 + "s"),
+        ("1" * 2048, "1" * 2049),
+        ("中日水道" * 64, "中日水道" * 64 + "口"),
+        ("!! /\n\r  ", "!! //\r\n\rZ"),
+        ("𝔸b\0bß", "𝔸b\0bẞ"),
+    ]
+
+    def turn(body):
+        return json.dumps({"messages": [{"role": "user", "content": body}]})
+
+    total = 0
+    for i, (left, right) in enumerate(pairs):
+        head = f"Notes {i}\nOld section.\n" + "工事 mañana 123.45\t" * 33
+        old = turn(head + left)
+        current = turn(head + right)
+        other = turn(head + " unrelated")
+        prior = [old, other] if i % 2 else [other, old]
+        gold = encode(binary, tokenizer, current, "tokenize-chat")
+        got = encode(binary, tokenizer, current, "tokenize-chat", prior)
+        assert gold == got, (i, len(gold), len(got))
+        total += len(got)
+    print(f"PASS {len(pairs)} edited bodies, {total} matching IDs")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -110,6 +147,7 @@ def main():
         total += len(ids)
     check_settings(args.candidate, args.tokenizer)
     check_reuse(args.candidate, args.tokenizer)
+    check_partial(args.candidate, args.tokenizer)
     print(f"PASS {total} matching token IDs")
 
 

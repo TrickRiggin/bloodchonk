@@ -157,8 +157,8 @@ def pasted_orders(sheets=16):
             yield f"{label}-{i + 1}", messages, 1024, codes[order]
 
 
-def message_reuse():
-    """Retokenize a long unchanged body, then vary only the final question."""
+def message_reuse(inline=False):
+    """Keep the notes fixed. Change the last question in this message or the next."""
     samples = [
         "W-1234 San Juan #212-42 cable [OH-A1-6] 12.3 KV \n",
         "海賊王に俺はなる 🏴‍☠️ mañana piñata e\u0301 - 20311292031.   \n\t",
@@ -171,6 +171,8 @@ def message_reuse():
             group = "open" if i == 0 else "retry" if i <= 8 else "edit"
             rows = [{"role": "system", "content": notes},
                     {"role": "user", "content": f"Repeat the code {key} and nothing else."}]
+            if inline:
+                rows = [{"role": "user", "content": notes + " " + rows[-1]["content"]}]
             yield f"{idx}-{group}-{i}", rows, 96, None
 
 
@@ -261,6 +263,8 @@ if __name__ == "__main__":
                        help="open dispatch sheets (default 8) and return for a different code on each")
     suite.add_argument("--message-reuse", action="store_true",
                        help="retry and edit prompts with unchanged English and multilingual bodies (131072 context)")
+    suite.add_argument("--inline-edits", action="store_true",
+                       help="retry and edit the question inside a single 100K or 121K user message")
     suite.add_argument("--long-orders", action="store_true",
                        help="switch among four 20K–116K documents, edit, retry and extend (131072 context)")
     suite.add_argument("--pasted-orders", type=int, nargs="?", const=16, metavar="SHEETS",
@@ -294,8 +298,8 @@ if __name__ == "__main__":
         if args.pasted_orders < 1:
             parser.error("--pasted-orders needs at least one sheet")
         rows = pasted_orders(args.pasted_orders)
-    elif args.message_reuse:
-        rows = message_reuse()
+    elif args.message_reuse or args.inline_edits:
+        rows = message_reuse(args.inline_edits)
     elif args.long_orders:
         rows = long_orders()
     elif args.orders:
@@ -323,7 +327,7 @@ if __name__ == "__main__":
             result = dict(case=name, **request(args.url, messages, count, expected, args.reasoning_effort))
             if args.reasoning_effort:
                 result["reasoning_effort"] = args.reasoning_effort
-            if args.message_reuse:
+            if args.message_reuse or args.inline_edits:
                 doc, group, _ = name.split("-")
                 if group == "open":
                     body_checks[doc] = result["sha256"]

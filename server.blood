@@ -91,7 +91,7 @@ pub fn tokenize_request(tok: TekkenTokenizer, request: str, history: Vec<PrefixC
     body.push_str(request)
     let .Some(creq) = parse_chat_body(body) else { return .None }
     if !valid_effort(creq.effort) { return .None }
-    .Some(encode_chat_cached(tok, creq.msgs, creq.effort, history))
+    .Some(encode_chat_cached(tok, creq.msgs, creq.effort, history, []))
 }
 
 // Give every event in a completion the same request timestamp. Encode
@@ -723,7 +723,7 @@ pub fn cmd_serve(
                     continue
                 }
                 let created = std.time.wall_ns() / 1000000000
-                let prompt = encode_chat_cached(tok, creq.msgs, creq.effort, caches)
+                let prompt = encode_chat_cached(tok, creq.msgs, creq.effort, caches, pool.entries)
                 let plen = prompt.len().to_i32()
                 if plen > max_ctx {
                     send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"prompt has $plen tokens, context is $max_ctx\"}}")
