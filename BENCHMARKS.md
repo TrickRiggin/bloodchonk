@@ -238,6 +238,73 @@ Screening has a fixed cost. The 312 comparisons below used real model inputs and
 
 At 6,144 keys the two paths were essentially tied. The engine switches at 6,656 keys for batches with at least 128 local queries and a complete prior set of 2,048 keys. The [differential suite](tests/test_exact.py) checks the three lengths around the switch and the three query sizes around 128.
 
+### Grouping expert work for prefill
+
+A token selects ten routed experts. In the same prompt some experts receive hundreds of assignments while others receive only a handful. From 3,072 input rows, [the dispatcher](cuda/bc_moe.cu) now splits each expert's list into segments of up to 128 assignments. Segments of 65–128 use the larger tile. A second launch processes only the shorter segments, including the tail of each long list. Each assignment still lands in its original slot for the final sum.
+
+These are median times for a full target pass on the four Sparks. Each width ran six times per method with the order rotated. We checked the chosen token, hidden rows, convolution and recurrent state, attention cache and index bytes across methods. The control used one tile size for each whole prompt. The experiment tried two or three sizes as early as 1,024 rows.
+
+| Prompt rows | One size (ms) | 64 and 128 (ms) | 32, 64 and 128 (ms) |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 424.391 | 427.970 | 428.004 |
+| 1,281 | 529.109 | 529.970 | 533.014 |
+| 2,048 | 717.868 | 719.060 | 719.575 |
+| 2,061 | 776.188 | 774.898 | 775.630 |
+| 3,072 | 1,023.152 | 1,015.093 | 1,016.416 |
+| 4,096 | 1,319.532 | 1,301.471 | 1,303.622 |
+| 5,137 | 1,676.644 | 1,651.608 | 1,653.359 |
+| 6,144 | 1,929.522 | 1,893.381 | 1,894.424 |
+| 6,840 | 2,147.372 | 2,105.745 | 2,099.771 |
+| 8,192 | 2,520.522 | 2,477.728 | 2,477.246 |
+| 12,288 | 3,693.814 | 3,663.532 | 3,663.159 |
+| 16,384 | 4,872.247 | 4,842.953 | 4,846.320 |
+
+The two-size version saved 42.8 ms at 8,192 rows. Using a third launch for the smallest segments gave little additional benefit. The engine keeps the original dispatch below 3,072 rows.
+
+### Sharing activations across output channels
+
+For FP8 matrix-vector operations with at least 1,024 output channels, one warp can reuse the same input values across several channels. The [dense kernel](cuda/bc_dense.cu) preserves the multiply and add order for each output. The first experiment paired channels for eight-row groups. These are median target pass times for 18 passes per method and width, with the order rotated. Both methods used the same four Sparks and the same weight load.
+
+| Target rows | One channel (ms) | Two channels (ms) |
+| ---: | ---: | ---: |
+| 8 | 52.323 | 51.581 |
+| 16 | 73.517 | 70.068 |
+| 24 | 97.048 | 88.294 |
+| 32 | 119.915 | 107.619 |
+| 48 | 163.899 | 145.351 |
+| 64 | 203.908 | 178.833 |
+
+The second experiment handled the partial group in the same launch. It checked all six methods at each width, rotating their order over twelve passes. The table compares the first experiment’s eight-row grouping with a four-row, four-channel group that can guard its last stores. The eight-row method still used the older single-channel path below eight rows and launched a separate kernel for any remainder.
+
+| Target rows | Eight rows plus remainder (ms) | Four rows per group (ms) |
+| ---: | ---: | ---: |
+| 4 | 43.101 | 41.638 |
+| 5 | 46.291 | 45.849 |
+| 6 | 49.240 | 48.581 |
+| 7 | 51.786 | 51.292 |
+| 8 | 53.623 | 53.834 |
+| 9 | 74.527 | 59.347 |
+| 10 | 77.606 | 61.937 |
+| 11 | 79.866 | 64.239 |
+| 12 | 81.836 | 66.065 |
+| 13 | 83.146 | 68.466 |
+| 14 | 86.403 | 70.679 |
+| 15 | 88.179 | 72.695 |
+| 16 | 72.724 | 74.203 |
+| 17 | 92.175 | 76.653 |
+| 20 | 98.732 | 84.744 |
+| 23 | 103.980 | 90.454 |
+| 27 | 115.590 | 99.335 |
+| 31 | 122.718 | 109.725 |
+| 37 | 137.367 | 124.806 |
+| 47 | 160.293 | 145.976 |
+| 51 | 171.994 | 154.953 |
+| 63 | 195.697 | 179.322 |
+
+The engine keeps two channels per warp for whole groups of eight rows and four channels per warp for other batches of at least four rows. Both require compatible channel counts and aligned inputs. The timings are for a complete target pass, including all layers. The checks compared the chosen IDs, hidden rows, recurrent and convolution state, attention keys and indices on each rank.
+
+The [conversion test](tests/test_unpack.cu) compares all 65,536 packed FP8 pairs and 536,870,912 MXFP4 values against independent formulas. It also checks four deliberately wrong results. Both CUDA 13.0 and 13.2.1 passed on all four Sparks. A separate experiment with newer conversion instructions gave no consistent speed advantage on the whole model.
+
 ### Expert verification
 
 On GB10 the decoder can unpack pairs of four-bit expert weights directly. We tried sharing that work over groups of five expert assignments. The extra logic slowed several small batches, so only verification batches with at least 24 rows use the grouped version. Here are the medians of 18 interleaved runs per width. Each run compared selected tokens, final hidden rows, recurrent state and attention data. These timings measure a single target pass over a fixed token sequence.

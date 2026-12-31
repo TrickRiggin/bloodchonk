@@ -65,6 +65,8 @@ export LD_LIBRARY_PATH="\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD
 cd ~/bloodchonk
 $TEST_PYTHON tests/test_kernels.py
 $TEST_PYTHON tests/test_draft.py
+nvcc -O3 -std=c++17 -arch=sm_121a tests/test_unpack.cu -o cuda/build/test_unpack
+./cuda/build/test_unpack
 EOF
     ;;
   build-blood)

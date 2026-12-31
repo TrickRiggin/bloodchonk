@@ -7,7 +7,9 @@
 // assignments by expert. Tensor-core tiles share 32 to 128 rows per CTA.
 
 #include "bc_common.cuh"
+#include "bc_unpack.cuh"
 #include <algorithm>
+#include <type_traits>
 
 extern "C" cudaStream_t bc_get_stream();
 
@@ -133,17 +135,6 @@ __global__ void bc_moe_reduce_slots_kernel(
 // ============================================================================
 // 1. M == 1 Direct MXFP4 Up + Fused ClampedReLU2(16.0) (__ldcs streaming weights)
 // ============================================================================
-
-// Each nibble addresses an exact BF16 magnitude. Restore the four
-// sign bits with a separate byte permutation, including negative zero.
-__device__ __forceinline__ uint2 bc_e2m1_quad(uint32_t packed) {
-    unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, packed);
-    unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, packed);
-    hi |= __byte_perm(0x00008000u, 0u, (packed >> 3) & 0x1111u);
-    unsigned a = __byte_perm(lo, hi, 0x5140u);
-    unsigned b = __byte_perm(lo, hi, 0x7362u);
-    return make_uint2(a, b);
-}
 
 // Decode keeps the original FP32 dot and applies the E8M0 scale *after*
 // the eight products. Only conversion of the E2M1 inputs is vectorized.
@@ -635,40 +626,6 @@ __global__ void bc_moe_mxfp4_down_grouped_kernel(
 // Up applies ClampedReLU2 and stores BF16. Down keeps FP32 for the slot sum.
 // ============================================================================
 
-// Applying the power-of-two BF16 scale is exact for normal exponents.
-__device__ __forceinline__ uint2 bc_mxfp4_quad(uint32_t packed, __nv_bfloat162 scale) {
-    uint2 raw = bc_e2m1_quad(packed);
-    unsigned a = raw.x, b = raw.y;
-    __nv_bfloat162 f = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a), scale);
-    __nv_bfloat162 g = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b), scale);
-    return make_uint2(*reinterpret_cast<const uint32_t*>(&f), *reinterpret_cast<const uint32_t*>(&g));
-}
-
-__device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_bfloat16* dst, int base) {
-    uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
-    if (e_sf >= 2u && e_sf <= 250u) {
-        const __nv_bfloat162 scale = __float2bfloat162_rn(bc_ue8m0_to_f32(e_sf));
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            uint2 a = bc_mxfp4_quad(words[w], scale);
-            uint2 b = bc_mxfp4_quad(words[w] >> 16, scale);
-            *reinterpret_cast<uint4*>(&dst[base ^ (w * 8)]) = make_uint4(a.x, a.y, b.x, b.y);
-        }
-    } else {
-        float sc = bc_ue8m0_to_f32(e_sf);
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            uint32_t p = words[w];
-            __nv_bfloat162 out[4];
-            out[0] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p) * sc,       bc_e2m1_to_f32(p >> 4) * sc));
-            out[1] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 8) * sc,  bc_e2m1_to_f32(p >> 12) * sc));
-            out[2] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 16) * sc, bc_e2m1_to_f32(p >> 20) * sc));
-            out[3] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 24) * sc, bc_e2m1_to_f32(p >> 28) * sc));
-            *reinterpret_cast<uint4*>(&dst[base ^ (w * 8)]) = *reinterpret_cast<const uint4*>(out);
-        }
-    }
-}
-
 template<int BM, int BN, int BK, int WM, int WN>
 struct ExpertTile {
     static constexpr int rows = BM, cols = BN, depth = BK;
@@ -677,7 +634,7 @@ struct ExpertTile {
     static_assert(BN * BK == threads * 32); // one MXFP4 block per thread
 };
 
-template<bool IS_UP, class Tile>
+template<bool IS_UP, class Tile, int First>
 __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     const __nv_bfloat16* __restrict__ X,
     const int32_t* __restrict__ uniq_exp,
@@ -706,6 +663,11 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     const int wm = (warp / (BN / WN)) * WM, wn = (warp % (BN / WN)) * WN;
     const int group = lane >> 2, t4 = lane & 3;
     const int beg = exp_off[u], count = exp_off[u+1] - beg;
+    // The list uses 128-row segments. Give a partial segment to
+    // exactly one of the two kernels, without changing pair order.
+    if constexpr (First > 0) {
+        if (count < First || count > BM) return;
+    }
     const int expert = uniq_exp[u];
     const int bytes = K_dim / 2, blocks = K_dim / 32;
     const int r = tid / (BK / 32), sub = tid % (BK / 32);
@@ -828,28 +790,33 @@ static int expert_tile_shift(int m, int topk, int hidden, int latent) {
     // The shifts encode 32, 64 or 128 rows. Only the two model-sized
     // projections divide evenly into the larger unguarded tiles.
     if (m < 1024 || topk != 10 || hidden != 1792 || latent != 1536 || bc_verifying) return 5;
-    return m >= 8192 ? 7 : 6;
+    return m >= 3072 ? 7 : 6;
 }
 
 template<bool IS_UP>
 static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns,
                               const __nv_bfloat16* x, const uint8_t* w, const uint8_t* sf,
                               void* y, int topk, int n, int k, float clamp, float inv) {
-    auto launch = [&](auto tile) {
+    auto launch = [&](auto tile, auto first) {
         using Tile = decltype(tile);
         dim3 grid((columns + Tile::cols - 1) / Tile::cols, max_u);
-        bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile><<<grid, Tile::threads, 0, st>>>(
+        bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile, decltype(first)::value><<<grid, Tile::threads, 0, st>>>(
             x, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
             w, sf, y, topk, n, k, clamp, inv);
     };
+    constexpr std::integral_constant<int, 0> all{};
     if (shift == 7) {
-        // The down projection also accepts a range of 64-aligned columns.
-        if (!IS_UP && columns % 128) launch(ExpertTile<128, 64, 64, 64, 32>{});
-        else launch(ExpertTile<128, 128, 64, 64, 32>{});
+        // Keep long groups on the large tile. A second launch visits
+        // the same list but only processes groups of at most 64.
+        constexpr std::integral_constant<int, 65> large{};
+        constexpr std::integral_constant<int, 1> small{};
+        if (!IS_UP && columns % 128) launch(ExpertTile<128, 64, 64, 64, 32>{}, large);
+        else launch(ExpertTile<128, 128, 64, 64, 32>{}, large);
+        launch(ExpertTile<64, 64, 128, 32, 16>{}, small);
     } else if (shift == 6) {
-        launch(ExpertTile<64, 64, 128, 32, 16>{});
+        launch(ExpertTile<64, 64, 128, 32, 16>{}, all);
     } else {
-        launch(ExpertTile<32, 64, 128, 16, 16>{});
+        launch(ExpertTile<32, 64, 128, 16, 16>{}, all);
     }
 }
 

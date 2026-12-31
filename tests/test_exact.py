@@ -179,6 +179,8 @@ def dense(c, full):
     shapes += [(m, 128, 256) for m in (9, 13, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128,
                                          129, 191, 192, 193, 255, 256, 511, 1023, 1024, 1025,
                                          2049, 4095, 4096, 8191, 8192, 16383, 16384)]
+    # Two and four channels per warp, including partial blocks.
+    shapes += [(m, n, 256) for m in range(3, 10) for n in (1022, 1024, 1025, 1026, 1028)]
     # Same accumulator bits when the last tile is repacked for the ring.
     shapes += [(m, 5632, 256) for m in (255, 256, 257, 383, 384, 385)]
     if full:
@@ -247,7 +249,7 @@ def experts(c, full, verify=False):
         w1, s1 = weights(n, k)
         w2, s2 = weights(k, n)
         rows = (1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 64, 128, 256, 512, 1023, 1024, 1025, 2048,
-                4096, 6554, 8191, 8192, 8193, 16384) if large else MATRIX
+                3071, 3072, 3073, 4096, 6554, 8191, 8192, 8193, 16384) if large else MATRIX
         if verify:
             rows = ((9, 12, 16, 23, 24, 25, 31, 32, 33, 48, 63, 64) if large
                     else (9, 12, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 49, 55, 63, 64))
@@ -269,6 +271,16 @@ def experts(c, full, verify=False):
                         ids[:5 + tail, tail + 1] = tail
             if m > 64:
                 ids[::2, 0] = 0  # Skew, duplicate assignments and long lists.
+            if large and m in (3071, 3072, 3073, 8193):
+                # Force groups on both sides of the 64-row dispatch and
+                # 128-row segmentation boundaries. Include a second tile
+                # with exactly 64 and 65 remaining assignments.
+                counts = (31, 32, 33, 63, 64, 65, 127, 128, 129, 192, 193, 256)
+                for j, count in enumerate(counts):
+                    expert = ne - 1 - j
+                    ids[ids == expert] = 0
+                    ids[sum(counts[:j]):sum(counts[:j+1]), 1] = expert
+                    assert np.count_nonzero(ids == expert) == count
             wt = rng.random((m, topk), dtype=np.float32)
             act = np.zeros((m * topk, n), np.uint16)
             y = np.zeros((m, k), np.uint16)
@@ -310,7 +322,7 @@ def experts(c, full, verify=False):
 
                 buffers = [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)]
                 c.compare(f"columns m={m} n={n} k={k}", interleaved, buffers)
-                if m in (4096, 8193, 16384):
+                if m in (3072, 4096, 8193, 16384):
                     # The registered down path allows 64-column slices even
                     # when the corresponding up projection uses 128-row tiles.
                     c.compare(f"columns64 m={m} n={n} k={k}",
@@ -618,6 +630,10 @@ def verify_batches(c, full):
         experts(c, full, verify=True)
         shapes = [(m, n, 256) for m in range(9, 65) for n in (40, 65, 128)]
         shapes += [(m, 136, 257) for m in (9, 16, 23, 32, 33, 63, 64)]
+        # Every possible tail, including a final partial four-channel block.
+        shapes += [(m, n, 272) for m in range(9, 25) for n in (1026, 1028)]
+        shapes += [(m, n, k) for m in (16, 24, 31, 48, 64)
+                   for n, k in ((1022, 272), (1024, 256), (1025, 272), (1024, 257))]
         if full:
             shapes += [(m, n, k) for m in (9, 16, 23, 32, 33, 63, 64)
                        for n, k in ((7680, 5632), (5632, 640), (128, 5632))]

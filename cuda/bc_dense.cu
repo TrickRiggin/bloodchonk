@@ -2,6 +2,7 @@
 // ClampedReLU2(16.0), FP32 Router + sigmoid_bias_topk (512->10, scale=3.16), FP32 LM Head & Argmax.
 
 #include "bc_common.cuh"
+#include "bc_unpack.cuh"
 #include <type_traits>
 #include <float.h>
 #include <cuda.h>
@@ -161,6 +162,68 @@ __global__ void bc_gemv_small_kernel(
         TILED ? blockIdx.y : blockIdx.x, X, W, W_scale, Y, N, K, clamp_scale, inv_clamp_scale);
 }
 
+// A warp shares each activation vector across adjacent output channels.
+// Preserve the 16-wide accumulation order for each result. In a partial
+// group the unused lanes read row zero of that group and never store.
+template<int M, int Channels, bool Tail, bool F32, bool ACT>
+__global__ void bc_gemv_channels(
+    const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ weights,
+    const float* __restrict__ scale, void* __restrict__ y, int n, int k,
+    float clamp, float inv, int batch
+) {
+    int lane = threadIdx.x & 31;
+    int block = blockIdx.y;
+    int first = ((block * blockDim.x + threadIdx.x) >> 5) * Channels;
+    if (first >= n) return;
+    const int left = batch - (int)blockIdx.x * M;
+    x += (int64_t)blockIdx.x * M * k;
+    y = (uint8_t*)y + (int64_t)blockIdx.x * M * n * (F32 ? 4 : 2);
+    float sum[M][Channels] = {};
+    #pragma unroll 1
+    for (int col = lane * 16; col < k; col += 512) {
+        float2 w[Channels][8];
+        #pragma unroll
+        for (int z = 0; z < Channels; ++z) {
+            const auto* p = weights + (int64_t)(first + z) * k + col;
+            const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(p));
+            const auto* pair = reinterpret_cast<const uint16_t*>(&raw);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) w[z][j] = bc_fp8x2_to_f32x2(pair[j]);
+        }
+        #pragma unroll
+        for (int r = 0; r < M; ++r) {
+            const auto* p = reinterpret_cast<const uint4*>(x + (Tail && r >= left ? 0 : r) * k + col);
+            uint4 a = p[0], b = p[1];
+            const __nv_bfloat162* rows[2] = {reinterpret_cast<const __nv_bfloat162*>(&a),
+                                             reinterpret_cast<const __nv_bfloat162*>(&b)};
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 v = __bfloat1622float2(rows[j / 4][j & 3]);
+                #pragma unroll
+                for (int z = 0; z < Channels; ++z) {
+                    sum[r][z] = fmaf(w[z][j].x, v.x, sum[r][z]);
+                    sum[r][z] = fmaf(w[z][j].y, v.y, sum[r][z]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int z = 0; z < Channels; ++z) {
+        int row = first + z;
+        float s = scale[row];
+        #pragma unroll
+        for (int r = 0; r < M; ++r) {
+            float v = bc_warp_sum(sum[r][z]);
+            if (!lane && (!Tail || r < left)) {
+                v *= s;
+                if constexpr (ACT) v = bc_clamped_relu2_f32(v, clamp, inv);
+                if constexpr (F32) ((float*)y)[r * n + row] = v;
+                else ((__nv_bfloat16*)y)[r * n + row] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+}
+
 // The gate and latent projection share their input. Submit both small
 // grids together, preserving the FP32 router and the FP8 row scales.
 template<int M>
@@ -303,8 +366,8 @@ __global__ void bc_gemm_mma_kernel(
                         __nv_bfloat162 out0[4], out1[4];
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            out0[j] = __float22bfloat162_rn(bc_fp8x2_to_f32x2(wp16[j]));
-                            out1[j] = __float22bfloat162_rn(bc_fp8x2_to_f32x2(wp16[j + 4]));
+                            out0[j] = bc_fp8_to_bf16_pair(wp16[j]);
+                            out1[j] = bc_fp8_to_bf16_pair(wp16[j + 4]);
                         }
                         *reinterpret_cast<uint4*>(&sB[r][col])     = *reinterpret_cast<const uint4*>(out0);
                         *reinterpret_cast<uint4*>(&sB[r][col + 8]) = *reinterpret_cast<const uint4*>(out1);
@@ -447,7 +510,7 @@ __device__ __forceinline__ void bc_unpack_weights(
             __nv_bfloat162 values[4];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                values[j] = __float22bfloat162_rn(bc_fp8x2_to_f32x2(v[4*half+j]));
+                values[j] = bc_fp8_to_bf16_pair(v[4*half+j]);
             }
             *reinterpret_cast<uint4*>(&b[row][bc_tile_col<BK>(row, col + 8*half)]) = *reinterpret_cast<const uint4*>(values);
         }
@@ -829,8 +892,28 @@ static int32_t dispatch_linear(
         }
     }
     if (vectors) {
-        // Adjacent CTAs share a weight tile in L2. Full groups leave
-        // at most seven actual rows to the normal exact tail dispatch.
+        if constexpr (IS_FP8) {
+            // Keep a full 8x2 group when possible. Four channels per
+            // warp let us include leftover rows in the same launch.
+            if (N >= 1024 && N % 2 == 0 && M % 8 == 0) {
+                bc_gemv_channels<8, 2, false, OUT_F32, APPLY_ACT>
+                    <<<dim3(M / 8, (N + 7) / 8), 128, 0, st>>>(
+                        X, (const uint8_t*)W, W_scale, Y, N, K, clamp_scale, inv_cs, M);
+                return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            }
+            if (N >= 1024 && N % 4 == 0 && M >= 4) {
+                const dim3 grid((M + 3) / 4, (N + 15) / 16);
+                if (M % 4) {
+                    bc_gemv_channels<4, 4, true, OUT_F32, APPLY_ACT><<<grid, 128, 0, st>>>(
+                        X, (const uint8_t*)W, W_scale, Y, N, K, clamp_scale, inv_cs, M);
+                } else {
+                    bc_gemv_channels<4, 4, false, OUT_F32, APPLY_ACT><<<grid, 128, 0, st>>>(
+                        X, (const uint8_t*)W, W_scale, Y, N, K, clamp_scale, inv_cs, M);
+                }
+                return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            }
+        }
+        // Other shapes can leave at most seven rows for the exact tail.
         if (M > 8 && N > 64) {
             int full = M / 8;
             bc_gemv_small_kernel<8, IS_FP8, OUT_F32, APPLY_ACT, true>
