@@ -48,7 +48,8 @@ def request(url, messages, count):
     response = conn.getresponse()
     if response.status != 200:
         raise RuntimeError((response.status, response.read()[:512]))
-    first = None
+    first = {}
+    metadata = None
     finish = None
     pieces = []
     done = False
@@ -59,21 +60,28 @@ def request(url, messages, count):
             done = True
             break
         event = json.loads(raw[6:])
+        event_key = event["id"], event["created"], event["model"]
+        if metadata is None:
+            metadata = event_key
+        if metadata != event_key:
+            raise ValueError("Request ID, creation time or model changed during stream")
         req_id = event["id"]
         choice = event["choices"][0]
         if choice.get("finish_reason"):
             finish = choice["finish_reason"]
         delta = choice["delta"]
+        # The role event and the implicit [THINK] marker are not text.
         for field in ("reasoning_content", "content"):
             if delta.get(field):
-                if first is None:
-                    first = time.perf_counter()
+                if field not in first:
+                    first[field] = round(1000 * (time.perf_counter() - t0), 3)
                 pieces.append([field, delta[field]])
     end = time.perf_counter()
     conn.close()
     if not done or not pieces or finish not in ("stop", "length"):
         raise RuntimeError("No visible tokens or incomplete SSE stream")
-    return dict(req_id=req_id, finish=finish, max_tokens=count, first_ms=round(1000*(first-t0), 3),
+    return dict(req_id=req_id, finish=finish, max_tokens=count, first_ms=min(first.values()),
+                first_reasoning_ms=first.get("reasoning_content"), first_answer_ms=first.get("content"),
                 total_ms=round(1000*(end-t0), 3), pieces=len(pieces),
                 sha256=hashlib.sha256(json.dumps(pieces, ensure_ascii=False).encode()).hexdigest())
 

@@ -310,7 +310,7 @@ priv fn cmd_prefill(
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         provide { BlCuda } {
             provide { BlFabric } {
                 let args = std.os.args()

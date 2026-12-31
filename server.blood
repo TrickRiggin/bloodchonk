@@ -175,10 +175,23 @@ priv fn parse_chat_body(body: std.bytes.Bytes, max_ctx: i32) -> Option<ChatReq> 
     .Some(ChatReq { model: model, msgs: msgs, max_tokens: max_t, stream: stream })
 }
 
-priv fn make_sse(req_id: str, model: str, delta_json: str, finish: str) -> str {
+// Give every event in a completion the same request timestamp. Encode
+// invariant fields once, then only the UTF-8 delta for each output piece.
+priv fn sse_prefix(req_id: str, model: str, created: i64) -> str {
     let jid = std.json.encode(req_id)
     let jmod = std.json.encode(model)
-    "data: {\"id\":$jid,\"object\":\"chat.completion.chunk\",\"created\":1798700000,\"model\":$jmod,\"choices\":[{\"index\":0,\"delta\":$delta_json,\"finish_reason\":$finish}]}\n\n"
+    "data: {\"id\":$jid,\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$jmod,\"choices\":[{\"index\":0,\"delta\":"
+}
+
+priv fn make_sse(prefix: str, delta_json: str, finish: str) -> str {
+    "$prefix$delta_json,\"finish_reason\":$finish}]}\n\n"
+}
+
+priv fn stream_nodelay(client: std.os.Fd) -> bool needs { std.os.Libc } {
+    let fd = client.borrow().raw_fd()
+    let on = std.os.SockOpt { value: 1 }
+    let rc = std.os.Libc.setsockopt(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, on, 4) catch { _ => return false }
+    rc == 0
 }
 
 // All ranks restore the same prefix and process only the remaining rows.
@@ -403,7 +416,7 @@ pub fn lockstep_decode_round(
 }
 
 priv fn emit_tok_rank0(
-    tok: TekkenTokenizer, tid: i32, stream_sse: bool, client: std.os.Fd, req_id: str, model_name: str,
+    tok: TekkenTokenizer, tid: i32, stream_sse: bool, client: std.os.Fd, prefix: str,
     mut in_think: bool, mut pending_utf8: Vec<u8>, mut out_reas: str, mut out_cont: str
 ) needs { std.sys.Net } {
     if tid == THINK_START { in_think = true; pending_utf8 = []; return }
@@ -419,13 +432,13 @@ priv fn emit_tok_rank0(
         out_reas.push(s)
         if stream_sse {
             let jr = std.json.encode(s)
-            let _ = send_str(client, make_sse(req_id, model_name, "{\"reasoning_content\":$jr}", "null"))
+            let _ = send_str(client, make_sse(prefix, "{\"reasoning_content\":$jr}", "null"))
         }
     } else {
         out_cont.push(s)
         if stream_sse {
             let jc = std.json.encode(s)
-            let _ = send_str(client, make_sse(req_id, model_name, "{\"content\":$jc}", "null"))
+            let _ = send_str(client, make_sse(prefix, "{\"content\":$jc}", "null"))
         }
     }
 }
@@ -434,7 +447,7 @@ pub fn cmd_serve(
     pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, fabric_port: i32,
     http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32
 ) -> u8
-    needs { std.sys.Stdio, std.sys.Net, BlCuda, BlFabric }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc, BlCuda, BlFabric }
     fails { std.sys.IoError, LoadError }
 {
     if BlCuda.init(0) != 0 { fail LoadError { msg: "bc_init failed" } }
@@ -509,6 +522,7 @@ pub fn cmd_serve(
                                 std.sys.Net.close_quiet(move client); continue
                             }
                             .Some(creq) => {
+                                let created = std.time.wall_ns() / 1000000000
                                 let prompt = encode_chat_messages(tok, creq.msgs)
                                 let plen = prompt.len().to_i32()
                                 if plen > max_ctx {
@@ -528,10 +542,12 @@ pub fn cmd_serve(
                                 for t in prompt { p32.push(t.to_i32()) }
                                 assert BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) == 0
 
+                                let prefix = if creq.stream { sse_prefix(req_id, creq.model, created) } else { "" }
+                                let nodelay = creq.stream && stream_nodelay(client)
                                 if creq.stream {
                                     let shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                                    shdr.push(make_sse(prefix, "{\"role\":\"assistant\"}", "null"))
                                     let _ = send_str(client, shdr)
-                                    let _ = send_str(client, make_sse(req_id, creq.model, "{\"role\":\"assistant\"}", "null"))
                                 }
 
                                 let tr0 = BlCuda.timer_ns()
@@ -553,7 +569,7 @@ pub fn cmd_serve(
                                 let pos = plen
                                 let cur_tok = seed
                                 let hit_eos = (seed == EOS_TOKEN.to_i32())
-                                emit_tok_rank0(tok, seed, creq.stream, client, req_id, creq.model, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
+                                emit_tok_rank0(tok, seed, creq.stream, client, prefix, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
 
                                 while gen_cnt < max_gen && !hit_eos {
                                     rounds += 1
@@ -562,7 +578,7 @@ pub fn cmd_serve(
                                         if gen_cnt >= max_gen { break }
                                         gen_cnt += 1
                                         if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
-                                        emit_tok_rank0(tok, tid, creq.stream, client, req_id, creq.model, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
+                                        emit_tok_rank0(tok, tid, creq.stream, client, prefix, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
                                     }
                                 }
 
@@ -574,7 +590,7 @@ pub fn cmd_serve(
 
                                 let finish = if hit_eos { "\"stop\"" } else { "\"length\"" }
                                 if creq.stream {
-                                    let _ = send_str(client, make_sse(req_id, creq.model, "{}", finish))
+                                    let _ = send_str(client, make_sse(prefix, "{}", finish))
                                     let _ = send_str(client, "data: [DONE]\n\n")
                                 } else {
                                     let jid = std.json.encode(req_id)
@@ -586,12 +602,12 @@ pub fn cmd_serve(
                                     } else {
                                         "{\"role\":\"assistant\",\"content\":$jc}"
                                     }
-                                    let resp = "{\"id\":$jid,\"object\":\"chat.completion\",\"created\":1798700000,\"model\":$jmod,\"choices\":[{\"index\":0,\"message\":$msg_j,\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$plen,\"prompt_tokens_details\":{\"cached_tokens\":$hit_toks},\"completion_tokens\":$gen_cnt,\"total_tokens\":${plen + gen_cnt}}}"
+                                    let resp = "{\"id\":$jid,\"object\":\"chat.completion\",\"created\":$created,\"model\":$jmod,\"choices\":[{\"index\":0,\"message\":$msg_j,\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$plen,\"prompt_tokens_details\":{\"cached_tokens\":$hit_toks},\"completion_tokens\":$gen_cnt,\"total_tokens\":${plen + gen_cnt}}}"
                                     send_json(client, "200 OK", resp)
                                 }
                                 let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
                                 std.sys.Net.close_quiet(move client)
-                                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms\n")?
+                                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay\n")?
                             }
                         }
                     } else {
