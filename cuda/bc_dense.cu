@@ -803,6 +803,18 @@ int32_t bc_clamped_relu2(uint64_t d_x_bf16, uint64_t d_y_bf16, int64_t n, float 
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
+int32_t bc_select_experts(
+    uint64_t d_logits_scratch_f32, uint64_t d_bias_f32,
+    uint64_t d_out_ids_i32, uint64_t d_out_wts_f32,
+    int32_t m, int32_t num_experts, int32_t topk, float routed_scale
+) {
+    bc_sigmoid_bias_topk_kernel<<<m, 128, 0, bc_get_stream()>>>(
+        (const float*)d_logits_scratch_f32, (const float*)d_bias_f32,
+        (int32_t*)d_out_ids_i32, (float*)d_out_wts_f32,
+        m, num_experts, topk, routed_scale);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
 int32_t bc_router_topk(
     uint64_t d_x_bf16, uint64_t d_gate_w_bf16, uint64_t d_bias_f32,
     uint64_t d_logits_scratch_f32, uint64_t d_out_ids_i32, uint64_t d_out_wts_f32,
@@ -814,11 +826,8 @@ int32_t bc_router_topk(
             (void*)d_logits_scratch_f32, m, num_experts, h, 0.0f) != 0) {
         return -1;
     }
-    bc_sigmoid_bias_topk_kernel<<<m, 128, 0, bc_get_stream()>>>(
-        (const float*)d_logits_scratch_f32, (const float*)d_bias_f32,
-        (int32_t*)d_out_ids_i32, (float*)d_out_wts_f32,
-        m, num_experts, topk, routed_scale);
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+    return bc_select_experts(d_logits_scratch_f32, d_bias_f32, d_out_ids_i32, d_out_wts_f32,
+                             m, num_experts, topk, routed_scale);
 }
 
 int32_t bc_argmax_local_f32(

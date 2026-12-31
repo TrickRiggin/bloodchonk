@@ -614,6 +614,23 @@ pub fn forward_chunk(
     for spec in plan {
         let blk = w.blocks[spec.block_idx.to_u64()]
 
+        let partition = spec.ffn_kind == FFN_MOE && tp == 4
+        if partition {
+            // Both projections consume the shortcut from the preceding block.
+            // Keep the original column reduction order and split output rows.
+            let gates = MOE_EXPERTS / tp
+            let latent = MOE_LATENT / tp
+            let slot = BlFabric.shortcut_slot(m)
+            assert slot != 0
+            let off = (w.rank * latent).to_u64()
+            let scale = if blk.down_proj_sc == 0 { 0u64 } else { blk.down_proj_sc + off * 4 }
+            let stride = if scale == 0 { 2u64 } else { 1u64 }
+            let gate_w = blk.gate_w + (w.rank * gates * H).to_u64() * 2
+            let down = blk.down_proj + off * H.to_u64() * stride
+            assert BlCuda.linear_f32(buf.sc_in, gate_w, 0, slot, m, gates, H) == 0
+            assert BlCuda.linear(buf.sc_in, down, scale, slot + (m * gates).to_u64() * 4, m, latent, H) == 0
+            assert BlFabric.begin_shortcut(slot, m, stream) == 0
+        }
         if spec.is_gdp {
             let gi = spec.gdp_idx.to_u64()
             assert BlCuda.linear(buf.x_in, blk.gdp_wqkv_gate, blk.gdp_wqkv_gate_sc, buf.gdp_qkv, m, qkvg_l, H) == 0
@@ -691,6 +708,7 @@ pub fn forward_chunk(
                                            count, pos0 + first, 136, IDX_TOPK,
                                            buf.logits, (if m <= VERIFY_MAX { m.to_u64() } else { 0u64 }) * (VOCAB / tp).to_u64() * 4) == 0
             }
+            if partition { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in) == 0 }
             if split { assert BlFabric.gather_indices(buf.topk_idx, buf.valid_cnt, m, IDX_TOPK, pos0, stream) == 0 }
             let hint = if pos0 + m < IDX_TOPK { pos0 + m } else { IDX_TOPK }
             assert BlCuda.sparse_mqa_fp8_target(buf.dsa_qkv, st.dsa_kv[di], buf.topk_idx, buf.valid_cnt,
@@ -702,10 +720,16 @@ pub fn forward_chunk(
             // Only the routed experts consume the pre-mixer streams. Queue them
             // after staging the local attention result, then exchange that result
             // while the GPU is running the router and both expert projections.
+            if partition && spec.is_gdp { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in) == 0 }
             assert BlFabric.begin_bf16(buf.update, m.to_i64() * H.to_i64(), stream) == 0
-            assert BlCuda.router_topk(buf.sc_in, blk.gate_w, blk.router_bias, buf.router_lg,
-                                       buf.exp_ids, buf.exp_wts, m, H, MOE_EXPERTS, MOE_TOPK, ROUTED_SCALE) == 0
-            assert BlCuda.linear(buf.sc_in, blk.down_proj, blk.down_proj_sc, buf.lat_in, m, MOE_LATENT, H) == 0
+            if partition {
+                assert BlCuda.select_experts(buf.router_lg, blk.router_bias, buf.exp_ids, buf.exp_wts,
+                                              m, MOE_EXPERTS, MOE_TOPK, ROUTED_SCALE) == 0
+            } else {
+                assert BlCuda.router_topk(buf.sc_in, blk.gate_w, blk.router_bias, buf.router_lg,
+                                           buf.exp_ids, buf.exp_wts, m, H, MOE_EXPERTS, MOE_TOPK, ROUTED_SCALE) == 0
+                assert BlCuda.linear(buf.sc_in, blk.down_proj, blk.down_proj_sc, buf.lat_in, m, MOE_LATENT, H) == 0
+            }
             assert BlCuda.moe_mxfp4_forward(buf.lat_in, buf.exp_ids, buf.exp_wts,
                 blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, buf.lat_out,
                 m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0

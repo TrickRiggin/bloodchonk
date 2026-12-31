@@ -114,6 +114,7 @@ struct FabricState {
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t stage_ready = nullptr;
     int pending_buf = -1;
+    bool pending_shortcut = false;
     int64_t pending_elems = 0;
     uint64_t pending_dst = 0;
     cudaStream_t pending_stream = nullptr;
@@ -847,6 +848,57 @@ int32_t bc_fabric_barrier() {
     return fabric_allgather_arena(0, buf_idx);
 }
 
+// The routed shortcut starts from the pre-attention residual. Each rank
+// projects 128 FP32 router scores and 384 BF16 latent channels per row,
+// writing both matrices directly into the next registered send slot.
+// Exchange them while the GPU works on the independent attention mixer.
+static constexpr int BC_GATE_VECS = 128 * sizeof(float) / sizeof(uint4);
+static constexpr int BC_LATENT_VECS = 384 * sizeof(__nv_bfloat16) / sizeof(uint4);
+static constexpr size_t BC_SHORTCUT_BYTES = (BC_GATE_VECS + BC_LATENT_VECS) * sizeof(uint4);
+
+uint64_t bc_fabric_shortcut_slot(int32_t m) {
+    if (!g_fab.initialized || g_fab.world != 4 || g_fab.pending_buf >= 0 ||
+        m <= 0 || m * BC_SHORTCUT_BYTES > BC_SLOT_BYTES) return 0;
+    return (uint64_t)(g_fab.dev_arena + (g_fab.call_idx & 1u) * BC_ARENA_BYTES +
+                      (size_t)g_fab.rank * BC_SLOT_BYTES);
+}
+
+int32_t bc_fabric_begin_shortcut(uint64_t slot, int32_t m, uint64_t stream_handle) {
+    if (!slot || slot != bc_fabric_shortcut_slot(m)) return -1;
+    g_fab.pending_buf = (int)(g_fab.call_idx++ & 1u);
+    g_fab.pending_shortcut = true;
+    g_fab.pending_elems = m;
+    g_fab.pending_stream = (cudaStream_t)stream_handle;
+    return cudaEventRecord(g_fab.stage_ready, g_fab.pending_stream) == cudaSuccess ? 0 : -1;
+}
+
+__global__ void bc_collect_shortcut(const uint8_t* arena, uint4* gate, uint4* latent, int m) {
+    int peer = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto* src = reinterpret_cast<const uint4*>(arena + (size_t)peer * BC_SLOT_BYTES);
+    if (i < m * BC_GATE_VECS) {
+        gate[(i / BC_GATE_VECS * 4 + peer) * BC_GATE_VECS + i % BC_GATE_VECS] = src[i];
+    } else if (i < m * (BC_GATE_VECS + BC_LATENT_VECS)) {
+        int j = i - m * BC_GATE_VECS;
+        latent[(j / BC_LATENT_VECS * 4 + peer) * BC_LATENT_VECS + j % BC_LATENT_VECS] = src[i];
+    }
+}
+
+int32_t bc_fabric_finish_shortcut(uint64_t gate, uint64_t latent) {
+    if (!g_fab.pending_shortcut || g_fab.pending_buf < 0) return -1;
+    const int slot = g_fab.pending_buf;
+    const int m = (int)g_fab.pending_elems;
+    auto st = g_fab.pending_stream;
+    if (cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return -1;
+    if (fabric_allgather_arena(m * BC_SHORTCUT_BYTES, slot)) return -1;
+    g_fab.pending_shortcut = false;
+    g_fab.pending_buf = -1;
+    const auto* arena = g_fab.dev_arena + (size_t)slot * BC_ARENA_BYTES;
+    dim3 grid((m * (BC_GATE_VECS + BC_LATENT_VECS) + 127) / 128, 4);
+    bc_collect_shortcut<<<grid, 128, 0, st>>>(arena, (uint4*)gate, (uint4*)latent, m);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 // The indexer is replicated. During long prefill, assign contiguous query
 // rows to peers and exchange only the selected indices. Reconstruct each
 // row's deterministic causal length locally, including the uneven last row.
@@ -1006,7 +1058,7 @@ int32_t bc_fabric_begin_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_ha
 
 static int32_t finish_bf16(bool overlap) {
     if (!g_fab.initialized || g_fab.world == 1) return 0;
-    if (g_fab.pending_buf < 0) return -1;
+    if (g_fab.pending_buf < 0 || g_fab.pending_shortcut) return -1;
     const int buf_idx = g_fab.pending_buf;
     const size_t buf_base = (size_t)buf_idx * BC_ARENA_BYTES;
     const int64_t n_elems = g_fab.pending_elems;

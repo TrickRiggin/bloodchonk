@@ -49,10 +49,12 @@ def run(rank, master, port):
         "fabric_begin_bf16": [u, u, u], "fabric_finish_bf16": [], "stream_handle": [],
         "sync": [], "fabric_barrier": [],
         "fabric_gather_indices": [u, u, i, i, i, u],
+        "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
+        "fabric_finish_shortcut": [u, u],
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
-        fn.restype = u if name in ("alloc", "stream_handle") else i
+        fn.restype = u if name in ("alloc", "stream_handle", "fabric_shortcut_slot") else i
 
     def ok(fn, *args):
         rc = fn(*args)
@@ -118,11 +120,38 @@ def run(rank, master, port):
             if out.raw != gold:
                 errors.append(("indices" if ptr == ids else "counts", m))
             ok(lib.bc_free, ptr)
+    # Every quarter has different bytes. Verify the two output strides
+    # and all row boundaries, including rapid reuse of both exchange slots.
+    for m in widths:
+        rows = []
+        inputs = []
+        dest = []
+        for seed, n in enumerate((512, 768)):
+            pattern_bytes = random.Random(811 + seed).randbytes(4093)
+            whole = repeat(pattern_bytes, m * 4 * n // 2)
+            rows.append(whole)
+            inputs.append(b"".join(whole[t:t+n] for t in range(rank*n, len(whole), 4*n)))
+            ptr = lib.bc_alloc(len(whole))
+            if not ptr:
+                raise MemoryError(m)
+            dest.append(ptr)
+        raw = b"".join(inputs)
+        slot = lib.bc_fabric_shortcut_slot(m)
+        assert slot
+        ok(lib.bc_upload_u8, slot, raw, len(raw))
+        ok(lib.bc_fabric_begin_shortcut, slot, m, st)
+        ok(lib.bc_fabric_finish_shortcut, *dest)
+        for ptr, whole in zip(dest, rows):
+            out = C.create_string_buffer(len(whole))
+            ok(lib.bc_download_u8, out, ptr, len(whole))
+            if out.raw != whole:
+                errors.append(("shortcut", m))
+            ok(lib.bc_free, ptr)
     ok(lib.bc_fabric_barrier)
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions and {len(widths)} index exchanges")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions and {len(widths)} index and shortcut exchanges")
 
 
 if __name__ == "__main__":
