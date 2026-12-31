@@ -3,10 +3,8 @@
 // non-gated ClampedReLU2(16.0) activation.
 // Exact OCP MXFP4 packing: low nibble = even col, high nibble = odd col, 1 UE8M0 scale byte per 32 cols.
 //
-// Fast paths:
-//   - M == 1: direct fused single-pass decode with __ldcs streaming weight loads (preserves L2 for X/SSM).
-//   - M >  1: GPU expert-grouped CSR bucketing — each unique active expert's w1/w2 is loaded ONCE from
-//             LPDDR5X across all tokens selecting it (4-token register tiling, 0 register spills!).
+// Single-token decode streams the active experts. Multi-token calls group
+// assignments by expert. Tensor-core tiles share up to 32 rows per CTA.
 
 #include "bc_common.cuh"
 #include <algorithm>
@@ -17,15 +15,18 @@ static constexpr int BC_MOE_MAX_EXPERTS = 512;
 static constexpr int BC_MOE_MAX_M = 4096;
 static constexpr int BC_MOE_MAX_PAIRS = BC_MOE_MAX_M * 10;
 static constexpr int BC_EXPERT_TILE = 32;
+static constexpr int BM = BC_EXPERT_TILE, BN = 64, BK = 128, WM = 16, WN = 16;
+static constexpr int NT = (BM / WM) * (BN / WN) * 32;
+static_assert(BN * BK == NT * 32); // one MXFP4 block per thread
 static constexpr int BC_MOE_TILES = BC_MOE_MAX_EXPERTS + BC_MOE_MAX_PAIRS / BC_EXPERT_TILE;
 
 struct MoeGroupScratch {
     bool     ready = false;
-    int32_t* d_uniq_exp = nullptr;  // [512]
-    int32_t* d_exp_off  = nullptr;  // [513]
-    int32_t* d_pair_idx = nullptr;  // [10240]
+    int32_t* d_uniq_exp = nullptr;  // [BC_MOE_TILES]
+    int32_t* d_exp_off  = nullptr;  // [BC_MOE_TILES+1]
+    int32_t* d_pair_idx = nullptr;  // [BC_MOE_MAX_PAIRS]
     int32_t* d_num_uniq = nullptr;  // [1]
-    float*   d_pair_lat = nullptr;  // [10240 * 1536] (~62.9 MB, zero-atomic deterministic reduction!)
+    float*   d_pair_lat = nullptr;  // [BC_MOE_MAX_PAIRS * 1536], deterministic slot reduction
 };
 
 static MoeGroupScratch g_moe_sc;
@@ -530,12 +531,10 @@ __global__ void bc_moe_mxfp4_down_grouped_kernel(
 }
 
 // ============================================================================
-// 5. Prefill M > 8: Blackwell sm_121a Tensor Core m16n8k16 Grouped MXFP4 MoE!
-//    Tile: BM=32, BN=64, BK=128 (4 MXFP4 blocks = 64B/row = 1 full coalesced L2 sector!),
-//    256 threads (8 warps, 2x4 -> 16x16/warp, only 8 accum regs!), 1 uint4 MXFP4 block/thread!
-//    Zero-LUT bit-exact E2M1xUE8M0->BF16 ALU decode, 25.6 KB smem, 0 register spills!
-//    IS_UP=true:  gathers X[pair/topk], applies fused ClampedReLU2(16.0), writes BF16 out_act[pair, N].
-//    IS_UP=false: gathers Act[pair], writes FP32 pair_lat[pair, N] for deterministic slot sum!
+// 5. Grouped MXFP4 prefill. Each CTA computes 32x64 output elements
+// with eight warps. Double-buffering the gathered inputs overlaps copies
+// with the current tile, while packed weights are prefetched in registers.
+// Up applies ClampedReLU2 and stores BF16. Down keeps FP32 for the slot sum.
 // ============================================================================
 
 // Applying the power-of-two BF16 scale is exact for normal exponents.
@@ -545,6 +544,31 @@ __device__ __forceinline__ uint2 bc_mxfp4_quad(uint32_t packed, __nv_bfloat162 s
     __nv_bfloat162 f = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a), scale);
     __nv_bfloat162 g = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b), scale);
     return make_uint2(*reinterpret_cast<const uint32_t*>(&f), *reinterpret_cast<const uint32_t*>(&g));
+}
+
+__device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_bfloat16* dst) {
+    uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+    if (e_sf >= 2u && e_sf <= 250u) {
+        const __nv_bfloat162 scale = __float2bfloat162_rn(bc_ue8m0_to_f32(e_sf));
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            uint2 a = bc_mxfp4_quad(words[w], scale);
+            uint2 b = bc_mxfp4_quad(words[w] >> 16, scale);
+            *reinterpret_cast<uint4*>(&dst[w * 8]) = make_uint4(a.x, a.y, b.x, b.y);
+        }
+    } else {
+        float sc = bc_ue8m0_to_f32(e_sf);
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            uint32_t p = words[w];
+            __nv_bfloat162 out[4];
+            out[0] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p) * sc,       bc_e2m1_to_f32(p >> 4) * sc));
+            out[1] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 8) * sc,  bc_e2m1_to_f32(p >> 12) * sc));
+            out[2] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 16) * sc, bc_e2m1_to_f32(p >> 20) * sc));
+            out[3] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 24) * sc, bc_e2m1_to_f32(p >> 28) * sc));
+            *reinterpret_cast<uint4*>(&dst[w * 8]) = *reinterpret_cast<const uint4*>(out);
+        }
+    }
 }
 
 template<bool IS_UP>
@@ -563,151 +587,117 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     float clamp_scale,
     float inv_clamp_scale
 ) {
-    // Grid: ((N_dim + 63) / 64, max_U), Block: 256 (8 warps)
-    const int32_t u = (int32_t)blockIdx.y;
+    const int u = blockIdx.y;
     if (u >= *num_uniq) return;
-
-    __shared__ __nv_bfloat16 sA[32][136];
-    __shared__ __nv_bfloat16 sB[64][136];
-    __shared__ int32_t s_pairs[32];
-
-    const int32_t bn = (int32_t)blockIdx.x * 64;
-    const int tid = (int)threadIdx.x; // 0..255
-    const int warp = tid >> 5;        // 0..7
-    const int lane = tid & 31;
-    const int wm = (warp >> 2) * 16;  // 0 or 16
-    const int wn = (warp & 3) * 16;   // 0, 16, 32, 48
-    const int group = lane >> 2;      // 0..7
-    const int t4    = lane & 3;       // 0..3
-
-    const int32_t exp_id = uniq_exp[u];
-    const int32_t beg = exp_off[u];
-    const int32_t end = exp_off[u + 1];
-
-    const int32_t K_bytes = K_dim >> 1;
-    const int32_t K_blks  = K_dim >> 5;
-    const uint8_t* w_exp  = w_u8 + ((int64_t)exp_id * N_dim) * K_bytes;
-    const uint8_t* sf_exp = w_sf + ((int64_t)exp_id * N_dim) * K_blks;
-
-    // Loop over all pairs routed to this expert in 32-token Tensor Core batches
-    for (int32_t m_beg = beg; m_beg < end; m_beg += 32) {
-        int32_t m_cnt = (end - m_beg < 32) ? (end - m_beg) : 32;
-        if (tid < 32) {
-            s_pairs[tid] = (tid < m_cnt) ? pair_idx[m_beg + tid] : -1;
+    const int bn = blockIdx.x * BN;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid & 31;
+    const int wm = (warp / (BN / WN)) * WM, wn = (warp % (BN / WN)) * WN;
+    const int group = lane >> 2, t4 = lane & 3;
+    const int beg = exp_off[u], count = exp_off[u+1] - beg;
+    const int expert = uniq_exp[u];
+    const int bytes = K_dim / 2, blocks = K_dim / 32;
+    const int r = tid / (BK / 32), sub = tid % (BK / 32);
+    const int64_t row = (int64_t)expert * N_dim + min(bn + r, N_dim - 1);
+    const uint8_t* w = w_u8 + row * bytes;
+    const uint8_t* scales = w_sf + row * blocks;
+    __shared__ __align__(16) __nv_bfloat16 sa[2][BM][BK+8];
+    __shared__ __align__(16) __nv_bfloat16 sb[BN][BK+8];
+    __shared__ int s_pairs[BM];
+    if (tid < BM) s_pairs[tid] = tid < count ? pair_idx[beg + tid] : -1;
+    __syncthreads();
+    constexpr int NP = (BM * BK / 8 + NT - 1) / NT;
+    const __nv_bfloat16* rows[NP];
+    #pragma unroll
+    for (int i = 0; i < NP; ++i) {
+        int rr = (tid + i*NT) / (BK/8);
+        int pair = rr < BM ? s_pairs[rr] : -1;
+        int xrow = pair >= 0 ? (IS_UP ? pair / topk : pair) : 0;
+        rows[i] = X + (int64_t)xrow * K_dim;
+    }
+    uint4 raw;
+    uint8_t e_sf;
+    auto stage = [&](int off, int phase) {
+        if (bn + r < N_dim && off + sub * 32 < K_dim) {
+            raw = *reinterpret_cast<const uint4*>(w + off/2 + sub * 16);
+            e_sf = scales[off/32 + sub];
+        } else {
+            raw = make_uint4(0, 0, 0, 0);
+            e_sf = 127;
         }
-        __syncthreads();
-
-        // Accumulators: 1 (m-tile of 16) x 2 (n-tiles of 8) x 4 regs = 8 float regs!
-        float c[2][4];
         #pragma unroll
-        for (int in = 0; in < 2; ++in)
-            #pragma unroll
-            for (int r = 0; r < 4; ++r)
-                c[in][r] = 0.0f;
-
-        for (int32_t blk0 = 0; blk0 < K_blks; blk0 += 4) {
-            int32_t k0 = blk0 << 5;
-
-            // 1. Load sA[32][128] BF16: 32 rows x 16 uint4/row = 512 uint4 = 2 uint4/thread!
-            #pragma unroll
-            for (int pass = 0; pass < 2; ++pass) {
-                int idx = pass * 256 + tid; // 0..511
-                int r = idx >> 4;           // 0..31
-                int col = (idx & 15) << 3;  // 0, 8, ..., 120 (16 adjacent lanes = 256B coalesced row!)
-                int32_t pair = s_pairs[r];
-                int32_t gk = k0 + col;
-                uint4 v = make_uint4(0, 0, 0, 0);
-                if (pair >= 0 && gk < K_dim) {
-                    int32_t xrow = IS_UP ? (pair / topk) : pair;
-                    v = *reinterpret_cast<const uint4*>(X + (int64_t)xrow * K_dim + gk);
-                }
-                *reinterpret_cast<uint4*>(&sA[r][col]) = v;
+        for (int i = 0; i < NP; ++i) {
+            int rr = (tid + i * NT) / (BK / 8), col = ((tid + i*NT) % (BK / 8)) * 8;
+            if (rr < BM) {
+                int sz = rr < count && off + col < K_dim ? 16 : 0;
+                unsigned addr = (unsigned)__cvta_generic_to_shared(&sa[phase][rr][col]);
+                const auto* src = rows[i] + (sz ? off + col : 0);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                    "r"(addr), "l"(src), "r"(sz) : "memory");
             }
-
-            // 2. Load & decode sB[64][128] MXFP4: 64 rows x 4 blocks = 256 uint4 = EXACTLY 1 block/thread!
-            {
-                int r = tid >> 2;           // 0..63
-                int sub = tid & 3;          // 0..3 (4 adjacent lanes = 64B coalesced L2 sector!)
-                int32_t blk = blk0 + sub;
-                int32_t gn = bn + r;
-                int col = sub << 5;         // 0, 32, 64, 96
-                if (gn < N_dim && blk < K_blks) {
-                    uint4 wv = *reinterpret_cast<const uint4*>(w_exp + (int64_t)gn * K_bytes + (int64_t)blk * 16);
-                    uint8_t e_sf = sf_exp[(int64_t)gn * K_blks + blk];
-                    uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
-                    if (e_sf >= 2u && e_sf <= 250u) {
-                        const __nv_bfloat162 scale = __float2bfloat162_rn(bc_ue8m0_to_f32(e_sf));
-                        #pragma unroll
-                        for (int w = 0; w < 4; ++w) {
-                            uint2 a = bc_mxfp4_quad(words[w], scale);
-                            uint2 b = bc_mxfp4_quad(words[w] >> 16, scale);
-                            *reinterpret_cast<uint4*>(&sB[r][col + w * 8]) = make_uint4(a.x, a.y, b.x, b.y);
-                        }
-                    } else {
-                        float sc = bc_ue8m0_to_f32(e_sf);
-                        #pragma unroll
-                        for (int w = 0; w < 4; ++w) {
-                            uint32_t p = words[w];
-                            __nv_bfloat162 out[4];
-                            out[0] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p) * sc,       bc_e2m1_to_f32(p >> 4) * sc));
-                            out[1] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 8) * sc,  bc_e2m1_to_f32(p >> 12) * sc));
-                            out[2] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 16) * sc, bc_e2m1_to_f32(p >> 20) * sc));
-                            out[3] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 24) * sc, bc_e2m1_to_f32(p >> 28) * sc));
-                            *reinterpret_cast<uint4*>(&sB[r][col + w * 8]) = *reinterpret_cast<const uint4*>(out);
-                        }
-                    }
-                } else {
-                    #pragma unroll
-                    for (int w = 0; w < 4; ++w) {
-                        *reinterpret_cast<uint4*>(&sB[r][col + w * 8]) = make_uint4(0, 0, 0, 0);
-                    }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    float acc[WM / 16][WN / 8][4] = {};
+    int phase = 0;
+    stage(0, phase);
+    bc_unpack_mx_block(raw, e_sf, &sb[r][sub * 32]);
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    for (int start = 0; start < K_dim; start += BK) {
+        bool next = start + BK < K_dim;
+        if (next) stage(start + BK, phase ^ 1);
+        #pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint4 aa[WM / 16], bb[WN / 16];
+            #pragma unroll
+            for (int i = 0; i < WM / 16; ++i) aa[i] = bc_load_tile(sa[phase], wm + i * 16, kk, lane);
+            #pragma unroll
+            for (int j = 0; j < WN / 16; ++j) bb[j] = bc_load_tile(sb, wn + j * 16, kk, lane);
+            #pragma unroll
+            for (int i = 0; i < WM / 16; ++i) {
+                #pragma unroll
+                for (int j = 0; j < WN / 16; ++j) {
+                    float* lo = acc[i][2*j];
+                    float* hi = acc[i][2*j+1];
+                    auto f = aa[i], g = bb[j];
+                    bc_mma_m16n8k16_bf16(lo[0],lo[1],lo[2],lo[3],f.x,f.y,f.z,f.w,g.x,g.z);
+                    bc_mma_m16n8k16_bf16(hi[0],hi[1],hi[2],hi[3],f.x,f.y,f.z,f.w,g.y,g.w);
                 }
             }
-            __syncthreads();
-
-            // 3. Eight k-steps of 16 via Blackwell Tensor Core m16n8k16!
-            #pragma unroll
-            for (int kk = 0; kk < 128; kk += 16) {
-                uint4 a = bc_load_tile(sA, wm, kk, lane);
-                uint4 b = bc_load_tile(sB, wn, kk, lane);
-                bc_mma_m16n8k16_bf16(c[0][0], c[0][1], c[0][2], c[0][3], a.x, a.y, a.z, a.w, b.x, b.z);
-                bc_mma_m16n8k16_bf16(c[1][0], c[1][1], c[1][2], c[1][3], a.x, a.y, a.z, a.w, b.y, b.w);
-            }
+        }
+        phase ^= 1;
+        if (next) {
+            __syncthreads(); // finished reading the previous weights
+            bc_unpack_mx_block(raw, e_sf, &sb[r][sub * 32]);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
         }
-
-        // 4. Epilogue: scatter rows back to pair_idx!
-        int lr0 = wm + group;
-        int lr1 = lr0 + 8;
-        int32_t p0 = s_pairs[lr0];
-        int32_t p1 = s_pairs[lr1];
+    }
+    #pragma unroll
+    for (int i = 0; i < WM / 16; ++i) {
         #pragma unroll
-        for (int in = 0; in < 2; ++in) {
-            int32_t col0 = bn + wn + in * 8 + t4 * 2;
-            int32_t col1 = col0 + 1;
-            if constexpr (IS_UP) {
-                __nv_bfloat16* Yb = reinterpret_cast<__nv_bfloat16*>(Y);
-                if (p0 >= 0) {
-                    if (col0 < N_dim) Yb[(int64_t)p0 * N_dim + col0] = __float2bfloat16_rn(bc_clamped_relu2_f32(c[in][0], clamp_scale, inv_clamp_scale));
-                    if (col1 < N_dim) Yb[(int64_t)p0 * N_dim + col1] = __float2bfloat16_rn(bc_clamped_relu2_f32(c[in][1], clamp_scale, inv_clamp_scale));
-                }
-                if (p1 >= 0) {
-                    if (col0 < N_dim) Yb[(int64_t)p1 * N_dim + col0] = __float2bfloat16_rn(bc_clamped_relu2_f32(c[in][2], clamp_scale, inv_clamp_scale));
-                    if (col1 < N_dim) Yb[(int64_t)p1 * N_dim + col1] = __float2bfloat16_rn(bc_clamped_relu2_f32(c[in][3], clamp_scale, inv_clamp_scale));
-                }
-            } else {
-                float* Yf = reinterpret_cast<float*>(Y);
-                if (p0 >= 0) {
-                    if (col0 < N_dim) Yf[(int64_t)p0 * N_dim + col0] = c[in][0];
-                    if (col1 < N_dim) Yf[(int64_t)p0 * N_dim + col1] = c[in][1];
-                }
-                if (p1 >= 0) {
-                    if (col0 < N_dim) Yf[(int64_t)p1 * N_dim + col0] = c[in][2];
-                    if (col1 < N_dim) Yf[(int64_t)p1 * N_dim + col1] = c[in][3];
+        for (int half = 0; half < 2; ++half) {
+            int p = s_pairs[wm + i * 16 + group + half * 8];
+            if (p >= 0) {
+                #pragma unroll
+                for (int j = 0; j < WN / 8; ++j) {
+                    int col = bn + wn + j*8 + t4 * 2;
+                    if (col < N_dim) {
+                        float a = acc[i][j][half*2], b = acc[i][j][half*2+1];
+                        int64_t idx = (int64_t)p * N_dim + col;
+                        if constexpr (IS_UP) {
+                            a = bc_clamped_relu2_f32(a, clamp_scale, inv_clamp_scale);
+                            b = bc_clamped_relu2_f32(b, clamp_scale, inv_clamp_scale);
+                            ((__nv_bfloat16*)Y)[idx] = __float2bfloat16_rn(a);
+                            if (col+1 < N_dim) ((__nv_bfloat16*)Y)[idx+1] = __float2bfloat16_rn(b);
+                        } else {
+                            ((float*)Y)[idx] = a;
+                            if (col+1 < N_dim) ((float*)Y)[idx+1] = b;
+                        }
+                    }
                 }
             }
         }
-        __syncthreads();
     }
 }
 
@@ -746,8 +736,8 @@ static int32_t moe_up(bool combined,
             (__nv_bfloat16*)d_out_act_bf16,
             topk, n_local, k_latent, clamp_scale, 1.0f / clamp_scale);
     } else {
-        dim3 grid((n_local + 63) / 64, max_u);
-        bc_moe_mxfp4_mma_grouped_kernel<true><<<grid, 256, 0, st>>>(
+        dim3 grid((n_local + BN - 1) / BN, max_u);
+        bc_moe_mxfp4_mma_grouped_kernel<true><<<grid, NT, 0, st>>>(
             (const __nv_bfloat16*)d_x_latent_bf16,
             g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
             (const uint8_t*)d_w1_u8, (const uint8_t*)d_w1_sf_u8,
@@ -800,8 +790,8 @@ static int32_t down_accum(bool grouped,
             g_moe_sc.d_pair_lat,
             n_latent, k_local);
     } else {
-        dim3 grid((n_latent + 63) / 64, max_u);
-        bc_moe_mxfp4_mma_grouped_kernel<false><<<grid, 256, 0, st>>>(
+        dim3 grid((n_latent + BN - 1) / BN, max_u);
+        bc_moe_mxfp4_mma_grouped_kernel<false><<<grid, NT, 0, st>>>(
             (const __nv_bfloat16*)d_act_bf16,
             g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
             (const uint8_t*)d_w2_u8, (const uint8_t*)d_w2_sf_u8,
