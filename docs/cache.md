@@ -28,11 +28,28 @@ The sizes below apply to one Spark in a four-way run. Memory for weights, commun
 | Replicated attention and index rows per position, draft enabled | 8,580 |
 | Compact record for N tokens, draft enabled | 14,808,064 + 2,145 × N − 165 |
 | Compact record for N tokens, draft disabled | 14,808,064 + 1,980 × N |
-| Optional earlier checkpoint | 14,808,064 |
+| Optional second checkpoint | 14,808,064 |
 
-Each record rounds up to the next MiB. A 6,840-token document with both checkpoints and speculation uses 43 MiB. A 4,096 MiB pool fits 95 such documents in addition to the active histories. The actual count depends on their lengths and available checkpoints. If the final checkpoint and attention rows alone exceed the pool, that prompt is dropped on eviction.
+Each record rounds up to the next MiB. A 6,840-token document with speculation uses 43 MiB with both checkpoints or 29 MiB with one. A 4,096 MiB pool can therefore hold 95 with both, or up to 141 with one, in addition to the active histories. The actual count depends on their lengths and available checkpoints. If even a single checkpoint plus the attention rows exceeds the pool, that prompt is dropped on eviction.
 
-On promotion the allocator returns the winning record’s space to the free list and joins adjacent gaps. It can split a record across several gaps. Only when their combined space is insufficient does it reclaim a least recently used record. The idle prefill workspace protects the promoted bytes during this exchange.
+On promotion the allocator returns the winning record’s space to the free list and joins adjacent gaps. It can split a record across several gaps. The idle prefill workspace protects the promoted bytes during this exchange. After reclaiming optional checkpoints, the allocator evicts the least recently used whole record only if the combined free space is still insufficient.
+
+## Keeping more conversations under pressure
+
+A full compact record can hold two checkpoints. One is at the end, the other usually just before the last question. The allocator now releases optional end checkpoints in order of last use before evicting an entire conversation. If needed, it also saves the incoming prompt with just the earlier checkpoint. If the history or the entire pool is too small for two checkpoints, or there is no usable earlier point, it keeps the end. Restoring a shortened record rereads the missing tail even on a retry. The server compares the full prompt IDs before reusing retry guesses, then the target verifies them.
+
+We forced this situation with **16 dispatch sheets, eight active histories and just 240 MiB of compact storage per Spark**. The old policy fit five more complete records. The new one had room for all eight evicted chats with one checkpoint each. Both runs used the same model, memory limit and prompt order. We asked for a second code on each sheet, replaced the last question, then retried that replacement exactly. Each row below covers 16 requests. Times are client medians in milliseconds.
+
+| Request | Old hits | New hits | Most tokens reread or added, new | First text before | First text after | First answer before | First answer after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Open | 0 | 0 | 6,855 | 2,165.01 | 2,175.18 | 3,047.59 | 3,069.52 |
+| Follow-up | 0 | 16 | 31 | 2,174.78 | 141.26 | 3,017.97 | 982.22 |
+| Edited question | 0 | 16 | 13 | 2,179.94 | 120.49 | 2,934.72 | 869.75 |
+| Exact retry | 0 | 16 | 13 | 2,180.19 | 122.33 | 2,942.46 | 310.35 |
+
+All 64 responses in each run matched a separate reference, including reasoning and answer pieces. The two policies were tested before the later short-prompt optimizations. This round-robin sequence deliberately exceeds the old capacity. A workload that already fits can keep both checkpoints and avoid rereading anything on exact retries.
+
+The [state test](../replay.blood) also splits a record across two gaps, with its first checkpoint and attention rows filling the first gap exactly. It gives back the second gap, retrieves all three chats and checks the final free space. The pressure test, 51 state comparisons and 20 active-history cases passed with a 5,000-token window in all three configurations. Those were FP8 with and without speculation, and BF16 with speculation.
 
 ## Switching between long documents
 
@@ -72,7 +89,14 @@ Use the [launch instructions](../README.md) and a fresh, dedicated server per te
 | Test | Server arguments after `serve` | Client command |
 | --- | --- | --- |
 | Short and long state transitions | `8888 fp8 1 8192 29557 3 192` | `python3 tests/test_histories.py` |
+| Sixteen chats under pressure | `8888 fp8 1 131072 29557 8 240` | `python3 tests/serve_bench.py --rotate-orders 16 --edit-orders` |
 | Eight documents in changing order | `8888 fp8 1 8192 29557 3 181` | `python3 tests/test_rotation.py` |
 | Long dispatch sheets | `8888 fp8 1 131072 29557 8 4096` | `python3 tests/serve_bench.py --long-orders` |
 
-For a paired check, redirect the first client’s standard output to a JSONL file outside the repository. Run the same client against the second build with `--reference` and the file path. The first two tests compare complete nonstreaming choices and token counts. The dispatch test checks streamed text, reasoning and the expected answers. To record a rotation baseline on an older allocator, add `--baseline` only on the reference run. This allows partial hit rates while keeping the input and output checks.
+To repeat only the edits immediately after the 16-chat run, use the following command in Bash. Match each client request ID with its server log entry to see how much of the prompt was reused.
+
+```bash
+python3 tests/serve_bench.py --rotate-orders 16 --edit-orders --only edit-{1..16}
+```
+
+For a paired check, redirect the first client’s standard output to a JSONL file outside the repository. Run the same client against the second build with `--reference` and the file path. The history and shuffled-document tests compare complete nonstreaming choices and token counts. Both dispatch tests check streamed text, reasoning and the expected answers. To record a shuffled-document baseline on an older allocator, add `--baseline` only to the reference run of `tests/test_rotation.py`. This allows partial hit rates while keeping the input and output checks.

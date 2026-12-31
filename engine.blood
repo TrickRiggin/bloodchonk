@@ -745,7 +745,16 @@ pub fn prefix_cache_restore(
     cached_seed = -1
     if best_pos.to_u64() != c.tokens.len() || best_pos.to_u64() != prompt.len() {
         c.has_marker = false
-        c.retry_draft = []
+        // The compact pool can drop the final checkpoint. In that case
+        // re-read the missing tail but allow target-checked guesses if
+        // the original prompt, including that tail, matches exactly.
+        let same = best_pos > 0 && c.tokens.len() == prompt.len()
+        if same && !c.retry_draft.is_empty() {
+            for j in best_pos.to_u64()..prompt.len() {
+                if c.tokens[j] != prompt[j] { same = false; break }
+            }
+        }
+        if !same { c.retry_draft = [] }
     }
     if best_pos <= 0 {
         prefix_cache_clear(mut c)

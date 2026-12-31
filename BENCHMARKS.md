@@ -51,6 +51,8 @@ We rotated through 32 different dispatch sheets, asked a new question on each, t
 
 The follow-ups reused 218,871 tokens and read 557 new ones. The edits reused 219,012 and read 416, exactly 13 per edit. A separate pass repeated those edited requests. All 32 matched their original streams after promotion from compact storage. Median first text was 41.2 ms and first answer was 278.8 ms. These were exact retries.
 
+A separate [16-chat pressure test](docs/cache.md#keeping-more-conversations-under-pressure) held the budget at 240 MiB per Spark. Dropping optional end checkpoints before evicting whole conversations took the return visits from 0 to 48 hits. On a new question the median first answer went from 3.02 s to 0.98 s. All 64 streams matched the uncached reference.
+
 ### Returning to a pasted document
 
 For an edit to the question at the end of a long user message, preserving just the start of the message forces the server to read the document again. The compact record now favors an existing checkpoint at least 64 tokens before the end when the final user message covers most of the prompt. Each ID up to the checkpoint must match. An edit one token before it invalidates that checkpoint.
@@ -434,7 +436,7 @@ The 131,072-token test used eight resident histories, 96 recurrent checkpoints p
 
 The original rollout kept one history and 64 checkpoints. With shared scratch and 2,048 MiB of compact storage, the 32-chat test used **89,081 MiB per rank**, down 266 MiB from the earlier eight-history server. The sixth argument of the serve wrapper sets active histories. Its optional seventh argument sets compact storage in MiB per rank and defaults to zero.
 
-The 32-chat build stored a full copy of the replicated attention rows on every rank. The current TP4 layout divides those rows evenly across the four ranks. Each Spark now stores a 14,808,064-byte final checkpoint plus 2,145 bytes per prompt token with speculation enabled, less 165 bytes for the missing first shifted row. The corresponding row costs used to be 8,580 and 660 bytes. An optional question boundary costs another checkpoint. Each record rounds up to a whole MiB. The allocator reuses gaps, even when a record needs more than one gap. Actual capacity depends on prompt length and the presence of earlier checkpoints.
+The 32-chat build stored a full copy of the replicated attention rows on every rank. The current TP4 layout divides those rows evenly across the four ranks. Each Spark now stores one 14,808,064-byte checkpoint plus 2,145 bytes per prompt token with speculation enabled, less 165 bytes for the missing first shifted row. The corresponding row costs used to be 8,580 and 660 bytes. A second checkpoint costs another 14,808,064 bytes and can be reclaimed when space runs low. Each record rounds up to a whole MiB. The allocator reuses gaps, even when a record needs more than one gap. Actual capacity depends on prompt length and the presence of earlier checkpoints.
 
 The [smaller active histories](docs/cache.md) use about **1.61 GiB each** per Spark at 131,072 positions. With eight of them and a 4,096 MiB compact pool, reported memory after loading fell from 88,586–88,588 to 82,165 MiB per rank. A long chat can use a free part of the compact pool to avoid a transfer between machines. Reclaiming the space for an evicted prompt takes priority. See the [long switch timings](docs/cache.md#switching-between-long-documents) and [shuffled chat test](docs/cache.md#returning-in-a-different-order).
 

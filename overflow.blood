@@ -1,8 +1,9 @@
 namespace bloodchonk
 
-// Compact evictions. Each record contains only the live attention rows
-// and the terminal checkpoint. When it fits, retain the boundary before
-// the last question too. Generated rows never enter the prompt state.
+// Compact evictions. Keep prompt attention rows and one or two
+// checkpoints. If a turn or edit boundary is available, put it first.
+// This lets us give back the terminal checkpoint under memory pressure
+// without moving the prompt. Generated rows never enter the prompt state.
 // Variable-sized records share one device allocation per rank.
 // All ranks choose offsets from the same token IDs and lengths.
 @derive(Copy)
@@ -15,6 +16,7 @@ pub struct PackedPrefix {
     pub spans: Vec<PoolSpan>
     pub last_use: u64
     pub bytes: u64
+    pub main_bytes: u64
     pub seed: i32
     pub branch: i32
     pub branch_seed: i32
@@ -75,7 +77,8 @@ pub fn overflow_match(pool: PrefixOverflow, prompt: Vec<i64>, hot: i32) -> Optio
         let count = entry.tokens.len()
         if count <= longest { continue }
         let n = prompt.len()
-        let full = count <= n && usable_checkpoint(count.to_i32(), n.to_i32())
+        let terminal = entry.branch == 0 || entry.bytes > entry.main_bytes
+        let full = terminal && count <= n && usable_checkpoint(count.to_i32(), n.to_i32())
         let branch = entry.branch.to_u64()
         if !full && (branch <= longest || branch > n) { continue }
         let limit = if full { count } else { branch }
@@ -162,25 +165,77 @@ pub fn reserved_size(bytes: u64) -> u64 {
     ((bytes + 1048575) / 1048576) * 1048576
 }
 
+priv fn release_span(mut pool: PrefixOverflow, run: PoolSpan) {
+    assert run.bytes > 0 && run.bytes <= pool.used
+    pool.used -= run.bytes
+    let left = run.offset
+    let end = left + run.bytes
+    let i = pool.free.len()
+    while i > 0 {
+        i -= 1
+        let off = pool.free[i].offset
+        let stop = off + pool.free[i].bytes
+        assert stop <= left || off >= end
+        if stop == left || off == end {
+            if stop == left { left = off } else { end = stop }
+            let _ = pool.free.swap_remove(i) catch { _ => { assert false; return } }
+        }
+    }
+    pool.free.push(PoolSpan { offset: left, bytes: end - left })
+}
+
 priv fn release_record(mut pool: PrefixOverflow, entry: PackedPrefix) {
-    for run in entry.spans {
-        assert run.bytes > 0 && run.bytes <= pool.used
-        pool.used -= run.bytes
-        let left = run.offset
-        let end = left + run.bytes
-        let i = pool.free.len()
-        while i > 0 {
-            i -= 1
-            let off = pool.free[i].offset
-            let stop = off + pool.free[i].bytes
-            assert stop <= left || off >= end
-            if stop == left || off == end {
-                if stop == left { left = off } else { end = stop }
-                let _ = pool.free.swap_remove(i) catch { _ => { assert false; return } }
+    for run in entry.spans { release_span(mut pool, run) }
+}
+
+// Give up a second checkpoint before evicting a whole conversation.
+// Spans are in logical order, even when a record crosses free gaps.
+// Nothing needs copying and the surviving KV layout stays unchanged.
+priv fn trim_checkpoint(mut pool: PrefixOverflow, index: u64) {
+    let main = pool.entries[index].main_bytes
+    let keep = reserved_size(main)
+    assert pool.entries[index].branch > 0 && keep < pool.entries[index].bytes
+    pool.entries[index].bytes = main
+    let i = 0u64
+    while keep > 0 && i < pool.entries[index].spans.len() {
+        let run = pool.entries[index].spans[i]
+        if keep >= run.bytes {
+            keep -= run.bytes
+            i += 1
+        } else {
+            let tail = PoolSpan { offset: run.offset + keep, bytes: run.bytes - keep }
+            pool.entries[index].spans[i].bytes = keep
+            i += 1
+            release_span(mut pool, tail)
+            keep = 0
+        }
+    }
+    assert keep == 0
+    while pool.entries[index].spans.len() > i {
+        let last = pool.entries[index].spans.len() - 1
+        let span = pool.entries[index].spans.swap_remove(last) catch { _ => { assert false; return } }
+        release_span(mut pool, span)
+    }
+}
+
+// Choose the least recently used optional checkpoint independently of
+// the least recently used chat. Give up the incoming extra too if that
+// would keep another chat. Only then can a whole record be evicted.
+priv fn fit_record(mut pool: PrefixOverflow, main: u64, total: u64) -> u64 {
+    let need = reserved_size(total)
+    if need > pool.capacity { need = pool.capacity }
+    while need > pool.capacity - pool.used {
+        let victim = pool.entries.len()
+        for i in 0..pool.entries.len() {
+            if pool.entries[i].bytes <= pool.entries[i].main_bytes { continue }
+            if victim == pool.entries.len() || pool.entries[i].last_use < pool.entries[victim].last_use {
+                victim = i
             }
         }
-        pool.free.push(PoolSpan { offset: left, bytes: end - left })
+        if victim == pool.entries.len() { return main }
+        trim_checkpoint(mut pool, victim)
     }
+    total
 }
 
 priv fn reserve_record(mut pool: PrefixOverflow, bytes: u64) -> Vec<PoolSpan> {
@@ -279,6 +334,7 @@ priv fn store_prefix(mut pool: PrefixOverflow, c: PrefixCache, st: KvState,
         }
         if branch > 0 { bytes += checkpoint_bytes(c) }
     }
+    bytes = fit_record(mut pool, main, bytes)
     let spans = reserve_record(mut pool, bytes)
     let start = pool.base + spans[0].offset
     if spans.len() > 1 {
@@ -287,11 +343,12 @@ priv fn store_prefix(mut pool: PrefixOverflow, c: PrefixCache, st: KvState,
         assert pool.scratch != 0 && protected + bytes <= pool.scratch_bytes
         start = pool.scratch + protected
     }
-    transfer_prefix(start, main, c, st, slot, n, false)
-    if branch > 0 { transfer_checkpoint(start + main, c, branch_slot, false) }
+    let first = if branch > 0 { branch_slot } else { slot }
+    transfer_prefix(start, main, c, st, first, n, false)
+    if bytes > main { transfer_checkpoint(start + main, c, slot, false) }
     if spans.len() > 1 { copy_record(pool.base, spans, bytes, start, false) }
     pool.entries.push(PackedPrefix {
-        spans: spans, last_use: c.last_use, bytes: bytes, seed: c.seed_by_slot[slot],
+        spans: spans, last_use: c.last_use, bytes: bytes, main_bytes: main, seed: c.seed_by_slot[slot],
         branch: branch, branch_seed: c.seed_by_slot[branch_slot], tokens: c.tokens.clone(),
         retry_draft: c.retry_draft.clone(),
     })
@@ -313,25 +370,31 @@ pub fn overflow_take(mut pool: PrefixOverflow, index: u64, mut c: PrefixCache, s
     store_prefix(mut pool, c, st, reserved_size(entry.bytes))
     let n = entry.tokens.len()
     let main = packed_size(c, st, n)
+    assert entry.main_bytes == main
     prefix_cache_clear(mut c)
+    transfer_prefix(src, main, c, st, 0, n, true)
     if entry.branch > 0 {
-        assert c.max_ckpts >= 2 && entry.bytes == main + checkpoint_bytes(c)
-        transfer_checkpoint(src + main, c, 0, true)
+        assert c.max_ckpts >= 2
         c.ckpt_pos.push(entry.branch)
         c.ckpt_slot.push(0)
         c.seed_by_slot[0] = entry.branch_seed
         let at = entry.branch.to_u64()
         if entry.tokens[at] == INST_START { c.user_start = entry.branch }
         if entry.tokens[at - 1] == SYS_END { c.system_end = entry.branch }
-    } else { assert entry.bytes == main }
-    let slot = c.ckpt_pos.len()
-    transfer_prefix(src, main, c, st, slot, n, true)
-    c.ckpt_pos.push(n.to_i32())
-    c.ckpt_slot.push(slot.to_i32())
-    c.seed_by_slot[slot] = entry.seed
+    }
+    if entry.bytes > main {
+        assert entry.branch > 0 && entry.bytes == main + checkpoint_bytes(c)
+        transfer_checkpoint(src + main, c, 1, true)
+    }
+    if entry.branch == 0 || entry.bytes > main {
+        let slot = c.ckpt_pos.len()
+        c.ckpt_pos.push(n.to_i32())
+        c.ckpt_slot.push(slot.to_i32())
+        c.seed_by_slot[slot] = entry.seed
+    }
+    // Preserve the original IDs until prefix_cache_restore truncates the
+    // prompt to a real checkpoint. Only an exact retry can reuse guesses.
     c.tokens = entry.tokens
-    // A non-identical prompt discards these in prefix_cache_restore.
-    // An exact retry still verifies every guess with the target.
     c.retry_draft = entry.retry_draft
     pool.restored = true
 }

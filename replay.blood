@@ -339,6 +339,94 @@ priv fn check_live_state(st: KvState, gold: KvState, no_cache: PrefixCache,
     }
 }
 
+// Keep three different conversations in just enough space for one
+// checkpoint apiece. Reclaim an existing second checkpoint, decline
+// the incoming one, then tear down every record in a different order.
+// Compare the replayed tails, including the shifted MTP rows, byte for
+// byte with the original small-chunk path on every rank.
+priv fn check_pressure(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, mut banks: Vec<PrefixCache>,
+    states: Vec<KvState>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let main = packed_size(banks[0], states[0], 1034)
+    let size = 3 * reserved_size(main)
+    let pool = create_overflow(size, b_pf.idx_scores, b_pf.scratch_bytes)
+    defer { free_overflow(pool) }
+    let hit = 0i32
+    for chat in 0..3u64 {
+        let pr = stream[0..1034u64].to_vec()
+        pr[1] = SYS_START
+        pr[2] = 3340 + chat.to_i64()
+        pr[999] = SYS_END
+        pr[1000] = INST_START
+        pr[1033] = INST_END
+        prefix_cache_clear(mut banks[0])
+        let _ = lockstep_prefill(w, states[0], mut banks[0], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        assert hit == 0
+        banks[0].last_use = chat + 1
+        banks[0].retry_draft = [4321]
+        overflow_save(mut pool, banks[0], states[0])
+        assert pool.entries.len() == chat + 1
+        assert pool.entries[chat].branch == 1000
+        if chat < 2 { assert pool.entries[chat].bytes > main }
+        if chat > 0 { assert pool.entries[0].bytes == main }
+    }
+    assert pool.used == size && pool.free.is_empty()
+    for entry in pool.entries { assert entry.bytes == main }
+    let order = [3340i64, 3342, 3341, 3342, 3343]
+    for step in 0..order.len() {
+        let id = order[step]
+        let pr = stream[0..1034u64].to_vec()
+        pr[1] = SYS_START
+        pr[2] = id
+        pr[999] = SYS_END
+        pr[1000] = INST_START
+        pr[1033] = INST_END
+        if id == 3341 { pr[1021] += 1 }
+        if id == 3340 { pr.push(1941) }
+        let other = pr.clone()
+        other[998] += 1
+        assert overflow_match(pool, other, 0) is .None
+        assert overflow_match(pool, pr, 1000) is .None
+        for bank in 0..banks.len() { prefix_cache_clear(mut banks[bank]) }
+        let prior: Vec<i32> = []
+        let slot = select_prefix(mut banks, states, pr, 9, mut pool, mut prior)
+        assert pool.restored && banks[slot].ckpt_pos.len() == 1
+        assert banks[slot].ckpt_pos[0] == 1000 && !banks[slot].has_marker
+        let seed = lockstep_prefill(w, states[slot], mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        assert banks[slot].retry_draft.is_empty() == (id < 3342)
+        let unused = 0i32
+        let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut unused)
+        if seed != expected || hit != 1000 || unused != 0 {
+            fail LoadError { msg: "shortened checkpoint $id wanted 1000 got $hit" }
+        }
+        check_live_state(states[slot], gold, no_cache, d_h, anchor, pr.len().to_i32(), prime)?
+        if step == 1 {
+            // The two outside records are now free. The next save
+            // spans those gaps, with its main part ending exactly
+            // on the gap boundary. Reclaim the second part with one
+            // more insert. The first span must still be owned once.
+            assert pool.free.len() == 2 && pool.entries.len() == 1
+            banks[slot].retry_draft = [4321]
+            overflow_save(mut pool, banks[slot], states[slot])
+            assert pool.entries.len() == 2 && pool.entries[1].spans.len() == 2
+            assert pool.entries[1].spans[0].bytes == reserved_size(main)
+            pr[2] = 3343
+            prefix_cache_clear(mut banks[slot])
+            let _ = lockstep_prefill(w, states[slot], mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+            assert hit == 0
+            banks[slot].retry_draft = [4321]
+            overflow_save(mut pool, banks[slot], states[slot])
+            assert pool.entries.len() == 3 && pool.entries[1].spans.len() == 1
+            assert pool.used == size && pool.free.is_empty()
+        }
+    }
+    assert pool.entries.is_empty() && pool.used == 0
+    assert pool.free.len() == 1 && pool.free[0].offset == 0 && pool.free[0].bytes == size
+    if w.rank == 0 { std.sys.Stdio.write_out("PRESSURE_TEST_PASS trim skip split edit extend retry free\n")? }
+}
+
 // Fill the pool to its last byte with unequal prefixes. Each promotion
 // reuses some of the restored record's space, so the winner must be
 // copied before the next victim can be saved.
@@ -732,6 +820,8 @@ pub fn state_cases(
 
     if b_pf.max_ctx >= 1034 {
         check_overflow(w, b1, b_pf, base, plan, d_h, anchor, prime, stream,
+                       mut banks, states, gold, mut no_cache)?
+        check_pressure(w, b1, b_pf, base, plan, d_h, anchor, prime, stream,
                        mut banks, states, gold, mut no_cache)?
     }
     if b_pf.max_ctx >= 1034 && w.tp_size == 4 {
