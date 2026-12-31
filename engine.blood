@@ -427,7 +427,11 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, user_end: i
         let tail = user_end - pos
         let amend = tail == 1 || tail == 2 || tail == 4 || tail == 8 || tail == 12 || tail == 16
                  || tail == 24 || tail == 32 || tail == 48 || tail == 64 || tail == 96 || tail == 128
-        let boundary = amend || pos % PREFIX_STRIDE == 0 || chunk[i - 1] == SYS_END || i.to_i32() == last_user
+        // A history can arrive for the first time as a complete transcript.
+        // Preserve prior questions and the start of each answer, including
+        // the last row before its closing token moves during an amendment.
+        let turn = chunk[i] == INST_START || chunk[i] == INST_END || chunk[i - 1] == INST_END
+        let boundary = amend || pos % PREFIX_STRIDE == 0 || chunk[i - 1] == SYS_END || turn
         if boundary && (pos % PREFILL_BASE > 9 || pos % PREFILL_BASE == 0) {
             if chunk[i - 1] == SYS_END { c.system_end = pos }
             if i.to_i32() == last_user { c.user_start = pos }
