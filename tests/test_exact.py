@@ -149,6 +149,9 @@ def dense(c, full):
     shapes = [(m, 40, 5632) for m in (1, 2, 3, 4, 7, 8, 9, 13, 16, 32)]
     shapes += [(m, TAILS[i % len(TAILS)], 256) for i, m in enumerate(MATRIX)]
     shapes += [(17, n, k) for n, k in zip(TAILS, reversed(TAILS))]
+    shapes += [(m, 128, 256) for m in (9, 13, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128,
+                                         129, 191, 192, 193, 255, 256, 511, 1023, 1024, 1025,
+                                         2049, 4095, 4096)]
     if full:
         shapes += [(m, n, k) for m in (4, 32, 1024) for n, k in
                    [(7680, 5632), (5632, 640), (1536, 5632), (5632, 1792), (136, 5632)]]

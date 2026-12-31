@@ -387,24 +387,31 @@ __device__ __forceinline__ void bc_unpack_weights(
         int row = vec / (BK / 16), col = (vec % (BK / 16)) * 16;
         const uint16_t* v = reinterpret_cast<const uint16_t*>(&src[i]);
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            *reinterpret_cast<__nv_bfloat162*>(&b[row][col + 2 * j]) =
-                __float22bfloat162_rn(bc_fp8x2_to_f32x2(v[j]));
+        for (int half = 0; half < 2; ++half) {
+            __nv_bfloat162 values[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                values[j] = __float22bfloat162_rn(bc_fp8x2_to_f32x2(v[4*half+j]));
+            }
+            *reinterpret_cast<uint4*>(&b[row][col + 8*half]) = *reinterpret_cast<const uint4*>(values);
         }
     }
 }
 
-template<int BM, int BN, int BK, int WM, int WN, bool FP8, bool ACT>
+template<int BM, int BN, int BK, int WM, int WN, bool FP8, bool ACT, bool F32>
 __global__ void bc_prefill_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, const float* __restrict__ scales,
-    __nv_bfloat16* __restrict__ y, int m, int n, int k, float cs, float inv_cs
+    void* __restrict__ y, int m, int n, int k, float cs, float inv_cs
 ) {
     constexpr int NT = (BM / WM) * (BN / WN) * 32;
     static_assert(BM * BK % (8 * NT) == 0 && BN * BK % (16 * NT) == 0);
     __shared__ __align__(16) __nv_bfloat16 a[2][BM][BK + 8];
     __shared__ __align__(16) __nv_bfloat16 b[2][BN][BK + 8];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int r0 = blockIdx.x * BM, c0 = blockIdx.y * BN;
+    // Nearby CTAs reuse both A and B when the row axis is split
+    // into L2-sized strips. The last strip may be partially populated.
+    int r0 = (blockIdx.z * gridDim.x + blockIdx.x) * BM, c0 = blockIdx.y * BN;
+    if (r0 >= m) return;
     int wr = (warp / (BN / WN)) * WM, wc = (warp % (BN / WN)) * WN;
     x += (int64_t)r0 * k;
     const uint8_t* wbase = (const uint8_t*)w + (int64_t)c0 * k * (FP8 ? 1 : 2);
@@ -472,8 +479,12 @@ __global__ void bc_prefill_mma_kernel(
                     u = bc_clamped_relu2_f32(u, cs, inv_cs);
                     v = bc_clamped_relu2_f32(v, cs, inv_cs);
                 }
-                *reinterpret_cast<__nv_bfloat162*>(y + (int64_t)row * n + col) =
-                    __float22bfloat162_rn(make_float2(u, v));
+                int64_t pos = (int64_t)row * n + col;
+                if constexpr (F32)
+                    *reinterpret_cast<float2*>((float*)y + pos) = make_float2(u, v);
+                else
+                    *reinterpret_cast<__nv_bfloat162*>((__nv_bfloat16*)y + pos) =
+                        __float22bfloat162_rn(make_float2(u, v));
             }
         }
     }
@@ -528,22 +539,30 @@ static int32_t dispatch_linear(
             X, W, W_scale, Y, N, K, clamp_scale, inv_cs);
         return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
-    if constexpr (!OUT_F32) {
-        // Narrow suffixes need enough CTAs to cover all SMs. Large batches
-        // get more reuse from each 128x128 tile; pad only the final row tile.
-        if ((M > 8 || wide) && M <= 16 && N % 32 == 0 && K % 64 == 0) {
-            bc_prefill_mma_kernel<16, 32, 64, 16, 16, IS_FP8, APPLY_ACT><<<dim3(1, N/32), 64, 0, st>>>(
-                X, W, W_scale, (__nv_bfloat16*)Y, M, N, K, clamp_scale, inv_cs);
+    if (M > 8 || wide) {
+        // Keep the exact k16 reduction sequence, including narrow suffixes
+        // that must match a tensor-core cold prefill.
+        if (M <= 16 && N % 64 == 0 && K % 64 == 0) {
+            bc_prefill_mma_kernel<16, 64, 64, 16, 16, IS_FP8, APPLY_ACT, OUT_F32>
+                <<<dim3(1, N/64), 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
         }
-        if (M > 16 && M <= 64 && N % 64 == 0 && K % 64 == 0) {
-            bc_prefill_mma_kernel<32, 64, 64, 32, 32, IS_FP8, APPLY_ACT><<<dim3((M+31)/32, N/64), 64, 0, st>>>(
-                X, W, W_scale, (__nv_bfloat16*)Y, M, N, K, clamp_scale, inv_cs);
+        if (M <= 32 && N % 64 == 0 && K % 64 == 0) {
+            bc_prefill_mma_kernel<32, 64, 64, 32, 32, IS_FP8, APPLY_ACT, OUT_F32>
+                <<<dim3(1, N/64), 64, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
         }
-        if ((M % 128 == 0 || M >= 512) && N % 128 == 0 && K % 32 == 0) {
-            bc_prefill_mma_kernel<128, 128, 32, 64, 32, IS_FP8, APPLY_ACT><<<dim3((M+127)/128, N/128), 256, 0, st>>>(
-                X, W, W_scale, (__nv_bfloat16*)Y, M, N, K, clamp_scale, inv_cs);
+        if (M <= 192 && N % 64 == 0 && K % 64 == 0) {
+            bc_prefill_mma_kernel<64, 64, 64, 32, 32, IS_FP8, APPLY_ACT, OUT_F32>
+                <<<dim3((M+63)/64, N/64), 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
+            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        }
+        if (M >= 193 && N % 128 == 0 && K % 32 == 0) {
+            int tiles = (M+127) / 128;
+            int strip = tiles > 8 ? 8 : tiles;
+            dim3 grid(strip, N/128, (tiles + strip - 1)/strip);
+            bc_prefill_mma_kernel<128, 128, 32, 64, 32, IS_FP8, APPLY_ACT, OUT_F32>
+                <<<grid, 256, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
         }
     }
