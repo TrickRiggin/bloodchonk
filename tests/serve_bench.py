@@ -68,6 +68,12 @@ def service_orders():
     yield "other", [b, ask(other)], 1024, codes_b[other]
     yield "return", follow, 1024, codes_a[second]
     yield "retry", follow, 1024, codes_a[second]
+    # A previous response cannot answer either of these new questions.
+    # Separate a cold switch, an identical retry and a useful shared prefix.
+    new_b, new_a = 23100 + 48*7, 10800 + 129*7
+    b_next = [b, ask(other), {"role": "assistant", "content": codes_b[other]}, ask(new_b)]
+    yield "switch-followup", b_next, 1024, codes_b[new_b]
+    yield "switch-edit", follow[:-1] + [ask(new_a)], 1024, codes_a[new_a]
 
 
 def request(url, messages, count, expected=None):
