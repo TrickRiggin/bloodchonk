@@ -696,6 +696,7 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
 ) {
     constexpr int TILE_K = 16;
     __shared__ alignas(16) uint8_t s_kv[2][TILE_K][BC_MQA_FP8_ROW_BYTES];
+    __shared__ unsigned masks[2];
     const int32_t tok = (int32_t)blockIdx.x;
     if (tok >= M) return;
     const int tid = (int)threadIdx.x;   // 0..255
@@ -735,8 +736,10 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
                 }
             }
         }
-        if (tid < TILE_K && base + tid < vc) {
-            int idx = idx_row[base + tid];
+        if (!warp) {
+            int idx = tid < TILE_K && base + tid < vc ? idx_row[base + tid] : -1;
+            unsigned flags = __ballot_sync(0xffffffffu, idx >= 0);
+            if (!tid) masks[phase] = flags;
             if (idx >= 0) {
                 unsigned dst = (unsigned)__cvta_generic_to_shared(&s_kv[phase][tid][512]);
                 const auto* src = kv_cache + (int64_t)idx * BC_MQA_FP8_ROW_BYTES + 512;
@@ -754,13 +757,14 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
         if (i0 + TILE_K < vc) stage(i0 + TILE_K, phase ^ 1);
         if (warp < n_heads) {
             constexpr int V = 8, LANES = 32 / V;
+            unsigned used = masks[phase];
             static_assert(TILE_K % V == 0 && 32 % V == 0);
             for (int r = 0; r < tile_n; r += V) {
                 float d0[V], d1[V];
                 bool valid[V];
                 #pragma unroll
                 for (int j = 0; j < V; ++j) {
-                    valid[j] = r + j < tile_n && idx_row[i0 + r + j] >= 0;
+                    valid[j] = (used >> (r + j)) & 1;
                     const uint8_t* row = s_kv[phase][r+j];
                     uint32_t kp0 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + lane*4) : 0;
                     uint32_t kp1 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + 128 + lane*4) : 0;
@@ -774,24 +778,34 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
                 float dot0 = bc_packed_sum(d0);
                 float dot1 = bc_packed_sum(d1);
                 int part = r + lane / LANES;
-                bool good = part < tile_n && idx_row[i0 + part] >= 0;
+                bool good = (used >> part) & 1;
                 float2 sk = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+512) : make_float2(0,0);
                 float score = (dot0 * sk.x + dot1 * sk.y) * sm_scale;
+                // The eight sparse keys occupy disjoint four-lane groups.
+                // A prefix maximum gives each group its exact incoming and
+                // outgoing maximum. Compute exponentials in parallel, retaining
+                // the original serial FP32 sum and value-update order.
+                float prefix = good ? fmaxf(e_max, score) : e_max;
+                #pragma unroll
+                for (int step = LANES; step < 32; step *= 2) {
+                    float prev = __shfl_up_sync(0xffffffffu, prefix, step);
+                    if (lane >= step) prefix = fmaxf(prefix, prev);
+                }
+                float prior = __shfl_up_sync(0xffffffffu, prefix, LANES);
+                if (lane < LANES) prior = e_max;
+                float decay = prior == -INFINITY ? 0.0f : expf(prior - prefix);
+                float weight = expf(score - prefix);
+                float2 sv = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+520) : make_float2(0,0);
+                e_max = __shfl_sync(0xffffffffu, prefix, 32-LANES);
                 #pragma unroll
                 for (int j = 0; j < V; ++j) {
                     if (!valid[j]) continue;
-                    float qk = __shfl_sync(0xffffffffu, score, j*LANES);
                     const uint8_t* row = s_kv[phase][r+j];
-                    auto* sf = reinterpret_cast<const float*>(row + 512);
-                    float sv0 = sf[2], sv1 = sf[3];
-                    float n_max = fmaxf(e_max, qk);
-                    float alpha = (e_max == -INFINITY) ? 0.0f : expf(e_max - n_max);
-                    float p = expf(qk - n_max);
+                    float alpha = __shfl_sync(0xffffffffu, decay, j*LANES);
+                    float p = __shfl_sync(0xffffffffu, weight, j*LANES);
+                    float p0 = __shfl_sync(0xffffffffu, weight * sv.x, j*LANES);
+                    float p1 = __shfl_sync(0xffffffffu, weight * sv.y, j*LANES);
                     e_sum = e_sum * alpha + p;
-                    e_max = n_max;
-
-                    float p0 = p * sv0;
-                    float p1 = p * sv1;
                     uint32_t vp0 = *reinterpret_cast<const uint32_t*>(row + 256 + lane * 4);
                     uint32_t vp1 = *reinterpret_cast<const uint32_t*>(row + 384 + lane * 4);
                     float2 v0a = bc_fp8x2_to_f32x2((uint16_t)(vp0 & 0xFFFFu));
