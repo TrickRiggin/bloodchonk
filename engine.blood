@@ -861,11 +861,19 @@ pub fn forward_chunk(
     let local_off = if by_rows { (w.rank * local_m * H).to_u64() * 2 } else { 0u64 }
     let streams = buf.streams + local_off * NUM_STREAMS.to_u64()
     let sc_in = buf.sc_in + local_off
-    // The extra partial GEMM pays for itself at about 2.5K rows.
-    let overlap_qkv = by_rows && m >= 2560
+    // At 2K rows the first quarter is large enough to launch a GEMM
+    // before either neighbor lands. Smaller prompts gather as one batch.
+    let overlap_qkv = by_rows && m >= 2048
     let pivot = MOE_LATENT / 2
     let local_begin = w.rank * local_m
     let local_end = if local_begin + local_m > m { m } else { local_begin + local_m }
+    // Pair adjacent quarters (0,1) and (2,3). The final two quarters
+    // are contiguous, including when the last one has padded rows.
+    let mate = if w.rank % 2 == 0 { w.rank + 1 } else { w.rank - 1 }
+    let mate_begin = mate * local_m
+    let mate_end = if mate_begin + local_m > m { m } else { mate_begin + local_m }
+    let rest_begin = if w.rank < 2 { 2 * local_m } else { 0i32 }
+    let rest_end = if w.rank < 2 { m } else { 2 * local_m }
     let pending_input: u64 = 0
     for spec in plan {
         let blk = w.blocks[spec.block_idx.to_u64()]
@@ -910,19 +918,27 @@ pub fn forward_chunk(
         let columns = if spec.is_gdp { qkvg_l } else { dsa_qkv_l }
         if pending_input != 0 {
             if early {
-                // Start the local Q/K/V and gate rows while the normalized
-                // input is still travelling around the ring. Cache this
-                // slice on device before the tensor cores repeatedly read it.
-                assert BlCuda.copy_d2d(buf.x_in + local_off, pending_input, ((local_end - local_begin) * H).to_u64() * 2) == 0
+                // Keep the projections in chronological storage order.
+                // Only copy live rows from the mapped receive arena.
+                let stride = H.to_u64() * 2
+                assert BlCuda.copy_d2d(buf.x_in + local_off, pending_input, (local_end - local_begin).to_u64() * stride) == 0
                 project_rows(buf.x_in, weight, scale, qkv, columns, local_begin, local_end)
+                let src = BlFabric.neighbor_rows(pending_input, exchanged, stream)
+                assert src != 0
+                let offset = mate_begin.to_u64() * stride
+                assert BlCuda.copy_d2d(buf.x_in + offset, src + offset, (mate_end - mate_begin).to_u64() * stride) == 0
+                project_rows(buf.x_in, weight, scale, qkv, columns, mate_begin, mate_end)
+                assert BlFabric.gather_rows(pending_input, exchanged, stream) == src
+                let rest = rest_begin.to_u64() * stride
+                assert BlCuda.copy_d2d(buf.x_in + rest, src + rest, (rest_end - rest_begin).to_u64() * stride) == 0
+            } else {
+                gather_transition(pending_input, buf.x_in, exchanged, stream)
             }
-            gather_transition(pending_input, buf.x_in, exchanged, stream)
             pending_input = 0
         }
         if partition { assert BlFabric.begin_shortcut(slot, exchanged, stream) == 0 }
         if early {
-            project_rows(buf.x_in, weight, scale, qkv, columns, 0, local_begin)
-            project_rows(buf.x_in, weight, scale, qkv, columns, local_end, m)
+            project_rows(buf.x_in, weight, scale, qkv, columns, rest_begin, rest_end)
         } else {
             assert BlCuda.linear(buf.x_in, weight, scale, qkv, m, columns, H) == 0
         }

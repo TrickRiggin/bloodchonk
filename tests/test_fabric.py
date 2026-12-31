@@ -53,11 +53,12 @@ def run(rank, master, port):
         "fabric_stage_indices": [u, i, i, u], "fabric_collect_indices": [u, i],
         "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
         "fabric_finish_shortcut": [u, u, i], "fabric_reduce_rows": [u, i, i, u],
-        "fabric_rows_slot": [i], "fabric_prepare_rows": [u, i, u], "fabric_gather_rows": [u, i, u],
+        "fabric_rows_slot": [i], "fabric_prepare_rows": [u, i, u],
+        "fabric_neighbor_rows": [u, i, u], "fabric_gather_rows": [u, i, u],
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
-        fn.restype = u if name in ("alloc", "stream_handle", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_gather_rows") else i
+        fn.restype = u if name in ("alloc", "stream_handle", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows") else i
 
     def ok(fn, *args):
         rc = fn(*args)
@@ -220,6 +221,7 @@ def run(rank, master, port):
         assert slot
         ok(lib.bc_upload_u8, slot, gold[0][rank*chunk:(rank+1)*chunk], chunk)
         if pair:
+            assert not lib.bc_fabric_neighbor_rows(slot, m, st)
             ok(lib.bc_fabric_prepare_rows, slot, m, st)
             assert lib.bc_fabric_prepare_rows(slot, m, st) != 0
             # Fill the *next* two projections before the first exchange
@@ -229,6 +231,18 @@ def run(rank, master, port):
             output = [repeat(random.Random(m+n).randbytes(4093), 2*m*n) for n in (512, 768)]
             raw = b"".join(v[rank*len(v)//4:(rank+1)*len(v)//4] for v in output)
             ok(lib.bc_upload_u8, future, raw, len(raw))
+            # A wrong size must leave the right exchange intact, even
+            # on rank zero where the row pointer is independent of m.
+            assert not lib.bc_fabric_gather_rows(slot, m + 4, st)
+            assert not lib.bc_fabric_neighbor_rows(slot, m + 4, st)
+            neighbors = lib.bc_fabric_neighbor_rows(slot, m, st)
+            assert neighbors and neighbors + rank * chunk == slot
+            assert not lib.bc_fabric_neighbor_rows(slot, m, st)
+            for peer in ((rank + 1) % 4, (rank - 1) % 4):
+                stage = C.create_string_buffer(chunk)
+                ok(lib.bc_download_u8, stage, neighbors + peer * chunk, chunk)
+                if stage.raw != gold[0][peer * chunk:(peer + 1) * chunk]:
+                    errors.append(("early neighbor", m, peer))
         combined = lib.bc_fabric_gather_rows(slot, m, st)
         assert combined and combined + rank*chunk == slot
         out = C.create_string_buffer(chunk*4)

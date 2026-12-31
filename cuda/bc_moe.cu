@@ -147,6 +147,26 @@ __device__ __forceinline__ uint2 bc_e2m1_quad(uint32_t packed) {
 
 // Decode keeps the original FP32 dot and applies the E8M0 scale *after*
 // the eight products. Only conversion of the E2M1 inputs is vectorized.
+// The family-specific instruction unpacks two nibbles to a half2.
+// Every E2M1 value, including signed zero, is exact in FP16 and FP32.
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200 && __CUDA_ARCH_FAMILY_SPECIFIC__ < 1300
+__device__ __forceinline__ void bc_decode_octet(uint32_t p, float (&out)[8]) {
+    uint32_t r[4];
+    asm("{ .reg .b8 a, b, c, d;\n"
+        "  mov.b32 {a,b,c,d}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, a;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, c;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, d;\n"
+        "}" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(p));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 pair = __half22float2(*reinterpret_cast<const __half2*>(&r[i]));
+        out[2*i] = pair.x;
+        out[2*i + 1] = pair.y;
+    }
+}
+#else
 __device__ __forceinline__ void bc_decode_octet(uint32_t p, float (&out)[8]) {
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -157,6 +177,7 @@ __device__ __forceinline__ void bc_decode_octet(uint32_t p, float (&out)[8]) {
         out[j*4+2] = y.x; out[j*4+3] = y.y;
     }
 }
+#endif
 
 __global__ void bc_moe_mxfp4_up_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
@@ -238,8 +259,86 @@ __global__ void bc_moe_mxfp4_up_kernel(
 
 // ============================================================================
 // 2. M > 1 Expert-Grouped MXFP4 Up + Fused ClampedReLU2(16.0)
-//    Loads each unique active expert's w1 ONCE per batch of up to 4 tokens!
+//    Share weights across routes to the same expert.
 // ============================================================================
+
+// The 1536 and 1792 input columns divide exactly into 6 or 7 warp
+// iterations. Every lane consumes a contiguous octet in each step.
+template<bool UP, int ITEMS>
+__device__ __forceinline__ void bc_expert_dot(
+    const __nv_bfloat16* x, const int* pairs, const uint8_t* raw, const uint8_t* sf, void* y,
+    int row, int lane, float clamp, float inv) {
+    constexpr int K = UP ? 1536 : 1792, N = UP ? 1792 : 1536;
+    float sums[ITEMS] = {};
+    const uint4* src[ITEMS];
+    #pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        int p = pairs[i];
+        src[i] = reinterpret_cast<const uint4*>(x + (UP ? p / 10 : p) * K) + lane;
+    }
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(raw) + lane;
+    #pragma unroll
+    for (int j = 0; j < K/256; ++j) {
+        uint32_t packed = __ldcs(w + j * 32);
+        float scale = bc_ue8m0_to_f32(sf[j * 8 + (lane >> 2)]);
+        float v[8];
+        bc_decode_octet(packed, v);
+        #pragma unroll
+        for (int i = 0; i < ITEMS; ++i) {
+            uint4 vec = src[i][j * 32];
+            const auto* a = reinterpret_cast<const __nv_bfloat162*>(&vec);
+            float d = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float2 p = __bfloat1622float2(a[r]);
+                d = fmaf(v[2*r], p.x, d);
+                d = fmaf(v[2*r + 1], p.y, d);
+            }
+            sums[i] = fmaf(d, scale, sums[i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        float val = bc_warp_sum(sums[i]);
+        if (!lane) {
+            int pos = pairs[i] * N + row;
+            if constexpr (UP) ((__nv_bfloat16*)y)[pos] = __float2bfloat16_rn(bc_clamped_relu2_f32(val, clamp, inv));
+            else ((float*)y)[pos] = val;
+        }
+    }
+}
+
+template<bool UP>
+__global__ void bc_decode_expert_group(
+    const __nv_bfloat16* __restrict__ x, const int* __restrict__ experts,
+    const int* __restrict__ offsets, const int* __restrict__ pairs, const int* __restrict__ count,
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ sf, void* __restrict__ y,
+    float clamp, float inv) {
+    constexpr int K = UP ? 1536 : 1792, N = UP ? 1792 : 1536;
+    int u = blockIdx.y;
+    if (u >= *count) return;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    // A few pairs can share each unpacked weight without changing the
+    // sequence of FMAs. The best group on the measured routes was five.
+    int at = offsets[u], end = offsets[u + 1];
+    int expert_row = experts[u] * N + row;
+    auto weights = w + expert_row * (K/2);
+    auto scale = sf + expert_row * (K/32);
+    while (end - at >= 5) {
+        bc_expert_dot<UP, 5>(x, pairs + at, weights, scale, y, row, lane, clamp, inv);
+        at += 5;
+    }
+    if (end - at == 4) {
+        bc_expert_dot<UP, 4>(x, pairs + at, weights, scale, y, row, lane, clamp, inv);
+    } else if (end - at == 3) {
+        bc_expert_dot<UP, 3>(x, pairs + at, weights, scale, y, row, lane, clamp, inv);
+    } else if (end - at == 2) {
+        bc_expert_dot<UP, 2>(x, pairs + at, weights, scale, y, row, lane, clamp, inv);
+    } else if (end - at == 1) {
+        bc_expert_dot<UP, 1>(x, pairs + at, weights, scale, y, row, lane, clamp, inv);
+    }
+}
 
 __global__ void bc_moe_mxfp4_up_grouped_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
@@ -781,7 +880,15 @@ static int32_t moe_up(bool combined,
         (const int32_t*)d_topk_ids_i32, m * topk, shift,
         g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
     int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + ((m * topk) >> shift));
-    if (!bc_wide_suffix && (m <= 8 || bc_verifying)) {
+    // On GB10, reusing the five-route dot pays off on long proposals.
+    // Keep the short path for normal decode and small verifier batches.
+    if (!bc_wide_suffix && bc_verifying && m >= 24 &&
+        topk == 10 && n_local == 1792 && k_latent == 1536) {
+        bc_decode_expert_group<true><<<dim3(1792 / 4, max_u), 128, 0, st>>>(
+            (const __nv_bfloat16*)d_x_latent_bf16, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off,
+            g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq, (const uint8_t*)d_w1_u8,
+            (const uint8_t*)d_w1_sf_u8, (void*)d_out_act_bf16, clamp_scale, 1.0f / clamp_scale);
+    } else if (!bc_wide_suffix && (m <= 8 || bc_verifying)) {
         dim3 grid((n_local + 3) / 4, max_u);
         bc_moe_mxfp4_up_grouped_kernel<<<grid, 128, 0, st>>>(
             (const __nv_bfloat16*)d_x_latent_bf16,
@@ -849,7 +956,13 @@ static int32_t down_accum(bool grouped,
             g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
     }
     int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + ((m * topk) >> shift));
-    if (!bc_wide_suffix && (m <= 8 || bc_verifying)) {
+    if (!bc_wide_suffix && bc_verifying && m >= 24 &&
+        topk == 10 && n_latent == 1536 && k_local == 1792) {
+        bc_decode_expert_group<false><<<dim3(1536 / 4, max_u), 128, 0, st>>>(
+            (const __nv_bfloat16*)d_act_bf16, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off,
+            g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq, (const uint8_t*)d_w2_u8,
+            (const uint8_t*)d_w2_sf_u8, slots, 0.0f, 0.0f);
+    } else if (!bc_wide_suffix && (m <= 8 || bc_verifying)) {
         dim3 grid((n_latent + 3) / 4, max_u);
         bc_moe_mxfp4_down_grouped_kernel<<<grid, 128, 0, st>>>(
             (const __nv_bfloat16*)d_act_bf16,

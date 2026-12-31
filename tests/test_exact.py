@@ -238,18 +238,27 @@ def experts(c, full, verify=False):
 
         w1, s1 = weights(n, k)
         w2, s2 = weights(k, n)
-        rows = (1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1023, 1024, 1025, 2048,
+        rows = (1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 64, 128, 256, 512, 1023, 1024, 1025, 2048,
                 4096, 6554, 8191, 8192, 8193, 16384) if large else MATRIX
         if verify:
-            rows = ((9, 16, 24, 31, 32, 33, 48, 63, 64) if large
+            rows = ((9, 12, 16, 23, 24, 25, 31, 32, 33, 48, 63, 64) if large
                     else (9, 12, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 49, 55, 63, 64))
         for m in rows:
             x = bfloat((m, k))
-            if not large:
+            if not large or m in (5, 33):
                 x[0, :8] = HAZARDS
             ids = rng.integers(0, ne, (m, topk), dtype=np.int32)
+            if large and 2 <= m <= 8:
+                # Run each group size and multiple full groups followed
+                # by a tail. Check equal experts in distinct token slots.
+                ids[:, 0] = 0
+                ids[:, 1] = 0
+                ids[1:, 2] = 1
             if verify:
                 ids[:, :2] = 0  # Long run, including repeated slots in one row.
+                if large and m >= 24:
+                    for tail in range(1, 6):
+                        ids[:5 + tail, tail + 1] = tail
             if m > 64:
                 ids[::2, 0] = 0  # Skew, duplicate assignments and long lists.
             wt = rng.random((m, topk), dtype=np.float32)
@@ -298,7 +307,7 @@ def experts(c, full, verify=False):
                     # when the corresponding up projection uses 128-row tiles.
                     c.compare(f"columns64 m={m} n={n} k={k}",
                               lambda impl: interleaved(impl, (0, 64, 192, k)), buffers)
-            if m in (4, 9, 16, 64, 256, 1024, 4096, 8193, 16384):
+            if m in (2, 3, 4, 5, 6, 7, 8, 9, 16, 64, 256, 1024, 4096, 8193, 16384):
                 # Require the real caller-owned slot extent and intact guards.
                 # Every pair contributes one FP32 row in the original order.
                 size_bytes = m * topk * k * 4
@@ -336,6 +345,14 @@ def indexer(c, full):
                if m <= length for kind in ("ties", "random", "zeros")]
     if full:
         shapes += [(m, l, "random") for m, l in [(32, 8192), (1024, 8192), (257, 32768), (128, 131072)]]
+        # Cross the long-prefill dispatch boundary. The constructed
+        # cases leave just under, exactly and just over the capacity of
+        # the compact row. Include a tie at index 2048 and verify the
+        # selected IDs, their order, the scores and every causal count.
+        shapes += [(m, length, kind) for m in (127, 128, 129)
+                   for length in (16383, 16384, 16385)
+                   for kind in ("ties", "random", "zeros", "cut")]
+        shapes += [(257, 65537, "cut"), (129, 131071, "ties")]
         shapes += [(m, l, t) for m in (2, 3, 7, 8, 9) for l in (16383, 16384, 65537, 131071)
                    for t in ("ties", "random", "zeros")]
     for m, length, kind in shapes:
@@ -347,6 +364,17 @@ def indexer(c, full):
             k[:, :128] = 0
         if kind == "ties":
             k[:] = k[np.arange(length) % 7]
+        if kind == "cut":
+            # Constant queries. Row i sees (3200 - m//2 + i) high
+            # keys, including the trailing causal keys, and zeroes.
+            k[:, :128] = 0
+            k[:, 128:].view(np.float32)[:] = 2**-7
+            q[:] = f32_to_bf16_u16(np.ones(q.shape, np.float32))
+            kw[:] = f32_to_bf16_u16(np.ones(kw.shape, np.float32) * (1/8))
+            fixed = 3200 - m//2 - 1
+            k[:fixed, :128] = 0x38  # E4M3(1)
+            k[-m:, :128] = 0x38
+
         outputs = []
         for shape, dtype in [((m, 1024), np.uint8), ((m, 8), np.float32),
                              ((m, length), np.float32), ((m, 2048), np.int32), ((m,), np.int32)]:

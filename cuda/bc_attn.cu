@@ -296,7 +296,8 @@ __device__ __forceinline__ void bc_narrow_digit(
 
 __device__ __forceinline__ void bc_emit_ordered(
     const float* srow, int* out_idx, int seq_len, uint32_t threshold, uint32_t ties,
-    int offset, uint32_t gt_before, uint32_t eq_before_part
+    int offset, uint32_t gt_before, uint32_t eq_before_part,
+    const int* original = nullptr
 ) {
     int tid = threadIdx.x;
     __shared__ uint32_t n_greater[8], n_equal[8];
@@ -326,7 +327,7 @@ __device__ __forceinline__ void bc_emit_ordered(
         uint32_t same = __ballot_sync(0xffffffffu, i < end && key == threshold);
         uint32_t eq_before = eq + __popc(same & left);
         if (i < end && (key > threshold || (key == threshold && eq_before < ties))) {
-            out_idx[gt + __popc(more & left) + min(eq_before, ties)] = offset + i;
+            out_idx[gt + __popc(more & left) + min(eq_before, ties)] = original ? original[i] : offset + i;
         }
         gt += __popc(more);
         eq += __popc(same);
@@ -421,28 +422,10 @@ __global__ void bc_emit_parts(const float* scores, const BcTopKRow* work,
     if (!part && !threadIdx.x) counts[tok] = topk;
 }
 
-__global__ void bc_indexer_select_topk_kernel(
-    const float* __restrict__ scores,
-    int32_t* __restrict__ topk_indices,
-    int32_t* __restrict__ valid_counts,
-    int32_t M,
-    int32_t pos0,
-    int32_t max_len,
-    int32_t topk
+__device__ __forceinline__ void bc_select_ordered_row(
+    const float* srow, int* out_idx, int seq_len, int topk, const int* original
 ) {
-    int32_t tok = (int32_t)blockIdx.x;
-    if (tok >= M) return;
-    int tid = (int)threadIdx.x; // 256 threads
-    int32_t seq_len = pos0 + tok + 1;
-    int32_t* out_idx = topk_indices + (int64_t)tok * topk;
-
-    if (seq_len <= topk) {
-        for (int32_t i = tid; i < seq_len; i += blockDim.x) out_idx[i] = i;
-        if (tid == 0) valid_counts[tok] = seq_len;
-        return;
-    }
-
-    const float* srow = scores + (int64_t)tok * max_len;
+    const int tid = threadIdx.x;
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_rem;
@@ -476,8 +459,116 @@ __global__ void bc_indexer_select_topk_kernel(
     // After the last pass s_rem is exactly the number of threshold ties
     // to retain. Give each warp a contiguous range and combine counts once.
     // Within each warp, ballots preserve ascending indices, including ties.
-    bc_emit_ordered(srow, out_idx, seq_len, s_prefix, s_rem, 0, 0, 0);
-    if (tid == 0) valid_counts[tok] = topk;
+    bc_emit_ordered(srow, out_idx, seq_len, s_prefix, s_rem, 0, 0, 0, original);
+}
+
+__global__ void bc_indexer_select_topk_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_indices,
+    int32_t* __restrict__ valid_counts,
+    int32_t M,
+    int32_t pos0,
+    int32_t max_len,
+    int32_t topk
+) {
+    int32_t tok = (int32_t)blockIdx.x;
+    if (tok >= M) return;
+    int tid = (int)threadIdx.x; // 256 threads
+    int32_t seq_len = pos0 + tok + 1;
+    int32_t* out_idx = topk_indices + (int64_t)tok * topk;
+
+    if (seq_len <= topk) {
+        for (int32_t i = tid; i < seq_len; i += blockDim.x) out_idx[i] = i;
+        if (tid == 0) valid_counts[tok] = seq_len;
+        return;
+    }
+
+    const float* srow = scores + (int64_t)tok * max_len;
+    bc_select_ordered_row(srow, out_idx, seq_len, topk, nullptr);
+    if (!tid) valid_counts[tok] = topk;
+}
+
+// Coarse bin of an IEEE score. Saturation can only add candidates.
+// Within each sign, compare exponent and the leading mantissa bits.
+// This is monotone in bc_f32_to_ordered_u32, including both zeros.
+__device__ __forceinline__ unsigned bc_score_bin(float score) {
+    unsigned word = __float_as_uint(score);
+    // Sixteen bins per power of two. The central range starts
+    // at 2^-4 (biased exponent 123) and ends just below 2^4.
+    constexpr int mantissa = 4;
+    constexpr int start = (127 - 4) << mantissa;
+    int high = (word & 0x7fffffffu) >> (23 - mantissa);
+    int bin = min(127, max(0, high - start));
+    return (word >> 31) ? 127 - bin : 128 + bin;
+}
+
+// One block per long causal row. First retain every score in or above
+// the bin containing the kth result. Exact selection sees original floats
+// in original index order. If the full bin does not fit, use the entire row.
+__global__ void bc_compact_topk_kernel(
+    const float* __restrict__ scores, int* __restrict__ output, int* __restrict__ valid,
+    int pos0, int stride, int topk
+) {
+    constexpr int warps = 8;
+    constexpr int capacity = 3200;
+    __shared__ uint32_t hist[warps][256], totals[256], cut, left, counts[warps];
+    __shared__ float values[capacity];
+    __shared__ int indices[capacity];
+
+    int row = blockIdx.x, length = pos0 + row + 1;
+    const float* src = scores + (int64_t)row * stride;
+    int* dst = output + (int64_t)row * topk;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int span = ((length + 255) / 256) * 32;
+    int start = warp * span, end = min(start + span, length);
+    auto* bins = hist[warp];
+    #pragma unroll
+    for (int j = lane; j < 256; j += 32) bins[j] = 0;
+    __syncwarp();
+    #pragma unroll 4
+    for (int i = start + lane; i < end; i += 32) atomicAdd(bins + bc_score_bin(src[i]), 1u);
+    __syncthreads();
+    unsigned sum = 0;
+    #pragma unroll
+    for (int j = 0; j < warps; ++j) sum += hist[j][tid];
+    totals[tid] = sum;
+    __syncthreads();
+    if (!warp) bc_narrow_digit(totals, 0, 0, topk, &cut, &left);
+    __syncthreads();
+    const unsigned digit = cut;
+    const unsigned count = topk - left + totals[digit];
+    const int* original = nullptr;
+    if (count <= capacity) {
+        // Concatenate warp ranges in order, then write lanes in order.
+        unsigned n = 0;
+        for (int i = digit + lane; i < 256; i += 32) n += bins[i];
+        n = __reduce_add_sync(0xffffffffu, n);
+        if (!lane) counts[warp] = n;
+        __syncthreads();
+        unsigned cursor = 0;
+        #pragma unroll
+        for (int j = 0; j < warps - 1; ++j) if (j < warp) cursor += counts[j];
+        unsigned before = (1u << lane) - 1u;
+        #pragma unroll 4
+        for (int b = start; b < end; b += 32) {
+            int i = b + lane;
+            float v = i < end ? src[i] : 0.0f;
+            bool keep = i < end && bc_score_bin(v) >= digit;
+            unsigned mask = __ballot_sync(0xffffffffu, keep);
+            if (keep) {
+                unsigned at = cursor + __popc(mask & before);
+                values[at] = v;
+                indices[at] = i;
+            }
+            cursor += __popc(mask);
+        }
+        length = count;
+        src = values;
+        original = indices;
+    }
+    __syncthreads();
+    bc_select_ordered_row(src, dst, length, topk, original);
+    if (!tid) valid[row] = topk;
 }
 
 // ============================================================================
@@ -937,6 +1028,12 @@ int32_t bc_indexer_workspace(
         bc_count_parts<<<gd, 256, 0, st>>>(scores, work, pos0, max_len);
         bc_emit_parts<<<gd, 256, 0, st>>>(scores, work, (int*)d_topk_indices_i32, (int*)d_valid_counts_i32,
                                            pos0, max_len, topk);
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
+    if (m >= 128 && pos0 >= topk && topk == 2048 && max_len >= 16384) {
+        bc_compact_topk_kernel<<<m, 256, 0, st>>>(
+            (const float*)d_scores_scratch, (int*)d_topk_indices_i32, (int*)d_valid_counts_i32,
+            pos0, max_len, topk);
         return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
     bc_indexer_select_topk_kernel<<<m, 256, 0, st>>>(

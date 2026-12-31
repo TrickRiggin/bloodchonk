@@ -19,6 +19,7 @@ pub extern service BlFabric {
     fn prefix_bytes(packed: u64, live: u64, bytes: u64, restore: i32, stream: u64) -> i32 = "bc_fabric_prefix_bytes"
     fn rows_slot(m: i32) -> u64 = "bc_fabric_rows_slot"
     fn prepare_rows(slot: u64, m: i32, stream: u64) -> i32 = "bc_fabric_prepare_rows"
+    fn neighbor_rows(slot: u64, m: i32, stream: u64) -> u64 = "bc_fabric_neighbor_rows"
     fn gather_rows(slot: u64, m: i32, stream: u64) -> u64 = "bc_fabric_gather_rows"
     fn begin_bf16(d_buf: u64, n_elems: i64, stream: u64) -> i32 = "bc_fabric_begin_bf16"
     fn finish_bf16() -> i32 = "bc_fabric_finish_bf16"

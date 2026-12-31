@@ -158,6 +158,33 @@ For the model's expert matrices, the release uses 32 rows below 1,024 inputs, 64
 
 The release uses the 96 KiB, 32-column-per-warp variant for eligible FP8 projections starting at 4,096 rows. The gain is small, about 1% at 8,192 rows. The earlier layout remains available for smaller shapes.
 
+### Matching the work to the input
+
+Four-way row exchange now lets a Spark start the attention projection on its own rows, then on a neighbor's rows, then on the remaining half. The destination rows stay in time order. At 2,048 rows this saved 1.69% in the median of four paired comparisons. At 16,383 rows it saved 1.57% across three pairs. Shorter batches use the original exchange.
+
+For long prompts, the indexer uses a coarse histogram to find a bin containing the 2,048th score. Every key in that bin and every higher bin stays in contention. A second selection uses all the original score bits and keeps ties in key order. If more than 3,200 keys qualify, the full row goes to the exact selector. In 372 timed calls during a 130,944-token replay, the average cumulative time per rank for selection fell from 2.63 s to 0.77 s. All selected indices, order and counts matched.
+
+On GB10 the decoder can unpack pairs of four-bit expert weights directly. We tried sharing that work over groups of five expert assignments. The extra logic slowed several small batches, so only verification batches with at least 24 rows use the grouped version. Here are the medians of 18 interleaved runs per width. Each run compared selected tokens, final hidden rows, recurrent state and attention data. These timings measure a single target pass over a fixed token sequence.
+
+| Target rows | Original unpack (ms) | Direct unpack (ms) | Direct and grouped (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 29.998 | **29.673** | 29.840 |
+| 2 | 35.295 | **35.276** | 35.563 |
+| 3 | 39.146 | **39.096** | 39.353 |
+| 4 | **42.295** | 42.368 | 42.841 |
+| 5 | **45.740** | 45.761 | 46.163 |
+| 6 | 48.510 | **48.431** | 49.146 |
+| 7 | **51.171** | 51.359 | 51.572 |
+| 8 | 54.765 | **54.343** | 55.063 |
+| 12 | 82.380 | **82.132** | 82.774 |
+| 16 | 76.857 | **76.070** | 76.671 |
+| 24 | 101.661 | 100.356 | **99.337** |
+| 32 | 126.238 | 125.028 | **122.656** |
+| 48 | 174.097 | 172.072 | **166.094** |
+| 64 | 218.520 | 214.952 | **206.238** |
+
+With a single token both new versions take the same path. Differences that small are within run-to-run variation.
+
 ## What was checked
 
 The target is the original model's greedy path with the same precision and weights. Exact comparisons below are against that engine. The independent FP64 and PyTorch checks use numerical tolerances where the formats differ.

@@ -117,6 +117,8 @@ struct FabricState {
     bool pending_shortcut = false;
     int pending_topk = 0;
     uint64_t pending_rows = 0;
+    int pending_row_count = 0;
+    bool neighbors_ready = false;
     int64_t pending_elems = 0;
     uint64_t pending_dst = 0;
     cudaStream_t pending_stream = nullptr;
@@ -403,11 +405,8 @@ static int wait_recv_cqe(RdmaRail& R, uint32_t expected_seq, const char* tag, si
 }
 
 // The same two hops support fixed input slots and densely packed results.
-static int fabric_allgather_slots(size_t nbytes, size_t buf_base, size_t stride) {
+static int fabric_neighbors(size_t nbytes, size_t buf_base, size_t stride) {
     const size_t my_off   = buf_base + (size_t)g_fab.rank * stride;
-    const size_t prev_off = buf_base + (size_t)g_fab.prev_rank * stride;
-    const size_t next_off = buf_base + (size_t)g_fab.next_rank * stride;
-
     // Ensure CPU/GPU writes are globally visible to NIC before doorbell
     __sync_synchronize();
 
@@ -437,6 +436,14 @@ static int fabric_allgather_slots(size_t nbytes, size_t buf_base, size_t stride)
         if (wait_send_cqe(g_fab.prev[0], "h1.prev0", nbytes) != 0) return -1;
         if (wait_send_cqe(g_fab.prev[1], "h1.prev1", nbytes) != 0) return -1;
     }
+
+    __sync_synchronize();
+    return 0;
+}
+
+static int fabric_opposite(size_t nbytes, size_t buf_base, size_t stride) {
+    const size_t prev_off = buf_base + (size_t)g_fab.prev_rank * stride;
+    const size_t next_off = buf_base + (size_t)g_fab.next_rank * stride;
 
     // --- HOP 2: forward opposite chunks in parallel across both directions ---
     // Our prev's data is our next's opposite rank; our next's data is our prev's opposite rank.
@@ -477,6 +484,11 @@ static int fabric_allgather_slots(size_t nbytes, size_t buf_base, size_t stride)
 
     __sync_synchronize();
     return 0;
+}
+
+static int fabric_allgather_slots(size_t nbytes, size_t buf_base, size_t stride) {
+    if (fabric_neighbors(nbytes, buf_base, stride)) return -1;
+    return fabric_opposite(nbytes, buf_base, stride);
 }
 
 static int fabric_allgather_arena(size_t nbytes, int buf_idx) {
@@ -816,6 +828,8 @@ int32_t bc_fabric_close() {
         g_fab.pending_buf = -1;
         g_fab.pending_topk = 0;
         g_fab.pending_rows = 0;
+        g_fab.pending_row_count = 0;
+        g_fab.neighbors_ready = false;
         if (g_fab.copy_stream) cudaStreamDestroy(g_fab.copy_stream);
         if (g_fab.host_arena)  cudaFreeHost(g_fab.host_arena);
         g_fab.copy_stream = nullptr;
@@ -1160,19 +1174,40 @@ int32_t bc_fabric_prepare_rows(uint64_t slot, int32_t m, uint64_t stream) {
     if (!slot || g_fab.pending_rows || slot != bc_fabric_rows_slot(m)) return -1;
     g_fab.pending_stream = (cudaStream_t)stream;
     g_fab.pending_rows = slot;
+    g_fab.pending_row_count = m;
     return cudaEventRecord(g_fab.stage_ready, g_fab.pending_stream) == cudaSuccess ? 0 : -1;
+}
+
+// Return the common base only after both immediate neighbors landed.
+// The caller can project those rows before the second, opposite hop.
+// The current arena and call index stay reserved until gather_rows.
+uint64_t bc_fabric_neighbor_rows(uint64_t slot, int32_t m, uint64_t stream) {
+    if (!slot || g_fab.neighbors_ready || m != g_fab.pending_row_count || slot != g_fab.pending_rows ||
+        slot != bc_fabric_rows_slot(m) || g_fab.pending_stream != (cudaStream_t)stream ||
+        cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return 0;
+    size_t base = (g_fab.call_idx & 1u) * BC_ARENA_BYTES + 4 * BC_SLOT_BYTES;
+    size_t bytes = (size_t)m * BC_H * 2 / 4;
+    if (fabric_neighbors(bytes, base, bytes)) return 0;
+    g_fab.neighbors_ready = true;
+    return (uint64_t)(g_fab.dev_arena + base);
 }
 
 uint64_t bc_fabric_gather_rows(uint64_t slot, int32_t m, uint64_t stream) {
     if (!slot || slot != bc_fabric_rows_slot(m)) return 0;
-    size_t base = (g_fab.call_idx++ & 1u) * BC_ARENA_BYTES + 4 * BC_SLOT_BYTES;
+    size_t base = (g_fab.call_idx & 1u) * BC_ARENA_BYTES + 4 * BC_SLOT_BYTES;
     size_t bytes = (size_t)m * BC_H * 2 / 4;
     if (g_fab.pending_rows) {
-        if (slot != g_fab.pending_rows || (cudaStream_t)stream != g_fab.pending_stream ||
-            cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return 0;
-        g_fab.pending_rows = 0;
+        if (slot != g_fab.pending_rows || m != g_fab.pending_row_count ||
+            (cudaStream_t)stream != g_fab.pending_stream) return 0;
+        if (!g_fab.neighbors_ready && cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return 0;
     } else if (cudaStreamSynchronize((cudaStream_t)stream) != cudaSuccess) return 0;
-    if (fabric_allgather_slots(bytes, base, bytes)) return 0;
+    if (g_fab.neighbors_ready) {
+        if (fabric_opposite(bytes, base, bytes)) return 0;
+    } else if (fabric_allgather_slots(bytes, base, bytes)) return 0;
+    g_fab.pending_rows = 0;
+    g_fab.pending_row_count = 0;
+    g_fab.neighbors_ready = false;
+    ++g_fab.call_idx;
     return (uint64_t)(g_fab.dev_arena + base);
 }
 
