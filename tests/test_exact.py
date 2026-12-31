@@ -118,18 +118,24 @@ def shortcut(c):
         gate = c.put(bfloat((128, k)))
         down = c.put(rng.integers(0, 256, (384, k), dtype=np.uint8) & 0xfe)
         scale = c.put(rng.random(384, dtype=np.float32))
-        out = c.put(np.zeros(m * (128*4 + 384*2), dtype=np.uint8))
-        latent = out + m * 128 * 4
+        size = m * (128*4 + 384*2)
+        guard = np.full(128, 0xa5, dtype=np.uint8)
+        # All four FP32-aligned residues must support the same layout.
+        for offset in (0, 4, 8, 12):
+            out = c.put(np.full(offset + size + guard.size * 2, 0xa5, np.uint8)) + guard.size + offset
+            latent = out + m * 128 * 4
 
-        def run(impl):
-            if impl is lib:
-                c.call(impl, "bc_project_shortcut", x, gate, down, scale, out, m)
-            else:
-                c.call(impl, "bc_linear_f32", x, gate, 0, out, m, 128, k)
-                c.call(impl, "bc_linear", x, down, scale, latent, m, 384, k)
+            def run(impl):
+                if impl is lib:
+                    c.call(impl, "bc_project_shortcut", x, gate, down, scale, out, m)
+                else:
+                    c.call(impl, "bc_linear_f32", x, gate, 0, out, m, 128, k)
+                    c.call(impl, "bc_linear", x, down, scale, latent, m, 384, k)
 
-        c.compare(f"shortcut m={m}", run,
-                  [(out, (m, 128), np.float32), (latent, (m, 384), np.uint16)], 100)
+            c.compare(f"shortcut m={m} offset={offset}", run,
+                      [(out, (m, 128), np.float32), (latent, (m, 384), np.uint16)], 100 if not offset else 0)
+            for addr in (out - guard.size, out + size):
+                assert np.array_equal(guard, gpu_download(addr, guard.shape, guard.dtype))
         c.release()
 
 
@@ -254,6 +260,8 @@ def experts(c, full, verify=False):
     lib.bc_moe_model_forward.argtypes = [C.c_int32] + lib.bc_moe_forward_into.argtypes
     lib.bc_moe_model_begin.argtypes = [C.c_int32] + lib.bc_moe_begin.argtypes
     lib.bc_moe_model_columns.argtypes = [C.c_int32] + lib.bc_moe_columns_into.argtypes
+    lib.bc_moe_prefill_begin.argtypes = lib.bc_moe_model_begin.argtypes
+    lib.bc_moe_prefill_columns.argtypes = lib.bc_moe_model_columns.argtypes
     lib.bc_prefill_wide.argtypes = [C.c_int32]
     for size in (['test', 'model'] if full else ['test']):
         large = size == 'model'
@@ -415,6 +423,41 @@ def experts(c, full, verify=False):
                                        dy, m, topk, n, k, lo, hi)
                     c.compare(f"packed-slots-{label} m={m}", routed,
                               [(slots, (m * topk, k), np.float32), (dy, y.shape, y.dtype)])
+                    if not verify and m >= 256:
+                        # A split call uses a private activation layout. Check
+                        # the full rows within each expert, then all the FP32
+                        # partials and the final ordered reduction. CUDA atomics
+                        # can assign a different order within an expert.
+                        raw = gpu_download(da, act.shape, act.dtype).reshape(-1, n)
+
+                        def grouped(impl):
+                            if impl is not lib:
+                                routed(impl)
+                                return
+                            c.call(lib, "bc_moe_prefill_begin", 4, dx, di, w1, s1, da, m, topk, n, k, 16.)
+                            for lo, hi in ((0, 768), (768, k)):
+                                c.call(lib, "bc_moe_prefill_columns", 4, slots, da, dw, wp, sp,
+                                       dy, m, topk, n, k, lo, hi)
+
+                        c.compare(f"expert-order-{label} m={m}", grouped,
+                                  [(slots, (m * topk, k), np.float32), (dy, y.shape, y.dtype)])
+                        actual = gpu_download(da, act.shape, act.dtype).reshape(-1, n)
+                        if m < 1024:
+                            assert np.array_equal(raw, actual)
+                        else:
+                            routes = ids.reshape(-1)
+                            order = np.argsort(routes, kind="stable")
+                            row_type = np.dtype((np.void, n * raw.itemsize))
+                            start = 0
+                            for count in np.bincount(routes):
+                                end = start + count
+                                if end > start:
+                                    ref_rows = raw[order[start:end]].view(row_type).ravel()
+                                    got_rows = actual[start:end].view(row_type).ravel()
+                                    assert np.array_equal(np.sort(ref_rows), np.sort(got_rows)), (m, start)
+                                start = end
+                            assert start == len(raw)
+                        del raw, actual
                     for address in (arena, slots + size_bytes):
                         assert np.array_equal(gpu_download(address, guard.shape, guard.dtype), guard)
                 assert lib.bc_free(c.allocs.pop()) == 0
@@ -537,7 +580,11 @@ def recurrence(c, full):
     lib.bc_gdp_prefill.argtypes = [C.c_uint64] * 10 + [C.c_int32] * 3 + [C.c_float]
     lib.bc_gdp_prefill_cuts.argtypes = lib.bc_gdp_prefill.argtypes + [C.c_uint64, C.c_int32, C.c_int32]
     lib.bc_copy_d2d.argtypes = [C.c_uint64] * 3
-    for m, heads, weird in ([(m, 2, False) for m in MATRIX if m >= 3] +
+    tile = 256
+    # Exercise both buffers, including a partial write on either side.
+    tails = [i*tile + d for i in (1, 2, 3) for d in (-2, -1, 0, 1, 2)]
+    shapes = sorted(set(MATRIX).union(tails))
+    for m, heads, weird in ([(m, 2, False) for m in shapes if m >= 3] +
                             [(m, 3, True) for m in (3, 32, 257)] +
                             ([(m, 10, False) for m in (8, 16, 32, 64, 128, 256, 1024, 4096, 16384)] if full else [])):
         dim, stride = heads * 704, heads * 768
@@ -556,7 +603,8 @@ def recurrence(c, full):
             conv[0, -8:] = HAZARDS
         q, w, d, h, s, da, b = map(c.put, (qkv, weights, db, conv, ssm, a, bias))
         dq, dh, ds, dy = map(c.put, (qkv, conv, ssm, out))
-        size = m * heads * 720 * 4
+        # BcDeltaInput is 128 Q, 384 K, 192 V and four gate floats.
+        size = m * heads * 708 * 4
         tmp = c.put(np.zeros(size, dtype=np.uint8))
 
         def run(impl):
@@ -577,7 +625,7 @@ def recurrence(c, full):
         # A checkpoint must reproduce all state even at rows 1 and 2,
         # before there are three new inputs to the convolution. Use a
         # nonzero layer and reverse the physical slot order.
-        ends = sorted({i for i in [1, 2, 3, m-8, m-1, *range(256, m, 256)] if 0 < i < m})
+        ends = sorted({i for i in [1, 2, 3, m-8, m-1, *tails, *range(256, m, 256)] if 0 < i < m})
         layer = 1
         n = len(ends)
         snaps = []

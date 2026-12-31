@@ -969,14 +969,10 @@ pub fn forward_chunk(
                 let stride = if scale == 0 { 2u64 } else { 1u64 }
                 let gate_w = blk.gate_w + (w.rank * gates * H).to_u64() * 2
                 let down = blk.down_proj + off * H.to_u64() * stride
-                if save_gdp_snap && m <= 8 && scale != 0 {
-                    // One warp writes one result. Stage the scattered stores
-                    // in device scratch and copy one contiguous strip into
-                    // the mapped send slot before the mixer starts.
-                    let bytes = (m * (gates * 4 + latent * 2)).to_u64()
-                    assert bytes <= (m * MOE_LATENT).to_u64() * 2
-                    assert BlCuda.project_shortcut(buf.sc_in, gate_w, down, scale, buf.lat_in, m) == 0
-                    assert BlCuda.copy_d2d(slot, buf.lat_in, bytes) == 0
+                if compute_all_logits && m <= 8 && scale != 0 {
+                    // Decode and verification write both projections
+                    // straight into this rank's aligned send slot.
+                    assert BlCuda.project_shortcut(buf.sc_in, gate_w, down, scale, slot, m) == 0
                 } else {
                     assert BlCuda.linear_f32(buf.sc_in, gate_w, 0, slot, m, gates, H) == 0
                     assert BlCuda.linear(buf.sc_in, down, scale, slot + (exchanged * gates).to_u64() * 4, m, latent, H) == 0
@@ -1187,11 +1183,11 @@ pub fn forward_chunk(
                 // Hide the larger shared reduction behind the remaining
                 // expert columns, then exchange only the narrow latent.
                 assert BlFabric.begin_projection(shared, buf.shared_out, m, stream) == 0
+                let routed = BlFabric.routed_slot(buf.shared_out, m, stream)
+                assert routed != 0
                 assert BlCuda.moe_columns(tp, buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
-                    buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT, pivot, MOE_LATENT) == 0
-                assert BlFabric.reduce_rows(buf.shared_out, H, exchanged, stream) == 0
-                assert BlFabric.begin_bf16(buf.lat_out, exchanged.to_i64() * MOE_LATENT.to_i64(), stream) == 0
-                assert BlFabric.reduce_rows(buf.lat_out, MOE_LATENT, exchanged, stream) == 0
+                    routed, m, MOE_TOPK, moe_i_l, MOE_LATENT, pivot, MOE_LATENT) == 0
+                assert BlFabric.reduce_pair(buf.shared_out, routed, buf.lat_out, m, stream) == 0
             } else if overlap {
                 assert BlFabric.finish_bf16() == 0
                 assert BlFabric.begin_bf16(buf.shared_out, m.to_i64() * H.to_i64(), stream) == 0

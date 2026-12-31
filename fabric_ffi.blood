@@ -15,6 +15,8 @@ pub extern service BlFabric {
     fn gather_indices(ids: u64, valid: u64, m: i32, topk: i32, pos0: i32, stream: u64) -> i32 = "bc_fabric_gather_indices"
     fn projection_slot(m: i32) -> u64 = "bc_fabric_projection_slot"
     fn begin_projection(slot: u64, dst: u64, m: i32, stream: u64) -> i32 = "bc_fabric_begin_projection"
+    fn routed_slot(shared: u64, m: i32, stream: u64) -> u64 = "bc_fabric_routed_slot"
+    fn reduce_pair(shared: u64, slot: u64, latent: u64, m: i32, stream: u64) -> i32 = "bc_fabric_reduce_pair"
     fn reduce_rows(a: u64, cols: i32, m: i32, stream: u64) -> i32 = "bc_fabric_reduce_rows"
     fn prefix_bytes(packed: u64, live: u64, bytes: u64, restore: i32, stream: u64) -> i32 = "bc_fabric_prefix_bytes"
     fn rows_slot(m: i32) -> u64 = "bc_fabric_rows_slot"

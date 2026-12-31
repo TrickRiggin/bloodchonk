@@ -49,6 +49,7 @@ def run(rank, master, port):
         "fabric_begin_bf16": [u, u, u], "fabric_finish_bf16": [], "stream_handle": [],
         "sync": [], "fabric_barrier": [], "fabric_prefix_bytes": [u, u, u, i, u],
         "fabric_gather_indices": [u, u, i, i, i, u],
+        "fabric_routed_slot": [u, i, u], "fabric_reduce_pair": [u, u, u, i, u],
         "fabric_projection_slot": [i], "fabric_begin_projection": [u, u, i, u],
         "fabric_stage_indices": [u, i, i, u], "fabric_collect_indices": [u, i],
         "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
@@ -58,7 +59,7 @@ def run(rank, master, port):
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
-        fn.restype = u if name in ("alloc", "stream_handle", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows") else i
+        fn.restype = u if name in ("alloc", "stream_handle", "fabric_routed_slot", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows") else i
 
     def ok(fn, *args):
         rc = fn(*args)
@@ -295,11 +296,44 @@ def run(rank, master, port):
             errors.append(("direct row projection", m))
         for ptr in (dst, *outputs):
             ok(lib.bc_free, ptr)
+    # Finish both matrices together. A stale latent arena, stale padding,
+    # swapped rows or a change in FP32 summation order must be visible.
+    routed_data, routed_spec = pattern(919, rank)
+    for m in direct:
+        padded = (m + 3) // 4 * 4
+        a, b = (lib.bc_alloc(padded * cols // 2) for cols in (5632, 1536))
+        assert a and b
+        assert not lib.bc_fabric_routed_slot(a, m, st)
+        shared = lib.bc_fabric_projection_slot(m)
+        assert shared
+        size = 2 * padded * 5632
+        ok(lib.bc_upload_u8, shared, repeat(data, m * 5632) + b"\xff" * ((padded-m) * 11264), size)
+        ok(lib.bc_fabric_begin_projection, shared, a, m, st)
+        assert not lib.bc_fabric_routed_slot(b, m, st)
+        assert not lib.bc_fabric_routed_slot(a, m - 1, st)
+        assert not lib.bc_fabric_routed_slot(a, m, st + 1)
+        routed = lib.bc_fabric_routed_slot(a, m, st)
+        assert routed and routed != shared
+        size = 2 * padded * 1536
+        ok(lib.bc_upload_u8, routed, repeat(routed_data, m * 1536) + b"\xff" * ((padded-m) * 3072), size)
+        for wrong in [(a, shared, b, m, st), (a, routed, a, m, st),
+                      (b, routed, a, m, st), (a, routed, b, m - 1, st)]:
+            assert lib.bc_fabric_reduce_pair(*wrong) != 0
+        ok(lib.bc_fabric_reduce_pair, a, routed, b, m, st)
+        assert lib.bc_fabric_reduce_pair(a, routed, b, m, st) != 0
+        for ptr, cols, tile in ((a, 5632, spec), (b, 1536, routed_spec)):
+            size = padded * cols // 2
+            out = C.create_string_buffer(size)
+            ok(lib.bc_download_u8, out, ptr, size)
+            gold = repeat(tile, m * cols) + bytes(2 * (padded-m) * cols)
+            if out.raw != gold[rank*size:(rank+1)*size]:
+                errors.append(("paired row projection", m, cols))
+            ok(lib.bc_free, ptr)
     ok(lib.bc_fabric_barrier)
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections, {len(direct)} paired projections")
 
 
 if __name__ == "__main__":

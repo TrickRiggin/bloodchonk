@@ -356,61 +356,69 @@ struct alignas(16) BcDeltaInput {
     float4 gates;
 };
 
-__global__ void bc_gdp_prepare_kernel(
-    const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ weights,
-    const __nv_bfloat16* __restrict__ state, const __nv_bfloat16* __restrict__ db,
-    const float* __restrict__ a_log, const float* __restrict__ bias,
-    BcDeltaInput* __restrict__ dst, int heads, int stride, float floor, int begin
-) {
-    const int t = begin + blockIdx.x, h = blockIdx.y;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int dim = heads * 704;
-    BcDeltaInput* out = dst + (int64_t)blockIdx.x * heads + h;
-    if (tid == 176) {
-        const __nv_bfloat16* row = db + (int64_t)t * heads * 4;
-        const __nv_bfloat16* beta = row + heads + 3 * h;
-        float g = -expf(a_log[h]) * bc_softplus_f32(__bfloat162float(row[h]) + bias[h]);
-        if (g < floor) g = floor;
-        out->gates = make_float4(expf(g), bc_sigmoid_f32(__bfloat162float(beta[0])),
-                                bc_sigmoid_f32(__bfloat162float(beta[1])),
-                                bc_sigmoid_f32(__bfloat162float(beta[2])));
-    }
-    if (tid >= 176) return;
-    const int c = (warp == 0 ? h * 128 + lane * 4 :
-                   warp < 4 ? heads * 128 + h * 384 + (tid - 32) * 4 :
-                              heads * 512 + h * 192 + (tid - 128) * 4);
+// Each of the six warps prepares an independent part of a head.
+// The initial launch handles a complete head in one block. Subsequent
+// launches split the same work over smaller blocks alongside the scan.
+struct BcDeltaSource {
+    const __nv_bfloat16 *qkv, *weights, *state, *db;
+    const float *a_log, *bias;
+    int heads, stride;
+    float floor;
 
-    uint2 window[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int src = t - 3 + j;
-        const __nv_bfloat16* r = src < 0 ? state + (src + 3) * dim : qkv + (int64_t)src * stride;
-        window[j] = *reinterpret_cast<const uint2*>(r + c);
+    __device__ __forceinline__ void prepare(BcDeltaInput* dst, int begin, int local, int h, int tid) const {
+        const int t = begin + local, lane = tid & 31, warp = tid >> 5;
+        const int dim = heads * 704;
+        BcDeltaInput* out = dst + (int64_t)local * heads + h;
+        if (tid == 176) {
+            const __nv_bfloat16* row = db + (int64_t)t * heads * 4;
+            const __nv_bfloat16* beta = row + heads + 3 * h;
+            float g = -expf(a_log[h]) * bc_softplus_f32(__bfloat162float(row[h]) + bias[h]);
+            if (g < floor) g = floor;
+            out->gates = make_float4(expf(g), bc_sigmoid_f32(__bfloat162float(beta[0])),
+                                    bc_sigmoid_f32(__bfloat162float(beta[1])),
+                                    bc_sigmoid_f32(__bfloat162float(beta[2])));
+        }
+        if (tid >= 176) return;
+        const int c = (warp == 0 ? h * 128 + lane * 4 :
+                       warp < 4 ? heads * 128 + h * 384 + (tid - 32) * 4 :
+                                  heads * 512 + h * 192 + (tid - 128) * 4);
+
+        uint2 window[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int src = t - 3 + j;
+            const __nv_bfloat16* r = src < 0 ? state + (src + 3) * dim : qkv + (int64_t)src * stride;
+            window[j] = *reinterpret_cast<const uint2*>(r + c);
+        }
+        float v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint2 wc = *reinterpret_cast<const uint2*>(weights + (c + j) * 4);
+            const auto* w = reinterpret_cast<const __nv_bfloat16*>(&wc);
+            float s0 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[0])[j]);
+            float s1 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[1])[j]);
+            float s2 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[2])[j]);
+            float x  = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[3])[j]);
+            float a = fmaf(s0, __bfloat162float(w[0]), fmaf(s1, __bfloat162float(w[1]),
+                      fmaf(s2, __bfloat162float(w[2]), x * __bfloat162float(w[3]))));
+            v[j] = __bfloat162float(__float2bfloat16_rn(bc_silu_f32(a)));
+        }
+        if (warp < 4) {
+            float sq = bc_warp_sum(v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3]);
+            float scale = rsqrtf(sq + 1e-6f);
+            if (!warp) scale *= 0.08838834764831845f;
+            float* base = !warp ? out->q : out->k[warp-1];
+            reinterpret_cast<float4*>(base)[lane] =
+                make_float4(v[0]*scale, v[1]*scale, v[2]*scale, v[3]*scale);
+        } else {
+            int col = (tid - 128) * 4;
+            *reinterpret_cast<float4*>(out->v[col / 64] + col % 64) = make_float4(v[0], v[1], v[2], v[3]);
+        }
     }
-    float v[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        uint2 wc = *reinterpret_cast<const uint2*>(weights + (c + j) * 4);
-        const auto* w = reinterpret_cast<const __nv_bfloat16*>(&wc);
-        float s0 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[0])[j]);
-        float s1 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[1])[j]);
-        float s2 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[2])[j]);
-        float x  = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[3])[j]);
-        float a = fmaf(s0, __bfloat162float(w[0]), fmaf(s1, __bfloat162float(w[1]),
-                  fmaf(s2, __bfloat162float(w[2]), x * __bfloat162float(w[3]))));
-        v[j] = __bfloat162float(__float2bfloat16_rn(bc_silu_f32(a)));
-    }
-    if (warp < 4) {
-        float sq = bc_warp_sum(v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3]);
-        float scale = rsqrtf(sq + 1e-6f);
-        if (!warp) scale *= 0.08838834764831845f;
-        float* base = !warp ? out->q : out->k[warp-1];
-        reinterpret_cast<float4*>(base)[lane] =
-            make_float4(v[0]*scale, v[1]*scale, v[2]*scale, v[3]*scale);
-    } else {
-        int col = (tid - 128) * 4;
-        *reinterpret_cast<float4*>(out->v[col / 64] + col % 64) = make_float4(v[0], v[1], v[2], v[3]);
-    }
+};
+
+__global__ void bc_gdp_prepare_kernel(BcDeltaSource src, BcDeltaInput* dst) {
+    src.prepare(dst, 0, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
 __global__ void bc_gdp_roll_kernel(const __nv_bfloat16* __restrict__ qkv,
@@ -442,61 +450,102 @@ __global__ void bc_capture_convs(const __nv_bfloat16* qkv, const __nv_bfloat16* 
     cut.conv[layer * 3 * dim + i] = __float2bfloat16_rn(__bfloat162float(row[i % dim]));
 }
 
+// Two independent state rows per warp. Each lane holds the two original
+// four-element fragments 16 lanes apart. Add those partial dot products
+// before the remaining XOR steps, exactly as in the 32-lane reduction.
+__device__ __forceinline__ float bc_gdp_dot(const float4 (&s)[2], const float4 (&x)[2]) {
+    float pair[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float4 a = s[j], b = x[j];
+        pair[j] = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+    }
+    float sum = pair[0] + pair[1];
+    #pragma unroll
+    for (int off = 8; off; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    return sum;
+}
+
+static constexpr int BC_SCAN_WARPS = 2;
+static_assert(32 % BC_SCAN_WARPS == 0 && 6 % BC_SCAN_WARPS == 0);
+
 template<bool CAPTURE>
 __global__ void bc_gdp_scan_kernel(
     const BcDeltaInput* __restrict__ in, float* __restrict__ ssm,
     __nv_bfloat16* __restrict__ out, int m, int heads,
-    const BcGdpCut* __restrict__ cuts, int count, int layer, int begin
+    const BcGdpCut* __restrict__ cuts, int count, int layer, int begin,
+    BcDeltaSource src, BcDeltaInput* next_tile
 ) {
+    // The two ranges of blocks are independent. Neither relies on
+    // launch order. The next kernel observes both completed writes.
+    constexpr int SCANS = 32 / BC_SCAN_WARPS, PARTS = 6 / BC_SCAN_WARPS;
     const int h = blockIdx.x;
-    const int lane = threadIdx.x & 31, row = blockIdx.y * 8 + (threadIdx.x >> 5);
+    if (blockIdx.y >= SCANS) {
+        int part = blockIdx.y - SCANS;
+        int tid = (part % PARTS) * (BC_SCAN_WARPS * 32) + threadIdx.x;
+        src.prepare(next_tile, begin + m, part / PARTS, h, tid);
+        return;
+    }
+    const int lane = threadIdx.x & 15, row = blockIdx.y * (2 * BC_SCAN_WARPS) + (threadIdx.x >> 4);
     auto* state = reinterpret_cast<float4*>(ssm + (h * 64 + row) * 128);
-    float4 s = state[lane];
+    float4 s[2] = {state[lane], state[lane + 16]};
     int next = 0;
     if (CAPTURE) while (next < count && cuts[next].end <= begin) ++next;
     int boundary = CAPTURE && next < count ? (int)cuts[next].end - begin : m + 1;
     // Each step depends on the preceding state. The next input does
     // not, so fetch it before starting the current warp reductions.
-    struct Parts { float4 gate, query, keys[3]; float value[3]; };
+    struct Parts { float4 gate, query[2], keys[3][2]; float value[3]; };
     auto load = [&](int t) {
         const BcDeltaInput& d = in[(int64_t)t * heads + h];
         Parts p;
         p.gate = d.gates;
-        p.query = reinterpret_cast<const float4*>(d.q)[lane];
         #pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            p.keys[j] = reinterpret_cast<const float4*>(d.k[j])[lane];
-            p.value[j] = d.v[j][row];
+        for (int j = 0; j < 2; ++j) {
+            p.query[j] = reinterpret_cast<const float4*>(d.q)[lane + 16 * j];
+            #pragma unroll
+            for (int u = 0; u < 3; ++u)
+                p.keys[u][j] = reinterpret_cast<const float4*>(d.k[u])[lane + 16 * j];
         }
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) p.value[u] = d.v[u][row];
         return p;
     };
     Parts ahead = load(0);
-    #pragma unroll 4
+    #pragma unroll 1
     for (int t = 0; t < m; ++t) {
         Parts p = ahead;
         if (t + 1 < m) ahead = load(t + 1);
         const float4 gate = p.gate;
-        s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            auto& a = s[j];
+            a.x *= gate.x; a.y *= gate.x; a.z *= gate.x; a.w *= gate.x;
+        }
         #pragma unroll
         for (int u = 0; u < 3; ++u) {
-            float4 k = p.keys[u];
             float beta = u == 0 ? gate.y : (u == 1 ? gate.z : gate.w);
-            float pred = bc_warp_sum(fmaf(s.x, k.x, fmaf(s.y, k.y, fmaf(s.z, k.z, s.w * k.w))));
-            float delta = (p.value[u] - pred) * beta;
-            s.x = fmaf(delta, k.x, s.x); s.y = fmaf(delta, k.y, s.y);
-            s.z = fmaf(delta, k.z, s.z); s.w = fmaf(delta, k.w, s.w);
+            float delta = (p.value[u] - bc_gdp_dot(s, p.keys[u])) * beta;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                auto& a = s[j];
+                float4 k = p.keys[u][j];
+                a.x = fmaf(delta, k.x, a.x); a.y = fmaf(delta, k.y, a.y);
+                a.z = fmaf(delta, k.z, a.z); a.w = fmaf(delta, k.w, a.w);
+            }
         }
-        float4 q = p.query;
-        float y = bc_warp_sum(fmaf(s.x, q.x, fmaf(s.y, q.y, fmaf(s.z, q.z, s.w * q.w))));
+        float y = bc_gdp_dot(s, p.query);
         if (!lane) out[((int64_t)t * heads + h) * 64 + row] = __float2bfloat16_rn(y);
         if (CAPTURE && t + 1 == boundary) {
-            int offset = ((layer * heads + h) * 64 + row) * 32;
-            reinterpret_cast<float4*>(cuts[next].ssm)[offset + lane] = s;
+            int offset = ((layer * heads + h) * 64 + row) * 32 + lane;
+            auto* dst = reinterpret_cast<float4*>(cuts[next].ssm) + offset;
+            dst[0] = s[0];
+            dst[16] = s[1];
             ++next;
             boundary = next < count ? (int)cuts[next].end - begin : m + 1;
         }
     }
-    state[lane] = s;
+    state[lane] = s[0];
+    state[lane + 16] = s[1];
 }
 
 extern "C" int32_t bc_gdp_prefill_cuts(
@@ -518,21 +567,28 @@ extern "C" int32_t bc_gdp_prefill_cuts(
         bc_capture_convs<<<dim3((3 * dim + 255) / 256, count), 256, 0, st>>>(
             input, history, cuts, layer, dim, stride);
     }
-    // Bound the working set of prepared rows independently of the
-    // positions selected by the prefix cache.
-    constexpr int TILE = 192;
+    const BcDeltaSource src{input, (const __nv_bfloat16*)conv_w, history,
+                            (const __nv_bfloat16*)db, (const float*)a_log,
+                            (const float*)bias, heads, stride, lower};
+    constexpr int TILE = 256;
+    // Alternate two disjoint tiles inside the existing m-row scratch.
+    // A partial second tile needs only m - TILE rows. Do not form its
+    // pointer when the entire request fits in the first tile.
+    bc_gdp_prepare_kernel<<<dim3(min(m, TILE), heads), 192, 0, st>>>(src, tmp);
+    auto* current = tmp;
     for (int begin = 0; begin < m; begin += TILE) {
-        int rows = m - begin < TILE ? m - begin : TILE;
-        bc_gdp_prepare_kernel<<<dim3(rows, heads), 192, 0, st>>>(
-            input, (const __nv_bfloat16*)conv_w, history, (const __nv_bfloat16*)db,
-            (const float*)a_log, (const float*)bias, tmp, heads, stride, lower, begin);
+        int rows = min(TILE, m - begin);
+        int next_rows = min(TILE, m - begin - rows);
+        auto* next_tile = (next_rows && current == tmp) ? tmp + TILE * heads : tmp;
+        dim3 blocks(heads, 32 / BC_SCAN_WARPS + next_rows * (6 / BC_SCAN_WARPS));
         auto scan = [&](auto capture) {
-            bc_gdp_scan_kernel<decltype(capture)::value><<<dim3(heads, 8), 256, 0, st>>>(
-                tmp, (float*)ssm, (__nv_bfloat16*)out + (int64_t)begin * heads * 64,
-                rows, heads, cuts, count, layer, begin);
+            bc_gdp_scan_kernel<decltype(capture)::value><<<blocks, 32 * BC_SCAN_WARPS, 0, st>>>(
+                current, (float*)ssm, (__nv_bfloat16*)out + (int64_t)begin * heads * 64,
+                rows, heads, cuts, count, layer, begin, src, next_tile);
         };
         if (count) scan(std::true_type{});
         else scan(std::false_type{});
+        current = next_tile;
     }
     bc_gdp_roll_kernel<<<dim3((dim + 255) / 256, 3), 256, 0, st>>>(
         input + (int64_t)(m - 3) * stride, history, dim, stride);

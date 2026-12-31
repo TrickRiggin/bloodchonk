@@ -636,7 +636,10 @@ struct ExpertTile {
     static_assert(BN * BK == threads * 32); // one MXFP4 block per thread
 };
 
-template<bool IS_UP, class Tile, int First, bool Packed, bool Masked = false>
+// For long TP4 prompts the two projections use the same expert list.
+// Keep the intermediate activations in that order. Only the down
+// projection maps back to token and route, before the ordered FP32 sum.
+template<bool IS_UP, class Tile, int First, bool Packed, bool Masked, bool GroupActs>
 __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     const __nv_bfloat16* __restrict__ X,
     const int32_t* __restrict__ uniq_exp,
@@ -655,6 +658,7 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     constexpr int BM = Tile::rows, BN = Tile::cols, BK = Tile::depth;
     constexpr int WM = Tile::warp_m, WN = Tile::warp_n, NT = Tile::threads;
     constexpr bool fixed = Packed || BM > BC_EXPERT_TILE;
+    static_assert(!GroupActs || (Packed && BM > 32 && !Masked));
     const int N_dim = fixed ? (IS_UP ? 1792 : 1536) : n;
     const int K_dim = fixed ? (IS_UP ? 1536 : 1792) : k;
     const int topk = fixed ? 10 : routes;
@@ -697,7 +701,7 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     #pragma unroll
     for (int i = 0; i < NP; ++i) {
         int rr = (tid + i*NT) / (BK/8);
-        int pair = pair_at(rr);
+        int pair = !IS_UP && GroupActs ? (rr < count ? beg + rr : -1) : pair_at(rr);
         int xrow = pair >= 0 ? (IS_UP ? pair / topk : pair) : 0;
         rows[i] = X + (int64_t)xrow * K_dim;
     }
@@ -779,7 +783,8 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     for (int i = 0; i < WM / 16; ++i) {
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            int p = pair_at(wm + i * 16 + group + half * 8);
+            int rr = wm + i * 16 + group + half * 8;
+            int p = IS_UP && GroupActs ? (rr < count ? beg + rr : -1) : pair_at(rr);
             if (p >= 0) {
                 #pragma unroll
                 for (int j = 0; j < WN / 8; ++j) {
@@ -790,8 +795,14 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
                         if constexpr (IS_UP) {
                             a = bc_clamped_relu2_f32(a, clamp_scale, inv_clamp_scale);
                             b = bc_clamped_relu2_f32(b, clamp_scale, inv_clamp_scale);
-                            ((__nv_bfloat16*)Y)[idx] = __float2bfloat16_rn(a);
-                            if (fixed || col+1 < N_dim) ((__nv_bfloat16*)Y)[idx+1] = __float2bfloat16_rn(b);
+                            if constexpr (GroupActs) {
+                                reinterpret_cast<__nv_bfloat162*>(Y)[idx / 2] = __floats2bfloat162_rn(a, b);
+                            } else {
+                                ((__nv_bfloat16*)Y)[idx] = __float2bfloat16_rn(a);
+                                if (fixed || col+1 < N_dim) ((__nv_bfloat16*)Y)[idx+1] = __float2bfloat16_rn(b);
+                            }
+                        } else if constexpr (GroupActs) {
+                            reinterpret_cast<float2*>(Y)[idx / 2] = make_float2(a, b);
                         } else {
                             ((float*)Y)[idx] = a;
                             if (fixed || col+1 < N_dim) ((float*)Y)[idx+1] = b;
@@ -816,13 +827,13 @@ template<bool IS_UP>
 static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns,
                               const __nv_bfloat16* x, const uint8_t* w, const uint8_t* sf,
                               void* y, int topk, int n, int k, float clamp, float inv, bool packed,
-                              bool masked = false) {
+                              bool masked = false, bool group_act = false) {
     auto launch = [&](auto tile, auto first) {
         using Tile = decltype(tile);
         dim3 grid((columns + Tile::cols - 1) / Tile::cols, max_u);
-        auto run = [&](auto order, auto use_mask) {
+        auto run = [&](auto order, auto use_mask, auto group) {
             bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile, decltype(first)::value,
-                                            decltype(order)::value, decltype(use_mask)::value>
+                                            decltype(order)::value, decltype(use_mask)::value, decltype(group)::value>
                 <<<grid, Tile::threads, 0, st>>>(
                     x, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx,
                     g_moe_sc.d_num_uniq, w, sf, y, topk, n, k, clamp, inv);
@@ -831,12 +842,18 @@ static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns
             if (masked) {
                 bc_moe_activation_mask<<<max_u, 1792 / 4, 0, st>>>(
                     x, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
-                run(std::true_type{}, std::true_type{});
+                run(std::true_type{}, std::true_type{}, std::false_type{});
                 return;
             }
         }
-        if (packed) run(std::true_type{}, std::false_type{});
-        else run(std::false_type{}, std::false_type{});
+        if constexpr (Tile::rows > 32) {
+            if (group_act) {
+                run(std::true_type{}, std::false_type{}, std::true_type{});
+                return;
+            }
+        }
+        if (packed) run(std::true_type{}, std::false_type{}, std::false_type{});
+        else run(std::false_type{}, std::false_type{}, std::false_type{});
     };
     constexpr std::integral_constant<int, 0> all{};
     if (shift == 7) {
@@ -871,7 +888,7 @@ static int32_t moe_up(bool combined,
     uint64_t d_x_latent_bf16, uint64_t d_topk_ids_i32,
     uint64_t d_w1_u8, uint64_t d_w1_sf_u8,
     uint64_t d_out_act_bf16,
-    int32_t m, int32_t topk, int32_t n_local, int32_t k_latent, float clamp_scale, bool packed = false
+    int32_t m, int32_t topk, int32_t n_local, int32_t k_latent, float clamp_scale, bool packed = false, bool group_act = false
 ) {
     cudaStream_t st = bc_get_stream();
     if ((!combined && m > 1024) || (!bc_wide_suffix && m <= 1) || m > BC_MOE_MAX_M || (m * topk) > BC_MOE_MAX_PAIRS) {
@@ -913,7 +930,7 @@ static int32_t moe_up(bool combined,
             (const __nv_bfloat16*)d_x_latent_bf16,
             (const uint8_t*)d_w1_u8, (const uint8_t*)d_w1_sf_u8,
             (void*)d_out_act_bf16,
-            topk, n_local, k_latent, clamp_scale, 1.0f / clamp_scale, packed);
+            topk, n_local, k_latent, clamp_scale, 1.0f / clamp_scale, packed, false, group_act);
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
@@ -930,7 +947,7 @@ static int32_t down_accum(bool grouped,
     uint64_t d_w2_u8, uint64_t d_w2_sf_u8,
     uint64_t d_out_lat_bf16,
     int32_t m, int32_t topk, int32_t n_latent, int32_t k_local,
-    int first = 0, int last = 0, float* slots = nullptr, bool packed = false
+    int first = 0, int last = 0, float* slots = nullptr, bool packed = false, bool group_act = false
 ) {
     cudaStream_t st = bc_get_stream();
     // Ranges share the grouping and row strides from moe_begin. Only
@@ -1000,7 +1017,7 @@ static int32_t down_accum(bool grouped,
             (const uint8_t*)d_w2_u8 + (size_t)first * (k_local / 2),
             (const uint8_t*)d_w2_sf_u8 + (size_t)first * (k_local / 32),
             (void*)(slots + first),
-            topk, n_latent, k_local, 0.0f, 0.0f, packed, packed && m <= 512);
+            topk, n_latent, k_local, 0.0f, 0.0f, packed, packed && m <= 512, group_act);
     }
     if (last < n_latent) return cudaGetLastError() == cudaSuccess ? 0 : -1;
     dim3 rgrid((n_latent + 255) / 256, m);
@@ -1076,6 +1093,22 @@ int32_t bc_moe_model_columns(int tp, uint64_t slots, uint64_t act, uint64_t weig
                              uint64_t sf2, uint64_t out, int m, int topk, int n, int k, int first, int last) {
     if (!model_shape(tp, m, topk, n, k) || first >= last) return -1;
     return down_accum(true, act, 0, weights, w2, sf2, out, m, topk, k, n, first, last, (float*)slots, tp == 4);
+}
+
+// Private activation layout for the paired Blood prefill calls only.
+// Full forward and raw tensor APIs still expose activations in route
+// order. A 32-row tile also retains route order for its zero mask.
+int32_t bc_moe_prefill_begin(int tp, uint64_t x, uint64_t ids, uint64_t w1, uint64_t sf1,
+                             uint64_t act, int m, int topk, int n, int k, float clamp) {
+    if (tp != 4 || !model_shape(tp, m, topk, n, k) || !act || (act & 3)) return -1;
+    return moe_up(true, x, ids, w1, sf1, act, m, topk, n, k, clamp, true, true);
+}
+
+int32_t bc_moe_prefill_columns(int tp, uint64_t slots, uint64_t act, uint64_t weights, uint64_t w2,
+                               uint64_t sf2, uint64_t out, int m, int topk, int n, int k, int first, int last) {
+    if (tp != 4 || !model_shape(tp, m, topk, n, k) || first >= last || !slots || (slots & 7)) return -1;
+    return down_accum(true, act, 0, weights, w2, sf2, out, m, topk, k, n, first, last,
+                      (float*)slots, true, true);
 }
 
 int32_t bc_moe_model_forward(

@@ -124,9 +124,9 @@ pub extern service BlCuda {
     // Native MXFP4 Latent MoE
     fn prepare_expert_down(w: u64, sf: u64, bytes: u64, scale_bytes: u64) -> i32 = "bc_prepare_expert_down"
     fn moe_begin(tp: i32, x: u64, ids: u64, w1: u64, sf1: u64, act: u64,
-                 m: i32, topk: i32, n: i32, k: i32, clamp: f32) -> i32 = "bc_moe_model_begin"
+                 m: i32, topk: i32, n: i32, k: i32, clamp: f32) -> i32 = "bc_moe_prefill_begin"
     fn moe_columns(tp: i32, slots: u64, act: u64, wts: u64, w2: u64, sf2: u64, out: u64,
-                   m: i32, topk: i32, n: i32, k: i32, first: i32, last: i32) -> i32 = "bc_moe_model_columns"
+                   m: i32, topk: i32, n: i32, k: i32, first: i32, last: i32) -> i32 = "bc_moe_prefill_columns"
     fn moe_mxfp4_forward(tp: i32, slots: u64, x: u64, ids: u64, wts: u64, w1: u64, sf1: u64, w2: u64, sf2: u64, act: u64, out: u64,
                          m: i32, topk: i32, n: i32, k: i32, clamp: f32) -> i32 = "bc_moe_model_forward"
     fn moe_mxfp4_up(d_x_latent_bf16: u64, d_topk_ids_i32: u64,

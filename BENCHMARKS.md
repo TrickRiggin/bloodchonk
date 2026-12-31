@@ -420,6 +420,38 @@ All 1,100 passes matched the control for the selected token, hidden rows, recurr
 
 The combined build passed 3,451 exact fixtures and five checks against real model layers. A GPU trace confirmed the mask ran on the HTTP path. All 48 streamed responses from 12 sheets matched the saved reference, including reasoning and answer text. A separate test returned to eight chats in shuffled order. All 56 replies matched and all 48 returns reused the cache.
 
+### Removing extra copies on four ranks
+
+These were separate comparisons inside the running model. Each row reports the median elapsed time in milliseconds across all 52 blocks, including the network exchanges. The first two columns time the target forward pass. The third includes prompt checkpoints and the shifted draft-model rows. The baseline in each column is the corresponding build with that change disabled. Each variant ran eight times per size with the order rotated and reversed. The savings overlap, so use the combined replay above for end-to-end performance.
+
+| Input tokens | Direct latent write, ms | Expert order, ms | Pipelined recurrence, ms |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 1,291.433 → 1,285.539 | 1,288.732 → 1,269.021 | 1,297.223 → 1,275.858 |
+| 6,840 | 2,089.996 → 2,074.323 | 2,084.762 → 2,055.362 | 2,099.177 → 2,064.581 |
+| 8,192 | 2,460.355 → 2,438.991 | 2,461.505 → 2,418.946 | 2,453.406 → 2,420.611 |
+| 16,384 | 4,794.320 → 4,750.458 | 4,777.526 → 4,706.390 | 4,768.105 → 4,697.973 |
+
+- [TP4 exchange](cuda/bc_fabric.cu) writes the remaining 768 latent columns directly into the other registered send buffer during the shared projection reduction. The reduction still adds the four ranks in order and rounds once.
+- [Expert projections](cuda/bc_moe.cu) keep their intermediate activations in expert order from 1,024 rows. The down projection reads them in place and scatters the FP32 results back to the original token and expert slots.
+- [Recurrent scan](cuda/bc_gdp.cu) prepares 256 rows ahead in the same launch as the current tile. Two groups of blocks use separate storage. A kernel boundary separates each pair of tiles. Two rows of state share one warp while preserving the 32-lane dot product order.
+
+We compared the next token, live attention and recurrent state and hidden rows against the control on every rank. The first two sweeps covered 288 and 256 forward passes. The 1,120 full prefills in the third sweep also checked every retained checkpoint and the draft-model cache. The scan sweep included the rows immediately before and after tile boundaries.
+
+The [small projections](cuda/bc_dense.cu) used during decode and speculation also write into the send buffer. Eight warps group neighboring channels into contiguous stores. We selected four-byte stores to keep the original FP32 alignment contract. All 1,536 forward passes across the control and three store widths produced matching target IDs and state.
+
+| Target rows | Staged, ms | Direct, ms |
+| ---: | ---: | ---: |
+| 1 | 27.069 | 26.817 |
+| 2 | 31.710 | 31.449 |
+| 3 | 35.441 | 35.014 |
+| 4 | 37.926 | 37.790 |
+| 5 | 41.612 | 41.385 |
+| 6 | 44.165 | 43.456 |
+| 7 | 46.112 | 45.832 |
+| 8 | 48.261 | 48.085 |
+
+Each median covers 48 runs. The table times just the target step. Draft generation, repair and streaming are separate costs. The [buffer tests](tests/test_exact.py) compare all four naturally aligned offsets modulo 16, check the neighboring bytes and exercise the recurrent scratch space without extra padding. The combined GPU build passed 3,506 exact fixtures against the frozen baseline, the real-weight layer tests and the four-rank reduction tests. All 180 kernels outside the four modified families kept the same machine instructions on all four nodes.
+
 ## What was checked
 
 The target is the original model's greedy path with the same precision and weights. Exact comparisons below are against that engine. The independent FP64 and PyTorch checks use numerical tolerances where the formats differ.

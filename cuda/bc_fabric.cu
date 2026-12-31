@@ -114,6 +114,7 @@ struct FabricState {
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t stage_ready = nullptr;
     int pending_buf = -1;
+    int projection_rows = 0; // actual, before rounding up for a four-way exchange
     bool pending_shortcut = false;
     int pending_topk = 0;
     uint64_t pending_rows = 0;
@@ -826,6 +827,7 @@ int32_t bc_fabric_close() {
         if (g_fab.stage_ready) cudaEventDestroy(g_fab.stage_ready);
         g_fab.stage_ready = nullptr;
         g_fab.pending_buf = -1;
+        g_fab.projection_rows = 0;
         g_fab.pending_topk = 0;
         g_fab.pending_rows = 0;
         g_fab.pending_row_count = 0;
@@ -1092,10 +1094,24 @@ int32_t bc_fabric_begin_projection(uint64_t slot, uint64_t dst, int32_t m, uint6
     if (rows != m && cudaMemsetAsync((__nv_bfloat16*)slot + (size_t)m * BC_H, 0,
                                     (rows - m) * BC_H * 2, st) != cudaSuccess) return -1;
     g_fab.pending_buf = (int)(g_fab.call_idx++ & 1u);
+    g_fab.projection_rows = m;
     g_fab.pending_elems = (int64_t)rows * BC_H;
     g_fab.pending_dst = dst;
     g_fab.pending_stream = st;
     return cudaEventRecord(g_fab.stage_ready, st) == cudaSuccess ? 0 : -1;
+}
+
+static int sum_local_rows(size_t base, size_t n, uint64_t a, cudaStream_t st) {
+    const size_t bytes = n * sizeof(__nv_bfloat16);
+    if (scatter_inputs(base, bytes)) return -1;
+    auto* part = g_fab.dev_arena + base + g_fab.rank * bytes;
+    bc_sum4_bf16_kernel<<<(n + 1023) / 1024, 256, 0, st>>>(
+        (__nv_bfloat16*)a,
+        (const __nv_bfloat16*)(part + 0 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 1 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 2 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 3 * BC_SLOT_BYTES), n);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 // Complete the staged reduction on one quarter of the rows. Both the
@@ -1110,16 +1126,50 @@ int32_t bc_fabric_reduce_rows(uint64_t a, int32_t cols, int32_t m, uint64_t stre
         g_fab.pending_dst != a || g_fab.pending_elems != (int64_t)n * 4) return -1;
     size_t base = (size_t)g_fab.pending_buf * BC_ARENA_BYTES;
     g_fab.pending_buf = -1;
-    if (cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess || scatter_inputs(base, bytes)) return -1;
-    auto* part = g_fab.dev_arena + base + g_fab.rank * bytes;
-    bc_sum4_bf16_kernel<<<(n + 1023) / 1024, 256, 0, st>>>(
-        (__nv_bfloat16*)a,
-        (const __nv_bfloat16*)(part + 0 * BC_SLOT_BYTES),
-        (const __nv_bfloat16*)(part + 1 * BC_SLOT_BYTES),
-        (const __nv_bfloat16*)(part + 2 * BC_SLOT_BYTES),
-        (const __nv_bfloat16*)(part + 3 * BC_SLOT_BYTES), n);
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    g_fab.projection_rows = 0;
+    if (cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return -1;
+    return sum_local_rows(base, n, a, st);
 }
+
+// The shared projection in one arena is waiting for its row reduction.
+// Write the routed result directly into this rank's slot in the other
+// arena. Its previous owner precedes this write on the same GPU stream.
+uint64_t bc_fabric_routed_slot(uint64_t shared, int32_t m, uint64_t stream) {
+    if (!g_fab.initialized || g_fab.world != 4 || !shared || m <= 0 ||
+        g_fab.pending_buf < 0 || g_fab.pending_shortcut || g_fab.pending_topk ||
+        g_fab.pending_rows || g_fab.pending_dst != shared || g_fab.projection_rows != m ||
+        g_fab.pending_stream != (cudaStream_t)stream) return 0;
+    size_t rows = ((size_t)m + 3) & ~size_t(3);
+    int next = int(g_fab.call_idx & 1u);
+    if (rows * BC_H * 2 > BC_SLOT_BYTES || next == g_fab.pending_buf ||
+        g_fab.pending_elems != int64_t(rows * BC_H)) return 0;
+    return (uint64_t)(g_fab.dev_arena + size_t(next) * BC_ARENA_BYTES +
+                      size_t(g_fab.rank) * BC_SLOT_BYTES);
+}
+
+// Each exchange waits for the write of its own matrix. Record the
+// second event before launching the first sum so the latent transfer
+// can run concurrently with that sum. Rank and summation order stay
+// identical to two separate reduce_rows calls.
+int32_t bc_fabric_reduce_pair(uint64_t shared, uint64_t slot, uint64_t latent,
+                              int32_t m, uint64_t stream) {
+    if (!slot || !latent || latent == shared || latent == slot ||
+        slot != bc_fabric_routed_slot(shared, m, stream)) return -1;
+    size_t rows = ((size_t)m + 3) & ~size_t(3);
+    auto st = (cudaStream_t)stream;
+    if (rows != size_t(m) && cudaMemsetAsync((__nv_bfloat16*)slot + size_t(m) * BC_LATENT, 0,
+                                             (rows - m) * BC_LATENT * 2, st) != cudaSuccess) return -1;
+    size_t base = size_t(g_fab.pending_buf) * BC_ARENA_BYTES;
+    size_t next = (g_fab.call_idx++ & 1u) * BC_ARENA_BYTES;
+    g_fab.pending_buf = -1;
+    g_fab.projection_rows = 0;
+    if (cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess ||
+        cudaEventRecord(g_fab.stage_ready, st) != cudaSuccess ||
+        sum_local_rows(base, rows / 4 * BC_H, shared, st) ||
+        cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return -1;
+    return sum_local_rows(next, rows / 4 * BC_LATENT, latent, st);
+}
+
 
 // The single KV head and the index keys are replicated in all TP4 packs.
 // Save disjoint, equal byte ranges. On promotion, concatenate them in rank
@@ -1265,6 +1315,7 @@ static int32_t finish_bf16(bool overlap) {
     const uint64_t d_buf = g_fab.pending_dst;
     cudaStream_t st = g_fab.pending_stream;
     g_fab.pending_buf = -1;
+    g_fab.projection_rows = 0;
     uint64_t ts0 = now_ns();
     cudaError_t se = overlap ? cudaEventSynchronize(g_fab.stage_ready) : cudaStreamSynchronize(st);
     if (se != cudaSuccess) {

@@ -224,26 +224,42 @@ __global__ void bc_gemv_channels(
     }
 }
 
-// The gate and latent projection share their input. Submit both small
-// grids together, preserving the FP32 router and the FP8 row scales.
-template<int M>
-__global__ void bc_shortcut_gemv(const __nv_bfloat16* x, const void* gate,
-                                 const void* down, const float* scale, uint8_t* y) {
-    int split = 128 / (blockDim.x / 32);
-    if (blockIdx.x < split) {
-        bc_gemv_row<M, false, true, false>(blockIdx.x, x, gate, nullptr, y, 128, 5632, 0, 0);
+// Each warp produces a single channel. Gather eight channels in the
+// block before storing them contiguously in the mapped send buffer.
+// The FP32 gate rows come first, followed by the BF16 latent rows.
+template<int M, int W>
+__global__ void bc_shortcut_gemv(const __nv_bfloat16* x, const __nv_bfloat16* gate,
+                                 const uint8_t* down, const float* scale, uint8_t* y) {
+    __shared__ __align__(16) uint8_t tile[M * W * sizeof(float)];
+    const int first = blockIdx.x * W;
+    const int i = threadIdx.x;
+    auto* dst = reinterpret_cast<uint32_t*>(y);
+    const auto* data = reinterpret_cast<const uint32_t*>(tile);
+    if (first < 128) {
+        bc_gemv_row<M, false, true, false>(0, x, gate + first * 5632, nullptr, tile, W, 5632, 0, 0);
+        __syncthreads();
+        if (i < M * W) {
+            int row = i / W, col = i % W;
+            dst[row * 128 + first + col] = data[i];
+        }
     } else {
-        bc_gemv_row<M, true, false, false>(blockIdx.x - split, x, down, scale, y + M*128*4, 384, 5632, 0, 0);
+        const int off = first - 128;
+        bc_gemv_row<M, true, false, false>(0, x, down + off * 5632, scale + off, tile, W, 5632, 0, 0);
+        __syncthreads();
+        if (i < M * W / 2) {
+            int row = i / (W / 2), col = i % (W / 2);
+            dst[M * 128 + row * 192 + off / 2 + col] = data[i];
+        }
     }
 }
 
 extern "C" int32_t bc_project_shortcut(uint64_t x, uint64_t gate, uint64_t down,
                                       uint64_t scale, uint64_t y, int32_t m) {
-    if (!scale || m < 1 || m > 8 || bc_wide_suffix) return -1;
-    constexpr int threads = 128;
+    if (!x || !gate || !down || !scale || !y || (y & 3) || m < 1 || m > 8 || bc_wide_suffix) return -1;
+    constexpr int warps = 8;
     auto launch = [&](auto size) {
-        bc_shortcut_gemv<decltype(size)::value><<<512 / (threads / 32), threads, 0, bc_get_stream()>>>(
-            (const __nv_bfloat16*)x, (const void*)gate, (const void*)down, (const float*)scale, (uint8_t*)y);
+        bc_shortcut_gemv<decltype(size)::value, warps><<<512 / warps, warps * 32, 0, bc_get_stream()>>>(
+            (const __nv_bfloat16*)x, (const __nv_bfloat16*)gate, (const uint8_t*)down, (const float*)scale, (uint8_t*)y);
     };
     switch (m) {
         case 1: launch(std::integral_constant<int, 1>{}); break;
