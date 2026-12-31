@@ -637,6 +637,16 @@ priv fn gather_transition(slot: u64, dst: u64, m: i32, stream: u64) needs { BlFa
     assert BlCuda.copy_d2d(dst, rows, (m * H).to_u64() * 2) == 0
 }
 
+// Projection rows are independent. Keep the original position in the
+// temporary buffer so the recurrent scan still sees chronological order.
+priv fn project_rows(x: u64, w: u64, scale: u64, y: u64, cols: i32, begin: i32, end: i32) needs { BlCuda } {
+    if end > begin {
+        let offset = begin.to_u64() * 2
+        assert BlCuda.linear(x + offset * H.to_u64(), w, scale, y + offset * cols.to_u64(),
+                             end - begin, cols, H) == 0
+    }
+}
+
 pub fn forward_chunk(
     w: ModelWeights, st: KvState, buf: WorkBufs, plan: Vec<BlockSpec>,
     tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool,
@@ -695,17 +705,21 @@ pub fn forward_chunk(
     let local_off = if by_rows { (w.rank * local_m * H).to_u64() * 2 } else { 0u64 }
     let streams = buf.streams + local_off * NUM_STREAMS.to_u64()
     let sc_in = buf.sc_in + local_off
+    // The extra partial GEMM pays for itself at about 2.5K rows.
+    let overlap_qkv = by_rows && m >= 2560
+    let local_begin = w.rank * local_m
+    let local_end = if local_begin + local_m > m { m } else { local_begin + local_m }
     let pending_input: u64 = 0
     for spec in plan {
         let blk = w.blocks[spec.block_idx.to_u64()]
 
         let partition = spec.ffn_kind == FFN_MOE && tp == 4
+        let slot = if partition { BlFabric.shortcut_slot(exchanged) } else { 0u64 }
         if partition {
             // Both projections consume the shortcut from the preceding block.
             // Keep the original dot order. Split tokens or output channels.
             let gates = MOE_EXPERTS / tp
             let latent = MOE_LATENT / tp
-            let slot = BlFabric.shortcut_slot(exchanged)
             assert slot != 0
             if by_rows {
                 assert BlCuda.linear_f32(sc_in, blk.gate_w, 0, slot, local_m, MOE_EXPERTS, H) == 0
@@ -730,15 +744,28 @@ pub fn forward_chunk(
                     assert BlCuda.linear(buf.sc_in, down, scale, slot + (exchanged * gates).to_u64() * 4, m, latent, H) == 0
                 }
             }
-            if pending_input != 0 {
-                gather_transition(pending_input, buf.x_in, exchanged, stream)
-                pending_input = 0
-            }
-            assert BlFabric.begin_shortcut(slot, exchanged, stream) == 0
         }
+        let early = pending_input != 0 && spec.is_gdp && overlap_qkv
+        if pending_input != 0 {
+            if early {
+                // Start the local Q/K/V and gate rows while the normalized
+                // input is still travelling around the ring. Cache this
+                // slice on device before the tensor cores repeatedly read it.
+                assert BlCuda.copy_d2d(buf.x_in + local_off, pending_input, ((local_end - local_begin) * H).to_u64() * 2) == 0
+                project_rows(buf.x_in, blk.gdp_wqkv_gate, blk.gdp_wqkv_gate_sc, buf.gdp_qkv, qkvg_l, local_begin, local_end)
+            }
+            gather_transition(pending_input, buf.x_in, exchanged, stream)
+            pending_input = 0
+        }
+        if partition { assert BlFabric.begin_shortcut(slot, exchanged, stream) == 0 }
         if spec.is_gdp {
             let gi = spec.gdp_idx.to_u64()
-            assert BlCuda.linear(buf.x_in, blk.gdp_wqkv_gate, blk.gdp_wqkv_gate_sc, buf.gdp_qkv, m, qkvg_l, H) == 0
+            if early {
+                project_rows(buf.x_in, blk.gdp_wqkv_gate, blk.gdp_wqkv_gate_sc, buf.gdp_qkv, qkvg_l, 0, local_begin)
+                project_rows(buf.x_in, blk.gdp_wqkv_gate, blk.gdp_wqkv_gate_sc, buf.gdp_qkv, qkvg_l, local_end, m)
+            } else {
+                assert BlCuda.linear(buf.x_in, blk.gdp_wqkv_gate, blk.gdp_wqkv_gate_sc, buf.gdp_qkv, m, qkvg_l, H) == 0
+            }
             assert BlCuda.linear(buf.x_in, blk.gdp_w_decay_beta, 0, buf.gdp_db, m, gdp_h_l * 4, H) == 0
             if save_gdp_snap {
                 assert BlCuda.gdp_conv1d_silu_snap(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], buf.gdp_conv_snap[gi], m, conv_dim_l, qkvg_l) == 0
@@ -922,9 +949,9 @@ pub fn forward_chunk(
                 w.wide_readout_logit, w.final_norm, dst, 0, 0, 0, NORM_EPS, local_m, H) == 0
         }
         if by_rows {
-            if !last && plan[next].ffn_kind == FFN_MOE {
-                // The next block's gate and latent inputs are local.
-                // Gather its normalized attention inputs during those GEMMs.
+            if !last && (plan[next].ffn_kind == FFN_MOE || (overlap_qkv && plan[next].is_gdp)) {
+                // Start the next block's shortcut and local projection
+                // while the normalized attention inputs are gathered.
                 assert BlFabric.prepare_rows(dst, exchanged, stream) == 0
                 pending_input = dst
             } else { gather_transition(dst, target, exchanged, stream) }
