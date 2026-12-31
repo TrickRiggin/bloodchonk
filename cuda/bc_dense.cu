@@ -2,6 +2,7 @@
 // ClampedReLU2(16.0), FP32 Router + sigmoid_bias_topk (512->10, scale=3.16), FP32 LM Head & Argmax.
 
 #include "bc_common.cuh"
+#include <type_traits>
 #include <float.h>
 
 extern "C" cudaStream_t bc_get_stream();
@@ -14,13 +15,12 @@ extern "C" cudaStream_t bc_get_stream();
 
 // (bc_fp8x2_to_f32x2 is in bc_common.cuh)
 
-template<int M_MAX, bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
+template<int M, bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
 __global__ void bc_gemv_small_kernel(
     const __nv_bfloat16* __restrict__ X,
     const void* __restrict__ W,
     const float* __restrict__ W_scale,
     void* __restrict__ Y,
-    int32_t M,
     int32_t N,
     int32_t K,
     float clamp_scale,
@@ -29,10 +29,15 @@ __global__ void bc_gemv_small_kernel(
     const int32_t row = ((int32_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int32_t lane = threadIdx.x & 31;
     if (row >= N) return;
+    // Give very narrow matrices an independent grid per token.
+    if constexpr (M == 1) {
+        X += (int64_t)blockIdx.y * K;
+        Y = (uint8_t*)Y + (int64_t)blockIdx.y * N * (OUT_F32 ? sizeof(float) : sizeof(__nv_bfloat16));
+    }
 
-    float acc[M_MAX];
+    float acc[M];
     #pragma unroll
-    for (int m = 0; m < M_MAX; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
     if constexpr (!IS_FP8) {
         const __nv_bfloat16* wrow = reinterpret_cast<const __nv_bfloat16*>(W) + (int64_t)row * K;
@@ -45,28 +50,26 @@ __global__ void bc_gemv_small_kernel(
             float2 wf2 = __bfloat1622float2(wp[2]);
             float2 wf3 = __bfloat1622float2(wp[3]);
             #pragma unroll
-            for (int m = 0; m < M_MAX; ++m) {
-                if (m < M) {
-                    uint4 xv = *reinterpret_cast<const uint4*>(X + (int64_t)m * K + k);
-                    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                    float2 xf0 = __bfloat1622float2(xp[0]);
-                    float2 xf1 = __bfloat1622float2(xp[1]);
-                    float2 xf2 = __bfloat1622float2(xp[2]);
-                    float2 xf3 = __bfloat1622float2(xp[3]);
-                    float s = acc[m];
-                    s = fmaf(wf0.x, xf0.x, s); s = fmaf(wf0.y, xf0.y, s);
-                    s = fmaf(wf1.x, xf1.x, s); s = fmaf(wf1.y, xf1.y, s);
-                    s = fmaf(wf2.x, xf2.x, s); s = fmaf(wf2.y, xf2.y, s);
-                    s = fmaf(wf3.x, xf3.x, s); s = fmaf(wf3.y, xf3.y, s);
-                    acc[m] = s;
-                }
+            for (int m = 0; m < M; ++m) {
+                uint4 xv = *reinterpret_cast<const uint4*>(X + (int64_t)m * K + k);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                float2 xf0 = __bfloat1622float2(xp[0]);
+                float2 xf1 = __bfloat1622float2(xp[1]);
+                float2 xf2 = __bfloat1622float2(xp[2]);
+                float2 xf3 = __bfloat1622float2(xp[3]);
+                float s = acc[m];
+                s = fmaf(wf0.x, xf0.x, s); s = fmaf(wf0.y, xf0.y, s);
+                s = fmaf(wf1.x, xf1.x, s); s = fmaf(wf1.y, xf1.y, s);
+                s = fmaf(wf2.x, xf2.x, s); s = fmaf(wf2.y, xf2.y, s);
+                s = fmaf(wf3.x, xf3.x, s); s = fmaf(wf3.y, xf3.y, s);
+                acc[m] = s;
             }
         }
         for (int32_t j = k; j < K; ++j) {
             float wf = __bfloat162float(wrow[j]);
             #pragma unroll
-            for (int m = 0; m < M_MAX; ++m) {
-                if (m < M) acc[m] = fmaf(wf, __bfloat162float(X[(int64_t)m * K + j]), acc[m]);
+            for (int m = 0; m < M; ++m) {
+                acc[m] = fmaf(wf, __bfloat162float(X[(int64_t)m * K + j]), acc[m]);
             }
         }
     } else {
@@ -84,57 +87,53 @@ __global__ void bc_gemv_small_kernel(
             float2 wf6 = bc_fp8x2_to_f32x2(wp16[6]);
             float2 wf7 = bc_fp8x2_to_f32x2(wp16[7]);
             #pragma unroll
-            for (int m = 0; m < M_MAX; ++m) {
-                if (m < M) {
-                    const __nv_bfloat16* xbase = X + (int64_t)m * K + k;
-                    uint4 xv0 = *reinterpret_cast<const uint4*>(xbase);
-                    uint4 xv1 = *reinterpret_cast<const uint4*>(xbase + 8);
-                    const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
-                    const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-                    float s = acc[m];
-                    float2 xf0 = __bfloat1622float2(xp0[0]);
-                    float2 xf1 = __bfloat1622float2(xp0[1]);
-                    float2 xf2 = __bfloat1622float2(xp0[2]);
-                    float2 xf3 = __bfloat1622float2(xp0[3]);
-                    s = fmaf(wf0.x, xf0.x, s); s = fmaf(wf0.y, xf0.y, s);
-                    s = fmaf(wf1.x, xf1.x, s); s = fmaf(wf1.y, xf1.y, s);
-                    s = fmaf(wf2.x, xf2.x, s); s = fmaf(wf2.y, xf2.y, s);
-                    s = fmaf(wf3.x, xf3.x, s); s = fmaf(wf3.y, xf3.y, s);
-                    float2 xf4 = __bfloat1622float2(xp1[0]);
-                    float2 xf5 = __bfloat1622float2(xp1[1]);
-                    float2 xf6 = __bfloat1622float2(xp1[2]);
-                    float2 xf7 = __bfloat1622float2(xp1[3]);
-                    s = fmaf(wf4.x, xf4.x, s); s = fmaf(wf4.y, xf4.y, s);
-                    s = fmaf(wf5.x, xf5.x, s); s = fmaf(wf5.y, xf5.y, s);
-                    s = fmaf(wf6.x, xf6.x, s); s = fmaf(wf6.y, xf6.y, s);
-                    s = fmaf(wf7.x, xf7.x, s); s = fmaf(wf7.y, xf7.y, s);
-                    acc[m] = s;
-                }
+            for (int m = 0; m < M; ++m) {
+                const __nv_bfloat16* xbase = X + (int64_t)m * K + k;
+                uint4 xv0 = *reinterpret_cast<const uint4*>(xbase);
+                uint4 xv1 = *reinterpret_cast<const uint4*>(xbase + 8);
+                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                float s = acc[m];
+                float2 xf0 = __bfloat1622float2(xp0[0]);
+                float2 xf1 = __bfloat1622float2(xp0[1]);
+                float2 xf2 = __bfloat1622float2(xp0[2]);
+                float2 xf3 = __bfloat1622float2(xp0[3]);
+                s = fmaf(wf0.x, xf0.x, s); s = fmaf(wf0.y, xf0.y, s);
+                s = fmaf(wf1.x, xf1.x, s); s = fmaf(wf1.y, xf1.y, s);
+                s = fmaf(wf2.x, xf2.x, s); s = fmaf(wf2.y, xf2.y, s);
+                s = fmaf(wf3.x, xf3.x, s); s = fmaf(wf3.y, xf3.y, s);
+                float2 xf4 = __bfloat1622float2(xp1[0]);
+                float2 xf5 = __bfloat1622float2(xp1[1]);
+                float2 xf6 = __bfloat1622float2(xp1[2]);
+                float2 xf7 = __bfloat1622float2(xp1[3]);
+                s = fmaf(wf4.x, xf4.x, s); s = fmaf(wf4.y, xf4.y, s);
+                s = fmaf(wf5.x, xf5.x, s); s = fmaf(wf5.y, xf5.y, s);
+                s = fmaf(wf6.x, xf6.x, s); s = fmaf(wf6.y, xf6.y, s);
+                s = fmaf(wf7.x, xf7.x, s); s = fmaf(wf7.y, xf7.y, s);
+                acc[m] = s;
             }
         }
         for (int32_t j = k; j < K; ++j) {
             float wf = bc_fp8_e4m3_to_f32(wrow[j]);
             #pragma unroll
-            for (int m = 0; m < M_MAX; ++m) {
-                if (m < M) acc[m] = fmaf(wf, __bfloat162float(X[(int64_t)m * K + j]), acc[m]);
+            for (int m = 0; m < M; ++m) {
+                acc[m] = fmaf(wf, __bfloat162float(X[(int64_t)m * K + j]), acc[m]);
             }
         }
     }
 
     float scale = IS_FP8 ? W_scale[row] : 1.0f;
     #pragma unroll
-    for (int m = 0; m < M_MAX; ++m) {
-        if (m < M) {
-            float s = bc_warp_sum(acc[m]) * scale;
-            if (lane == 0) {
-                if constexpr (APPLY_ACT) {
-                    s = bc_clamped_relu2_f32(s, clamp_scale, inv_clamp_scale);
-                }
-                if constexpr (OUT_F32) {
-                    reinterpret_cast<float*>(Y)[(int64_t)m * N + row] = s;
-                } else {
-                    reinterpret_cast<__nv_bfloat16*>(Y)[(int64_t)m * N + row] = __float2bfloat16_rn(s);
-                }
+    for (int m = 0; m < M; ++m) {
+        float s = bc_warp_sum(acc[m]) * scale;
+        if (lane == 0) {
+            if constexpr (APPLY_ACT) {
+                s = bc_clamped_relu2_f32(s, clamp_scale, inv_clamp_scale);
+            }
+            if constexpr (OUT_F32) {
+                reinterpret_cast<float*>(Y)[(int64_t)m * N + row] = s;
+            } else {
+                reinterpret_cast<__nv_bfloat16*>(Y)[(int64_t)m * N + row] = __float2bfloat16_rn(s);
             }
         }
     }
@@ -548,12 +547,25 @@ static int32_t dispatch_linear(
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
         }
     }
-    if (!wide && M == 1) {
-        bc_gemv_small_kernel<1, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, threads, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
-    } else if (!wide && M <= 4) {
-        bc_gemv_small_kernel<4, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, threads, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
-    } else if (!wide && M <= 8) {
-        bc_gemv_small_kernel<8, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, threads, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
+    if (!wide && M <= 8) {
+        // Each width has an exact register tile. This removes bounds checks
+        // on every FMA and avoids loading activations for unused rows.
+        const int rows = N <= 64 ? 1 : M;
+        const dim3 grid(blocks, M / rows);
+        auto launch = [&](auto count) {
+            bc_gemv_small_kernel<decltype(count)::value, IS_FP8, OUT_F32, APPLY_ACT>
+                <<<grid, threads, 0, st>>>(X, W, W_scale, Y, N, K, clamp_scale, inv_cs);
+        };
+        switch (rows) {
+            case 1: launch(std::integral_constant<int, 1>{}); break;
+            case 2: launch(std::integral_constant<int, 2>{}); break;
+            case 3: launch(std::integral_constant<int, 3>{}); break;
+            case 4: launch(std::integral_constant<int, 4>{}); break;
+            case 5: launch(std::integral_constant<int, 5>{}); break;
+            case 6: launch(std::integral_constant<int, 6>{}); break;
+            case 7: launch(std::integral_constant<int, 7>{}); break;
+            case 8: launch(std::integral_constant<int, 8>{}); break;
+        }
     } else {
         dim3 grid((M + 63) / 64, (N + 63) / 64);
         bc_gemm_mma_kernel<IS_FP8, OUT_F32, APPLY_ACT><<<grid, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);

@@ -338,6 +338,9 @@ def selection(c, full):
                 logits[6, 511] = -0.0
             dx = c.put(logits)
             val, dest = c.put(np.zeros(m, np.float32)), c.put(np.zeros(m, np.int32))
+            # Upload and reference use different non-blocking streams.
+            # Fence the candidate's zero-fill before the reference writes.
+            assert lib.bc_sync() == 0
             c.call(c.ref, 'bc_argmax_local_f32', dx, m, n, offset, val, dest)
             assert c.ref.bc_sync() == 0
             expected = gpu_download(dest, (m,), np.int32)
@@ -348,6 +351,7 @@ def selection(c, full):
             np.testing.assert_array_equal(ids, expected)
             c.gate("greedy", "i32", expected.tobytes(), ids.tobytes())
             values = np.where(np.isnan(logits), -np.inf, logits)
+            np.testing.assert_array_equal(ids, offset + np.argmax(values, axis=1))
             scores = np.partition(values, -2, axis=1)[:, -2:] if n >= 2 else np.column_stack(
                 (np.full(m, -np.inf, np.float32), values))
             with np.errstate(invalid="ignore"):

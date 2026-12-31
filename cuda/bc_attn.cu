@@ -481,7 +481,7 @@ __device__ __forceinline__ void bc_decode_segment(
     const float (&q0)[4], const float (&q1)[4], float scale,
     float (&a0)[4], float (&a1)[4], float& e_max, float& e_sum
 ) {
-    constexpr int TILE = 12;
+    constexpr int TILE = 16, DOT = 8, LANES = 32 / DOT;
     const int lane = threadIdx.x & 31;
     for (int base = begin; base < end; base += TILE) {
         uint32_t k0[TILE], k1[TILE], v0[TILE], v1[TILE];
@@ -502,32 +502,43 @@ __device__ __forceinline__ void bc_decode_segment(
             }
         }
         #pragma unroll
-        for (int t = 0; t < TILE; ++t) {
-            if (idx[t] < 0) continue;
-            float d0 = 0.0f, d1 = 0.0f;
+        for (int first = 0; first < TILE; first += DOT) {
+            float d0[DOT] = {}, d1[DOT] = {};
             #pragma unroll
-            for (int j = 0; j < 4; j += 2) {
-                float2 ka = bc_fp8x2_to_f32x2((uint16_t)(k0[t] >> (8*j)));
-                float2 kb = bc_fp8x2_to_f32x2((uint16_t)(k1[t] >> (8*j)));
-                d0 = fmaf(q0[j], ka.x, d0); d0 = fmaf(q0[j+1], ka.y, d0);
-                d1 = fmaf(q1[j], kb.x, d1); d1 = fmaf(q1[j+1], kb.y, d1);
+            for (int r = 0; r < DOT; ++r) {
+                const int t = first + r;
+                if (idx[t] < 0) continue;
+                #pragma unroll
+                for (int j = 0; j < 4; j += 2) {
+                    float2 ka = bc_fp8x2_to_f32x2((uint16_t)(k0[t] >> (8*j)));
+                    float2 kb = bc_fp8x2_to_f32x2((uint16_t)(k1[t] >> (8*j)));
+                    d0[r] = fmaf(q0[j], ka.x, d0[r]); d0[r] = fmaf(q0[j+1], ka.y, d0[r]);
+                    d1[r] = fmaf(q1[j], kb.x, d1[r]); d1[r] = fmaf(q1[j+1], kb.y, d1[r]);
+                }
             }
-            float qk = (bc_warp_sum(d0) * sf[t].x + bc_warp_sum(d1) * sf[t].y) * scale;
-            float next_max = fmaxf(e_max, qk);
-            float alpha = (e_max == -INFINITY) ? 0.0f : expf(e_max - next_max);
-            float p = expf(qk - next_max);
-            e_sum = e_sum * alpha + p;
-            e_max = next_max;
-            float p0 = p * sf[t].z;
-            float p1 = p * sf[t].w;
+            float dot0 = bc_packed_sum(d0), dot1 = bc_packed_sum(d1);
             #pragma unroll
-            for (int j = 0; j < 4; j += 2) {
-                float2 va = bc_fp8x2_to_f32x2((uint16_t)(v0[t] >> (8*j)));
-                float2 vb = bc_fp8x2_to_f32x2((uint16_t)(v1[t] >> (8*j)));
-                a0[j] = fmaf(p0, va.x, a0[j] * alpha);
-                a0[j+1] = fmaf(p0, va.y, a0[j+1] * alpha);
-                a1[j] = fmaf(p1, vb.x, a1[j] * alpha);
-                a1[j+1] = fmaf(p1, vb.y, a1[j+1] * alpha);
+            for (int r = 0; r < DOT; ++r) {
+                const int t = first + r;
+                if (idx[t] < 0) continue;
+                float qk = (__shfl_sync(0xffffffffu, dot0, r * LANES) * sf[t].x +
+                            __shfl_sync(0xffffffffu, dot1, r * LANES) * sf[t].y) * scale;
+                float next_max = fmaxf(e_max, qk);
+                float alpha = (e_max == -INFINITY) ? 0.0f : expf(e_max - next_max);
+                float p = expf(qk - next_max);
+                e_sum = e_sum * alpha + p;
+                e_max = next_max;
+                float p0 = p * sf[t].z;
+                float p1 = p * sf[t].w;
+                #pragma unroll
+                for (int j = 0; j < 4; j += 2) {
+                    float2 va = bc_fp8x2_to_f32x2((uint16_t)(v0[t] >> (8*j)));
+                    float2 vb = bc_fp8x2_to_f32x2((uint16_t)(v1[t] >> (8*j)));
+                    a0[j] = fmaf(p0, va.x, a0[j] * alpha);
+                    a0[j+1] = fmaf(p0, va.y, a0[j+1] * alpha);
+                    a1[j] = fmaf(p1, vb.x, a1[j] * alpha);
+                    a1[j+1] = fmaf(p1, vb.y, a1[j+1] * alpha);
+                }
             }
         }
     }

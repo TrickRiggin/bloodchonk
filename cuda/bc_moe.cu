@@ -134,6 +134,30 @@ __global__ void bc_moe_reduce_slots_kernel(
 // 1. M == 1 Direct MXFP4 Up + Fused ClampedReLU2(16.0) (__ldcs streaming weights)
 // ============================================================================
 
+// Each nibble addresses an exact BF16 magnitude. Restore the four
+// sign bits with a separate byte permutation, including negative zero.
+__device__ __forceinline__ uint2 bc_e2m1_quad(uint32_t packed) {
+    unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, packed);
+    unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, packed);
+    hi |= __byte_perm(0x00008000u, 0u, (packed >> 3) & 0x1111u);
+    unsigned a = __byte_perm(lo, hi, 0x5140u);
+    unsigned b = __byte_perm(lo, hi, 0x7362u);
+    return make_uint2(a, b);
+}
+
+// Decode keeps the original FP32 dot and applies the E8M0 scale *after*
+// the eight products. Only conversion of the E2M1 inputs is vectorized.
+__device__ __forceinline__ void bc_decode_octet(uint32_t p, float (&out)[8]) {
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        uint2 raw = bc_e2m1_quad(p >> (j * 16));
+        float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        float2 y = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        out[j*4] = x.x; out[j*4+1] = x.y;
+        out[j*4+2] = y.x; out[j*4+3] = y.y;
+    }
+}
+
 __global__ void bc_moe_mxfp4_up_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
     const int32_t* __restrict__ topk_ids,
@@ -176,6 +200,7 @@ __global__ void bc_moe_mxfp4_up_kernel(
     const int sub = lane & 3;
 
     float acc = 0.0f;
+    #pragma unroll 2
     for (int32_t b0 = 0; b0 < K_blks; b0 += 8) {
         int32_t blk = b0 + blk_in_warp;
         if (blk < K_blks) {
@@ -190,14 +215,16 @@ __global__ void bc_moe_mxfp4_up_kernel(
             float2 x3 = __bfloat1622float2(xp[3]);
 
             float d = 0.0f;
-            d = fmaf(bc_e2m1_to_f32(packed & 0xFu),         x0.x, d);
-            d = fmaf(bc_e2m1_to_f32((packed >> 4) & 0xFu),  x0.y, d);
-            d = fmaf(bc_e2m1_to_f32((packed >> 8) & 0xFu),  x1.x, d);
-            d = fmaf(bc_e2m1_to_f32((packed >> 12) & 0xFu), x1.y, d);
-            d = fmaf(bc_e2m1_to_f32((packed >> 16) & 0xFu), x2.x, d);
-            d = fmaf(bc_e2m1_to_f32((packed >> 20) & 0xFu), x2.y, d);
-            d = fmaf(bc_e2m1_to_f32((packed >> 24) & 0xFu), x3.x, d);
-            d = fmaf(bc_e2m1_to_f32((packed >> 28) & 0xFu), x3.y, d);
+            float values[8];
+            bc_decode_octet(packed, values);
+            d = fmaf(values[0], x0.x, d);
+            d = fmaf(values[1], x0.y, d);
+            d = fmaf(values[2], x1.x, d);
+            d = fmaf(values[3], x1.y, d);
+            d = fmaf(values[4], x2.x, d);
+            d = fmaf(values[5], x2.y, d);
+            d = fmaf(values[6], x3.x, d);
+            d = fmaf(values[7], x3.y, d);
             acc = fmaf(d, scale, acc);
         }
     }
@@ -265,19 +292,14 @@ __global__ void bc_moe_mxfp4_up_grouped_kernel(
 
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
+        #pragma unroll 2
         for (int32_t b0 = 0; b0 < K_blks; b0 += 8) {
             int32_t blk = b0 + blk_in_warp;
             if (blk < K_blks) {
                 uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(w_row + blk * 16 + sub * 4));
                 float scale = bc_ue8m0_to_f32(__ldcs(sf_row + blk));
-                float w0 = bc_e2m1_to_f32(packed & 0xFu);
-                float w1 = bc_e2m1_to_f32((packed >> 4) & 0xFu);
-                float w2 = bc_e2m1_to_f32((packed >> 8) & 0xFu);
-                float w3 = bc_e2m1_to_f32((packed >> 12) & 0xFu);
-                float w4 = bc_e2m1_to_f32((packed >> 16) & 0xFu);
-                float w5 = bc_e2m1_to_f32((packed >> 20) & 0xFu);
-                float w6 = bc_e2m1_to_f32((packed >> 24) & 0xFu);
-                float w7 = bc_e2m1_to_f32((packed >> 28) & 0xFu);
+                float values[8];
+                bc_decode_octet(packed, values);
 
                 int32_t k_off = blk * 32 + sub * 8;
                 auto dot8 = [&](const __nv_bfloat16* xp_row, float a) -> float {
@@ -288,10 +310,10 @@ __global__ void bc_moe_mxfp4_up_grouped_kernel(
                     float2 f2 = __bfloat1622float2(xp[2]);
                     float2 f3 = __bfloat1622float2(xp[3]);
                     float d = 0.0f;
-                    d = fmaf(w0, f0.x, d); d = fmaf(w1, f0.y, d);
-                    d = fmaf(w2, f1.x, d); d = fmaf(w3, f1.y, d);
-                    d = fmaf(w4, f2.x, d); d = fmaf(w5, f2.y, d);
-                    d = fmaf(w6, f3.x, d); d = fmaf(w7, f3.y, d);
+                    d = fmaf(values[0], f0.x, d); d = fmaf(values[1], f0.y, d);
+                    d = fmaf(values[2], f1.x, d); d = fmaf(values[3], f1.y, d);
+                    d = fmaf(values[4], f2.x, d); d = fmaf(values[5], f2.y, d);
+                    d = fmaf(values[6], f3.x, d); d = fmaf(values[7], f3.y, d);
                     return fmaf(d, scale, a);
                 };
 
@@ -366,6 +388,7 @@ __global__ void bc_moe_mxfp4_down_accum_kernel(
             const uint8_t* sf_row = w2_sf + ((int64_t)exp_id * N_latent + row) * K_blks;
 
             float exp_acc = 0.0f;
+            #pragma unroll 2
             for (int32_t b0 = 0; b0 < K_blks; b0 += 8) {
                 int32_t blk = b0 + blk_in_warp;
                 if (blk < K_blks) {
@@ -380,14 +403,16 @@ __global__ void bc_moe_mxfp4_down_accum_kernel(
                     float2 a3 = __bfloat1622float2(ap[3]);
 
                     float d = 0.0f;
-                    d = fmaf(bc_e2m1_to_f32(packed & 0xFu),         a0.x, d);
-                    d = fmaf(bc_e2m1_to_f32((packed >> 4) & 0xFu),  a0.y, d);
-                    d = fmaf(bc_e2m1_to_f32((packed >> 8) & 0xFu),  a1.x, d);
-                    d = fmaf(bc_e2m1_to_f32((packed >> 12) & 0xFu), a1.y, d);
-                    d = fmaf(bc_e2m1_to_f32((packed >> 16) & 0xFu), a2.x, d);
-                    d = fmaf(bc_e2m1_to_f32((packed >> 20) & 0xFu), a2.y, d);
-                    d = fmaf(bc_e2m1_to_f32((packed >> 24) & 0xFu), a3.x, d);
-                    d = fmaf(bc_e2m1_to_f32((packed >> 28) & 0xFu), a3.y, d);
+                    float values[8];
+                    bc_decode_octet(packed, values);
+                    d = fmaf(values[0], a0.x, d);
+                    d = fmaf(values[1], a0.y, d);
+                    d = fmaf(values[2], a1.x, d);
+                    d = fmaf(values[3], a1.y, d);
+                    d = fmaf(values[4], a2.x, d);
+                    d = fmaf(values[5], a2.y, d);
+                    d = fmaf(values[6], a3.x, d);
+                    d = fmaf(values[7], a3.y, d);
                     exp_acc = fmaf(d, scale, exp_acc);
                 }
             }
@@ -455,19 +480,14 @@ __global__ void bc_moe_mxfp4_down_grouped_kernel(
 
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
+        #pragma unroll 2
         for (int32_t b0 = 0; b0 < K_blks; b0 += 8) {
             int32_t blk = b0 + blk_in_warp;
             if (blk < K_blks) {
                 uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(w_row + blk * 16 + sub * 4));
                 float scale = bc_ue8m0_to_f32(__ldcs(sf_row + blk));
-                float w0 = bc_e2m1_to_f32(packed & 0xFu);
-                float w1 = bc_e2m1_to_f32((packed >> 4) & 0xFu);
-                float w2 = bc_e2m1_to_f32((packed >> 8) & 0xFu);
-                float w3 = bc_e2m1_to_f32((packed >> 12) & 0xFu);
-                float w4 = bc_e2m1_to_f32((packed >> 16) & 0xFu);
-                float w5 = bc_e2m1_to_f32((packed >> 20) & 0xFu);
-                float w6 = bc_e2m1_to_f32((packed >> 24) & 0xFu);
-                float w7 = bc_e2m1_to_f32((packed >> 28) & 0xFu);
+                float values[8];
+                bc_decode_octet(packed, values);
 
                 int32_t k_off = blk * 32 + sub * 8;
                 auto dot8 = [&](const __nv_bfloat16* ap_row, float a) -> float {
@@ -478,10 +498,10 @@ __global__ void bc_moe_mxfp4_down_grouped_kernel(
                     float2 f2 = __bfloat1622float2(ap[2]);
                     float2 f3 = __bfloat1622float2(ap[3]);
                     float d = 0.0f;
-                    d = fmaf(w0, f0.x, d); d = fmaf(w1, f0.y, d);
-                    d = fmaf(w2, f1.x, d); d = fmaf(w3, f1.y, d);
-                    d = fmaf(w4, f2.x, d); d = fmaf(w5, f2.y, d);
-                    d = fmaf(w6, f3.x, d); d = fmaf(w7, f3.y, d);
+                    d = fmaf(values[0], f0.x, d); d = fmaf(values[1], f0.y, d);
+                    d = fmaf(values[2], f1.x, d); d = fmaf(values[3], f1.y, d);
+                    d = fmaf(values[4], f2.x, d); d = fmaf(values[5], f2.y, d);
+                    d = fmaf(values[6], f3.x, d); d = fmaf(values[7], f3.y, d);
                     return fmaf(d, scale, a);
                 };
 
@@ -518,15 +538,10 @@ __global__ void bc_moe_mxfp4_down_grouped_kernel(
 //    IS_UP=false: gathers Act[pair], writes FP32 pair_lat[pair, N] for deterministic slot sum!
 // ============================================================================
 
-// Convert four signed E2M1 codes at once. Permutations select the low
-// and high bytes of each unscaled BF16 magnitude, then restore sign bits.
-// The power-of-two BF16 scale is exact for the normal exponent fast path.
+// Applying the power-of-two BF16 scale is exact for normal exponents.
 __device__ __forceinline__ uint2 bc_mxfp4_quad(uint32_t packed, __nv_bfloat162 scale) {
-    unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, packed);
-    unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, packed);
-    hi |= __byte_perm(0x00008000u, 0u, (packed >> 3) & 0x1111u);
-    unsigned a = __byte_perm(lo, hi, 0x5140u);
-    unsigned b = __byte_perm(lo, hi, 0x7362u);
+    uint2 raw = bc_e2m1_quad(packed);
+    unsigned a = raw.x, b = raw.y;
     __nv_bfloat162 f = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a), scale);
     __nv_bfloat162 g = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b), scale);
     return make_uint2(*reinterpret_cast<const uint32_t*>(&f), *reinterpret_cast<const uint32_t*>(&g));
