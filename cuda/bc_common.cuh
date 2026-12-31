@@ -111,8 +111,11 @@ __device__ __forceinline__ uint4 bc_load_tile(const __nv_bfloat16 (*tile)[STRIDE
     const auto* p = &tile[r][bc_tile_col<STRIDE>(r, col + (lane >> 4) * 8)];
     unsigned addr = (unsigned)__cvta_generic_to_shared(p);
     uint4 result;
-    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-        : "=r"(result.x), "=r"(result.y), "=r"(result.z), "=r"(result.w) : "r"(addr));
+    // The same shared address holds different data in successive K tiles.
+    // Mark the read as a memory access even when the compiler unrolls the loop.
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+        : "=r"(result.x), "=r"(result.y), "=r"(result.z), "=r"(result.w)
+        : "r"(addr) : "memory");
     return result;
 }
 

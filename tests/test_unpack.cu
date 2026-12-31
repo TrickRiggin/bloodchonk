@@ -63,9 +63,40 @@ __global__ void check_blocks(unsigned* wrong, bool inject) {
     }
 }
 
+// Reuse one shared tile in an unrolled loop. A load treated as a pure
+// function of its address will read the previous iteration's data.
+__global__ void test_repeated_tile(unsigned* errors, int steps) {
+    __shared__ __align__(16) __nv_bfloat16 tile[16][64];
+    int lane = threadIdx.x;
+    for (int step = 0; step < steps; ++step) {
+        #pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            unsigned generation = 2 * step + iter;
+            #pragma unroll
+            for (int i = lane; i < 256; i += 32) {
+                int row = i / 16, col = i % 16;
+                unsigned val = generation * 256 + i;
+                if (blockIdx.x == 1 && generation == 1 && i == 87) val -= 256;
+                tile[row][bc_tile_col<64>(row, col)] = __ushort_as_bfloat16(val);
+            }
+            __syncthreads();
+            uint4 words = bc_load_tile(tile, 0, 0, lane);
+            unsigned got[4] = {words.x, words.y, words.z, words.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int row = (lane >> 2) + (j & 1) * 8;
+                int col = (lane & 3) * 2 + (j >> 1) * 8;
+                unsigned lo = generation * 256 + row * 16 + col;
+                if (got[j] != (lo | ((lo + 1) << 16))) atomicAdd(errors + blockIdx.x, 1u);
+            }
+            __syncthreads();
+        }
+    }
+}
+
 int main() {
     unsigned* bad;
-    unsigned result[4];
+    unsigned result[6];
     check(cudaMalloc(&bad, sizeof(result)));
     check(cudaMemset(bad, 0, sizeof(result)));
     check_pairs<<<256, 256>>>(bad, false);
@@ -76,9 +107,13 @@ int main() {
     check(cudaGetLastError());
     check_blocks<<<dim3(1, 3), 256>>>(bad + 2, true);
     check(cudaGetLastError());
+    test_repeated_tile<<<2, 32>>>(bad + 4, 16);
+    check(cudaGetLastError());
     check(cudaMemcpy(result, bad, sizeof(result), cudaMemcpyDeviceToHost));
     check(cudaFree(bad));
     std::printf("FP8 pair errors %u/65536, MXFP4 errors %u/536870912, planted errors found %u/4\n",
                 result[0], result[1], result[2] + result[3]);
-    return (result[0] || result[1] || result[2] != 3 || result[3] != 1) ? 1 : 0;
+    std::printf("Shared tile errors %u/4096, planted stale read found %u/1\n", result[4], result[5]);
+    return (result[0] || result[1] || result[2] != 3 || result[3] != 1 ||
+            result[4] || result[5] != 1) ? 1 : 0;
 }

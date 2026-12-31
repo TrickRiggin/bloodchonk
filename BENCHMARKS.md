@@ -416,6 +416,12 @@ The target is the original model's greedy path with the same precision and weigh
 - Full-state comparisons checked the hidden row, recurrent state and live attention keys and values against cold 1,024-row chunks. The FP8 run with speculation passed 67 cases. BF16 with speculation and FP8 with speculation off each passed 51. All five deliberately wrong drafts were rejected and repaired. The prompt lookup tests passed 1,920 cases.
 - The [HTTP suite](tests/test_serving.py) checked edits, retries, eviction, streaming and non-streaming equality, invalid requests and recovery. It filled all eight histories to exactly 131,072 tokens, rewound one prompt and confirmed all eight complete histories were still reusable. A CUDA trace on the serving rank recorded 446,301 kernel launches, including both large expert variants and the 256 × 128 dense projection.
 
+### Reloading shared tiles
+
+While testing a two-iteration unroll in the expert projection, we found the compiler could reuse a matrix loaded in the previous iteration. The same shared address held different weights by then. The [tile load](cuda/bc_common.cuh) now explicitly declares that it reads memory.
+
+A [two-iteration test](tests/test_unpack.cu) writes a new pattern to the same tile and compares all 4,096 pairs of BF16 elements. Before the change, CUDA 13.0 and 13.2.1 each returned 2,048 stale pairs on the test GPU. After the change both toolkits passed on all four GPUs and detected the single planted error. Memory, synchronization and race checks were clean. The shipping loops had different unrolling. All 212 GPU functions in the serving library retained identical instructions on the four devices with the release compiler.
+
 ### HTTP responsiveness
 
 A separate deployment check found an occasional delay before generation began. The first HTTP implementation waited on one connection from accept through the end of generation. A health check issued during a 4.56 s stream waited 4.56 s. An idle socket also caused a four-second timeout. The revised [HTTP reader](http.blood) handles status requests and incomplete reads on a separate Blood task.
