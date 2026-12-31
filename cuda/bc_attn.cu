@@ -3,6 +3,7 @@
 
 #include "bc_common.cuh"
 #include <float.h>
+#include <type_traits>
 
 extern "C" cudaStream_t bc_get_stream();
 
@@ -822,60 +823,57 @@ __global__ void bc_sparse_mqa_fp8_direct_kernel(
     }
 }
 
-// 8-Warp Shared-KV Sparse MQA Prefill Kernel (M > 4, n_heads <= 8):
-// All 8 local Q heads share ONE single 528-byte KV row load into shared memory (8x less KV DRAM!)
-// while preserving bit-exact per-head online FP32 softmax math!
-__global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
-    const __nv_bfloat16* __restrict__ q_buf,
-    const uint8_t* __restrict__ kv_cache,
-    const int32_t* __restrict__ topk_indices,
-    const int32_t* __restrict__ valid_counts,
-    __nv_bfloat16* __restrict__ out_buf,
-    int32_t M,
-    int32_t n_heads,
-    int32_t q_row_stride,
-    int32_t topk,
-    float sm_scale
-) {
-    constexpr int TILE_K = 16;
+// One block per query token. Warps share the double-buffered K/V
+// rows. Each warp unpacks every FP8 pair once for its group of query
+// heads, with separate FP32 softmax and output accumulators per head.
+template <int TILE_K, int HEADS, int V>
+__global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(const __nv_bfloat16* __restrict__ q_buf,
+                                                          const uint8_t* __restrict__ kv_cache,
+                                                          const int32_t* __restrict__ topk_indices,
+                                                          const int32_t* __restrict__ valid_counts,
+                                                          __nv_bfloat16* __restrict__ out_buf, int32_t M,
+                                                          int32_t n_heads, int32_t q_row_stride, int32_t topk,
+                                                          float sm_scale) {
+    static_assert(8 % HEADS == 0 && TILE_K <= 32 && TILE_K % V == 0 && 32 % V == 0);
+    constexpr int WARPS = 8 / HEADS, THREADS = 32 * WARPS, LANES = 32 / V;
     __shared__ alignas(16) uint8_t s_kv[2][TILE_K][BC_MQA_FP8_ROW_BYTES];
     __shared__ unsigned masks[2];
     const int32_t tok = (int32_t)blockIdx.x;
     if (tok >= M) return;
-    const int tid = (int)threadIdx.x;   // 0..255
-    const int warp = tid >> 5;          // 0..7 -> Q head h
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
     const int lane = tid & 31;
 
     const int32_t vc = valid_counts[tok];
     const int32_t* idx_row = topk_indices + (int64_t)tok * topk;
 
-    float q0[4], q1[4];
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (warp < n_heads) {
-        const __nv_bfloat16* qh = q_buf + (int64_t)tok * q_row_stride + warp * BC_MQA_HEAD_DIM;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            q0[j] = __bfloat162float(qh[lane * 4 + j]);
-            q1[j] = __bfloat162float(qh[128 + lane * 4 + j]);
+    float q0[HEADS][4] = {}, q1[HEADS][4] = {}, acc0[HEADS][4] = {}, acc1[HEADS][4] = {};
+    float e_max[HEADS], e_sum[HEADS] = {};
+#pragma unroll
+    for (int h = 0; h < HEADS; h++) {
+        e_max[h] = -INFINITY;
+        int head = warp + WARPS * h;
+        if (head < n_heads) {
+            const __nv_bfloat16* qh = q_buf + (int64_t)tok * q_row_stride + head * BC_MQA_HEAD_DIM;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                q0[h][j] = __bfloat162float(qh[lane * 4 + j]);
+                q1[h][j] = __bfloat162float(qh[128 + lane * 4 + j]);
+            }
         }
     }
-
-    float e_max = -INFINITY;
-    float e_sum = 0.0f;
-
     // Stage K/V directly into shared memory. Issue the following tile
     // before computing the current one, keeping softmax in index order.
     auto stage = [&](int base, int phase) {
-        #pragma unroll
-        for (int u = tid; u < TILE_K * 32; u += 256) {
+#pragma unroll
+        for (int u = tid; u < TILE_K * 32; u += THREADS) {
             int r = u / 32, col = (u & 31) * 16;
             if (base + r < vc) {
                 int idx = idx_row[base + r];
                 if (idx >= 0) {
                     unsigned dst = (unsigned)__cvta_generic_to_shared(&s_kv[phase][r][col]);
                     const auto* src = kv_cache + (int64_t)idx * BC_MQA_FP8_ROW_BYTES + col;
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
                 }
             }
         }
@@ -886,7 +884,7 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
             if (idx >= 0) {
                 unsigned dst = (unsigned)__cvta_generic_to_shared(&s_kv[phase][tid][512]);
                 const auto* src = kv_cache + (int64_t)idx * BC_MQA_FP8_ROW_BYTES + 512;
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
             }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
@@ -899,101 +897,123 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
         __syncthreads();
         if (i0 + TILE_K < vc) stage(i0 + TILE_K, phase ^ 1);
         if (warp < n_heads) {
-            constexpr int V = 8, LANES = 32 / V;
+
             unsigned used = masks[phase];
-            static_assert(TILE_K % V == 0 && 32 % V == 0);
             for (int r = 0; r < tile_n; r += V) {
-                // The normal case has a complete set of indices. Use the
-                // ballot from staging to avoid a predicate on every load.
-                // The partially filled or masked group keeps its own path.
+                // Use the staged mask for holes and partial groups.
                 auto attend = [&](bool full) {
-                    float d0[V], d1[V];
+                    float d0[HEADS][V], d1[HEADS][V];
                     bool valid[V];
-                    #pragma unroll
+#pragma unroll
                     for (int j = 0; j < V; ++j) {
                         valid[j] = full || ((used >> (r + j)) & 1);
-                        const uint8_t* row = s_kv[phase][r+j];
-                        uint32_t kp0 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + lane*4) : 0;
-                        uint32_t kp1 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + 128 + lane*4) : 0;
+                        const uint8_t* row = s_kv[phase][r + j];
+                        uint32_t kp0 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + lane * 4) : 0;
+                        uint32_t kp1 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + 128 + lane * 4) : 0;
                         float2 k0a = bc_fp8x2_to_f32x2((uint16_t)kp0);
                         float2 k0b = bc_fp8x2_to_f32x2((uint16_t)(kp0 >> 16));
                         float2 k1a = bc_fp8x2_to_f32x2((uint16_t)kp1);
                         float2 k1b = bc_fp8x2_to_f32x2((uint16_t)(kp1 >> 16));
-                        d0[j] = fmaf(q0[0], k0a.x, fmaf(q0[1], k0a.y, fmaf(q0[2], k0b.x, q0[3] * k0b.y)));
-                        d1[j] = fmaf(q1[0], k1a.x, fmaf(q1[1], k1a.y, fmaf(q1[2], k1b.x, q1[3] * k1b.y)));
+
+#pragma unroll
+                        for (int h = 0; h < HEADS; h++) {
+                            d0[h][j] = fmaf(q0[h][0], k0a.x,
+                                            fmaf(q0[h][1], k0a.y, fmaf(q0[h][2], k0b.x, q0[h][3] * k0b.y)));
+                            d1[h][j] = fmaf(q1[h][0], k1a.x,
+                                            fmaf(q1[h][1], k1a.y, fmaf(q1[h][2], k1b.x, q1[h][3] * k1b.y)));
+                        }
                     }
-                    float dot0 = bc_packed_sum(d0);
-                    float dot1 = bc_packed_sum(d1);
                     int part = r + lane / LANES;
                     bool good = full || ((used >> part) & 1);
-                    float2 sk = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+512) : make_float2(0,0);
-                    float score = (dot0 * sk.x + dot1 * sk.y) * sm_scale;
-                    const float2 sv = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+520) : make_float2(0,0);
-                    auto update = [&](bool rescale, float decay, float weight) {
-                        #pragma unroll
-                        for (int j = 0; j < V; ++j) {
+                    float2 sk =
+                        good ? *reinterpret_cast<const float2*>(s_kv[phase][part] + 512) : make_float2(0, 0);
+                    float2 sv =
+                        good ? *reinterpret_cast<const float2*>(s_kv[phase][part] + 520) : make_float2(0, 0);
+                    float score[HEADS], weight[HEADS], decay[HEADS];
+                    bool same = good;
+#pragma unroll
+                    for (int h = 0; h < HEADS; h++) {
+                        float a = bc_packed_sum(d0[h]);
+                        float b = bc_packed_sum(d1[h]);
+                        score[h] = (a * sk.x + b * sk.y) * sm_scale;
+                        same = same && isfinite(e_max[h]) && score[h] <= e_max[h];
+                    }
+                    auto update = [&](bool rescale) {
+#pragma unroll
+                        for (int j = 0; j < V; j++) {
                             if (rescale && !valid[j]) continue;
-                            const uint8_t* row = s_kv[phase][r+j];
-                            float alpha = rescale ? __shfl_sync(0xffffffffu, decay, j*LANES) : 1.0f;
-                            float p = __shfl_sync(0xffffffffu, weight, j*LANES);
-                            float p0 = __shfl_sync(0xffffffffu, weight * sv.x, j*LANES);
-                            float p1 = __shfl_sync(0xffffffffu, weight * sv.y, j*LANES);
-                            e_sum = e_sum * alpha + p;
+                            const uint8_t* row = s_kv[phase][r + j];
                             uint32_t vp0 = *reinterpret_cast<const uint32_t*>(row + 256 + lane * 4);
                             uint32_t vp1 = *reinterpret_cast<const uint32_t*>(row + 384 + lane * 4);
                             float2 v0a = bc_fp8x2_to_f32x2((uint16_t)(vp0 & 0xFFFFu));
                             float2 v0b = bc_fp8x2_to_f32x2((uint16_t)(vp0 >> 16));
                             float2 v1a = bc_fp8x2_to_f32x2((uint16_t)(vp1 & 0xFFFFu));
                             float2 v1b = bc_fp8x2_to_f32x2((uint16_t)(vp1 >> 16));
-                            acc0[0] = fmaf(p0, v0a.x, acc0[0] * alpha);
-                            acc0[1] = fmaf(p0, v0a.y, acc0[1] * alpha);
-                            acc0[2] = fmaf(p0, v0b.x, acc0[2] * alpha);
-                            acc0[3] = fmaf(p0, v0b.y, acc0[3] * alpha);
-                            acc1[0] = fmaf(p1, v1a.x, acc1[0] * alpha);
-                            acc1[1] = fmaf(p1, v1a.y, acc1[1] * alpha);
-                            acc1[2] = fmaf(p1, v1b.x, acc1[2] * alpha);
-                            acc1[3] = fmaf(p1, v1b.y, acc1[3] * alpha);
+
+#pragma unroll
+                            for (int h = 0; h < HEADS; h++) {
+                                float alpha = rescale ? __shfl_sync(0xffffffffu, decay[h], j * LANES) : 1.0f;
+                                float p = __shfl_sync(0xffffffffu, weight[h], j * LANES);
+                                float p0 = __shfl_sync(0xffffffffu, weight[h] * sv.x, j * LANES);
+                                float p1 = __shfl_sync(0xffffffffu, weight[h] * sv.y, j * LANES);
+                                e_sum[h] = e_sum[h] * alpha + p;
+                                acc0[h][0] = fmaf(p0, v0a.x, acc0[h][0] * alpha);
+                                acc0[h][1] = fmaf(p0, v0a.y, acc0[h][1] * alpha);
+                                acc0[h][2] = fmaf(p0, v0b.x, acc0[h][2] * alpha);
+                                acc0[h][3] = fmaf(p0, v0b.y, acc0[h][3] * alpha);
+                                acc1[h][0] = fmaf(p1, v1a.x, acc1[h][0] * alpha);
+                                acc1[h][1] = fmaf(p1, v1a.y, acc1[h][1] * alpha);
+                                acc1[h][2] = fmaf(p1, v1b.x, acc1[h][2] * alpha);
+                                acc1[h][3] = fmaf(p1, v1b.y, acc1[h][3] * alpha);
+                            }
                         }
                     };
-                    // Most tiles follow an earlier, larger score. Then every
-                    // decay is exp(0) == 1, so the ordered FMA updates need
-                    // neither a prefix scan nor any accumulator rescaling.
-                    if (__all_sync(0xffffffffu, good && isfinite(e_max) && score <= e_max)) {
-                        update(false, 1.0f, expf(score - e_max));
+                    // Skip the prefix scan only when EVERY key in
+                    // this group leaves all of the running maxima unchanged.
+                    if (__all_sync(0xffffffffu, same)) {
+#pragma unroll
+                        for (int h = 0; h < HEADS; h++) weight[h] = expf(score[h] - e_max[h]);
+                        update(false);
                     } else {
-                        // The eight sparse keys occupy disjoint four-lane groups.
-                        // A prefix maximum gives each group its exact incoming and
-                        // outgoing maximum. Compute exponentials in parallel, retaining
-                        // the original serial FP32 sum and value-update order.
-                        float prefix = good ? fmaxf(e_max, score) : e_max;
-                        #pragma unroll
-                        for (int step = LANES; step < 32; step *= 2) {
-                            float prev = __shfl_up_sync(0xffffffffu, prefix, step);
-                            if (lane >= step) prefix = fmaxf(prefix, prev);
+#pragma unroll
+                        for (int h = 0; h < HEADS; h++) {
+                            // Compute the prefix maxima together, then
+                            // apply values in the original index order.
+                            float prefix = good ? fmaxf(e_max[h], score[h]) : e_max[h];
+#pragma unroll
+                            for (int step = LANES; step < 32; step *= 2) {
+                                float prev = __shfl_up_sync(0xffffffffu, prefix, step);
+                                if (lane >= step) prefix = fmaxf(prefix, prev);
+                            }
+                            float prior = __shfl_up_sync(0xffffffffu, prefix, LANES);
+                            if (lane < LANES) prior = e_max[h];
+                            decay[h] = prior == -INFINITY ? 0.0f : expf(prior - prefix);
+                            weight[h] = expf(score[h] - prefix);
+                            e_max[h] = __shfl_sync(0xffffffffu, prefix, 32 - LANES);
                         }
-                        float prior = __shfl_up_sync(0xffffffffu, prefix, LANES);
-                        if (lane < LANES) prior = e_max;
-                        float decay = prior == -INFINITY ? 0.0f : expf(prior - prefix);
-                        float weight = expf(score - prefix);
-                        e_max = __shfl_sync(0xffffffffu, prefix, 32-LANES);
-                        update(true, decay, weight);
+                        update(true);
                     }
                 };
                 constexpr unsigned all = (1u << V) - 1;
-                if (((used >> r) & all) == all) attend(true);
-                else attend(false);
+                if (((used >> r) & all) == all)
+                    attend(true);
+                else
+                    attend(false);
             }
         }
         phase ^= 1;
     }
-
-    if (warp < n_heads) {
-        __nv_bfloat16* out_h = out_buf + ((int64_t)tok * n_heads + warp) * BC_MQA_HEAD_DIM;
-        float inv_sum = (e_sum > 0.0f) ? (1.0f / e_sum) : 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            out_h[lane * 4 + j]       = __float2bfloat16_rn(acc0[j] * inv_sum);
-            out_h[128 + lane * 4 + j] = __float2bfloat16_rn(acc1[j] * inv_sum);
+#pragma unroll
+    for (int h = 0; h < HEADS; h++) {
+        int head = warp + WARPS * h;
+        if (head < n_heads) {
+            __nv_bfloat16* out_h = out_buf + ((int64_t)tok * n_heads + head) * BC_MQA_HEAD_DIM;
+            float inv = e_sum[h] > 0 ? 1.0f / e_sum[h] : 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                out_h[lane * 4 + j] = __float2bfloat16_rn(acc0[h][j] * inv);
+                out_h[128 + lane * 4 + j] = __float2bfloat16_rn(acc1[h][j] * inv);
+            }
         }
     }
 }
@@ -1128,10 +1148,23 @@ int32_t bc_sparse_mqa_fp8_target(
         n_splits = 8;
     }
     if (((!verify && m > 4) || bc_wide_suffix) && n_heads <= 8) {
-        bc_sparse_mqa_fp8_prefill_sharedkv_kernel<<<m, 256, 0, st>>>(
-            (const __nv_bfloat16*)d_q_bf16, (const uint8_t*)d_kv_cache_u8,
-            (const int32_t*)d_topk_indices_i32, (const int32_t*)d_valid_counts_i32,
-            (__nv_bfloat16*)d_out_bf16, m, n_heads, q_row_stride, topk, SM_SCALE);
+        // Fewer warps per query give more K/V reuse once enough
+        // queries are in flight to keep all of the SMs busy.
+        auto prefill = [&](auto tile, auto heads, auto group) {
+            constexpr int K = decltype(tile)::value, H = decltype(heads)::value, V = decltype(group)::value;
+            bc_sparse_mqa_fp8_prefill_sharedkv_kernel<K, H, V><<<m, 256 / H, 0, st>>>(
+                (const __nv_bfloat16*)d_q_bf16, (const uint8_t*)d_kv_cache_u8,
+                (const int32_t*)d_topk_indices_i32, (const int32_t*)d_valid_counts_i32,
+                (__nv_bfloat16*)d_out_bf16, m, n_heads, q_row_stride, topk, SM_SCALE);
+        };
+        constexpr std::integral_constant<int, 1> k1{};
+        constexpr std::integral_constant<int, 2> k2{};
+        constexpr std::integral_constant<int, 4> k4{};
+        constexpr std::integral_constant<int, 8> k8{};
+        constexpr std::integral_constant<int, 16> k16{};
+        if (m <= 32) prefill(k16, k1, k8);
+        else if (m <= 1024) prefill(k16, k2, k8);
+        else prefill(k8, k4, k4);
     } else if (n_splits == 1) {
         dim3 grid(n_heads, m);
         bc_sparse_mqa_fp8_direct_kernel<<<grid, 32, 0, st>>>(

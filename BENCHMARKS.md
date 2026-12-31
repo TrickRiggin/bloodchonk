@@ -452,6 +452,36 @@ The [small projections](cuda/bc_dense.cu) used during decode and speculation als
 
 Each median covers 48 runs. The table times just the target step. Draft generation, repair and streaming are separate costs. The [buffer tests](tests/test_exact.py) compare all four naturally aligned offsets modulo 16, check the neighboring bytes and exercise the recurrent scratch space without extra padding. The combined GPU build passed 3,506 exact fixtures against the frozen baseline, the real-weight layer tests and the four-rank reduction tests. All 180 kernels outside the four modified families kept the same machine instructions on all four nodes.
 
+### Sharing attention rows across heads
+
+[The attention kernel](cuda/bc_attn.cu) loads each group of selected key and value rows into shared memory. A warp can then reuse the same unpacked FP8 values for one, two or four query heads. Each head keeps its own running maximum, denominator and output, and consumes the values in their original order.
+
+Here are elapsed milliseconds for a complete cold prefill on four Sparks. The headings give the heads per warp and key rows per tile. Each number is the median of eight passes with rotating order. Bold marks the chosen schedule. It uses one head through 32 input rows, two through 1,024 and four above that. The two-head path also runs on short extensions of long histories. At 64 input rows with 2,048 active keys in an 8,192-row history, that kernel ran 1.14× as fast as the one-head kernel in isolation.
+
+| Input rows | 1 head, 16 keys | 2 heads, 16 keys | 4 heads, 8 keys | 2 heads, 32 keys |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | **42.371** | 43.834 | 41.840 | 42.335 |
+| 9 | **60.694** | 59.445 | 59.935 | 59.769 |
+| 13 | **65.404** | 66.374 | 66.376 | 65.602 |
+| 17 | **72.671** | 70.662 | 71.399 | 72.177 |
+| 33 | 89.485 | **90.086** | 90.466 | 89.687 |
+| 64 | 112.084 | **112.833** | 112.609 | 112.485 |
+| 128 | 148.403 | **148.571** | 148.671 | 148.296 |
+| 193 | 189.868 | **191.599** | 189.549 | 189.317 |
+| 256 | 190.937 | **191.018** | 190.781 | 191.101 |
+| 511 | 275.136 | **274.999** | 274.859 | 274.773 |
+| 1,024 | 422.674 | **417.954** | 419.859 | 418.988 |
+| 1,536 | 576.820 | 572.808 | **571.490** | 576.295 |
+| 2,048 | 711.495 | 705.947 | **704.130** | 719.396 |
+| 2,049 | 742.462 | 737.222 | **736.948** | 747.131 |
+| 3,073 | 1,039.996 | 1,030.092 | **1,025.288** | 1,040.595 |
+| 4,096 | 1,304.996 | 1,276.061 | **1,282.432** | 1,310.106 |
+| 6,840 | 2,121.102 | 2,077.975 | **2,066.087** | 2,132.925 |
+| 8,192 | 2,488.677 | 2,432.978 | **2,424.923** | 2,511.945 |
+| 16,384 | 4,855.319 | 4,738.245 | **4,708.016** | 4,891.702 |
+
+All 608 passes matched the control on the next token, last hidden row, recurrent state, target and draft attention caches, checkpoint locations, saved seeds and saved tensors. The build also passed 3,526 exact GPU fixtures, including nonfinite inputs, empty and partially masked groups, partial head counts and guards around output memory. The memory, synchronization and race checks were clean on the focused attention, shortcut and recurrent tests. All 219 other GPU kernels retained the same machine instructions across the four ranks.
+
 ## What was checked
 
 The target is the original model's greedy path with the same precision and weights. Exact comparisons below are against that engine. The independent FP64 and PyTorch checks use numerical tolerances where the formats differ.

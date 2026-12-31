@@ -171,6 +171,36 @@ def attention(c, full):
                   else (10 if m in (32, 256, 1024) and length in (512, 2048) else 0))
         c.release()
 
+    # Exercise partial groups of heads, negative indices in the middle
+    # of a tile and empty rows. Guard both ends of the packed output.
+    for m in (7, 32, 33, 1024, 1025):
+        for heads, topk in ((1, 7), (3, 17), (7, 33), (8, 65)):
+            live = 2*topk + 1
+            kv = rng.integers(0, 256, (live, 528), dtype=np.uint8)
+            kv[:, :512] &= 0xfe
+            kv[:, 512:].view(np.float32)[:] = rng.choice([2**-8, 2**-7, 2**-5], (live, 4))
+            q = bfloat((m, heads*256 + 512))
+            q[1, :8] = HAZARDS
+            q[2, (heads-1)*256:(heads-1)*256+8] = HAZARDS
+            ids = rng.integers(-2, live, (m, topk), dtype=np.int32)
+            counts = rng.integers(0, topk+1, m, dtype=np.int32)
+            counts[:5] = [0, 1, topk, topk-1, topk]
+            ids[1, 0] = ids[2, 0] = 0
+            ids[2, :] = np.arange(topk)
+            ids[3, :] = -1
+            ids[4, 7::8] = -1
+            pad = np.full(m*heads*256 + 128, 0xba51, dtype=np.uint16)
+            base = c.put(pad)
+            dst = base + 128
+            args = (c.put(q), c.put(kv), c.put(ids), c.put(counts), 0, 0, dst,
+                    m, heads, q.shape[1], topk, topk)
+            label = f"mqa m={m} heads={heads} topk={topk}"
+            c.compare(label, lambda impl: c.call(impl, "bc_sparse_mqa_fp8_fwd", *args),
+                      [(dst, (m, heads, 256), pad.dtype)])
+            out = gpu_download(base, pad.shape, pad.dtype)
+            assert (out[:64] == pad[:64]).all() and (out[-64:] == pad[-64:]).all(), label
+            c.release()
+
 
 TAILS = [1, 3, 15, 31, 33, 63, 127, 129, 255, 513]
 HAZARDS = [0, 0x8000, 1, 0x8001, 0x7f7f, 0x7f80, 0xff80, 0x7fc1]
