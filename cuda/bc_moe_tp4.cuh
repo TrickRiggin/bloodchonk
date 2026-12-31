@@ -29,14 +29,53 @@ __global__ void bc_pack_down_kernel(uint16_t* weights, uint8_t* scales) {
     }
 }
 
+// For short prompt batches, most experts receive only a few rows.
+// Each warp marks the 32 four-input groups used by any row in the
+// expert's tile. Full groups take the ordinary, unmasked load path.
+// The unused end of the routing index holds one bit per group.
+constexpr int BC_MASK_WORDS = 1792 / 128;
+constexpr int BC_MASK_TILES = BC_MOE_MAX_EXPERTS + 1024 * 10 / 32;
+constexpr int BC_MASK_BASE = BC_MOE_MAX_PAIRS - BC_MASK_WORDS * BC_MASK_TILES;
+static_assert(BC_MASK_BASE >= 1024 * 10);
+
+__global__ void bc_moe_activation_mask(
+    const __nv_bfloat16* acts, const int* offsets, int* pairs, const int* groups
+) {
+    int tile = blockIdx.x;
+    if (tile >= *groups) return;
+    int start = offsets[tile], count = offsets[tile + 1] - start;
+    int tid = threadIdx.x;
+    unsigned active = 0;
+    if (count <= 4) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < count) {
+                auto a = acts + pairs[start + r] * 1792;
+                uint2 bits = reinterpret_cast<const uint2*>(a)[tid];
+                active |= bits.x | bits.y;
+            }
+        }
+    } else {
+        // Larger groups share their weights across more rows already.
+        active = ~0u;
+    }
+    uint32_t mask = __ballot_sync(0xffffffff, active != 0);
+    if (tid % 32 == 0) {
+        reinterpret_cast<uint32_t*>(pairs + BC_MASK_BASE)[tile * BC_MASK_WORDS + tid / 32] = mask;
+    }
+}
+
 // Read one 32-value block in the original nibble order for tensor cores.
 // Adjacent lanes fetch neighboring output channels at a fixed input.
-__device__ __forceinline__ uint4 bc_down_block(const uint8_t* weights, int block, int lane) {
+__device__ __forceinline__ uint4 bc_down_block(const uint8_t* weights, int block, int lane,
+                                               uint32_t mask = ~0u) {
     const auto* w = reinterpret_cast<const uint16_t*>(weights) + block * 8 * 32 + lane;
     uint32_t word[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        word[i] = uint32_t(w[(2*i)*32]) | (uint32_t(w[(2*i+1)*32]) << 16);
+        uint32_t lo = (mask & (1u << (2*i))) ? w[(2*i)*32] : 0;
+        uint32_t hi = (mask & (2u << (2*i))) ? w[(2*i+1)*32] : 0;
+        word[i] = lo | (hi << 16);
     }
     return make_uint4(word[0], word[1], word[2], word[3]);
 }

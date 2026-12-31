@@ -636,7 +636,7 @@ struct ExpertTile {
     static_assert(BN * BK == threads * 32); // one MXFP4 block per thread
 };
 
-template<bool IS_UP, class Tile, int First, bool Packed>
+template<bool IS_UP, class Tile, int First, bool Packed, bool Masked = false>
 __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     const __nv_bfloat16* __restrict__ X,
     const int32_t* __restrict__ uniq_exp,
@@ -706,8 +706,18 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     auto stage = [&](int off, int phase) {
         if constexpr (transposed) {
             const int block = (int(row) / 32) * blocks + off / 32 + sub;
-            raw = bc_down_block(w_u8, block, lane);
             e_sf = w_sf[block * 32 + lane];
+            if constexpr (Masked) {
+                static_assert(BK == 128 && BM == 32);
+                const auto* masks = reinterpret_cast<const uint32_t*>(pair_idx + BC_MASK_BASE);
+                uint32_t mask = masks[u * BC_MASK_WORDS + off / BK] >> (8 * sub);
+                // Preserve the original weights when scaling may overflow.
+                // A zero input multiplied by infinity must still produce NaN.
+                raw = bc_down_block(w_u8, block, lane, mask);
+                if (e_sf > 250) raw = bc_down_block(w_u8, block, lane);
+            } else {
+                raw = bc_down_block(w_u8, block, lane);
+            }
         } else if (fixed || (bn + r < N_dim && off + sub * 32 < K_dim)) {
             raw = *reinterpret_cast<const uint4*>(w + off/2 + sub * 16);
             e_sf = scales[off/32 + sub];
@@ -805,18 +815,28 @@ static int expert_tile_shift(int m, int topk, int hidden, int latent) {
 template<bool IS_UP>
 static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns,
                               const __nv_bfloat16* x, const uint8_t* w, const uint8_t* sf,
-                              void* y, int topk, int n, int k, float clamp, float inv, bool packed) {
+                              void* y, int topk, int n, int k, float clamp, float inv, bool packed,
+                              bool masked = false) {
     auto launch = [&](auto tile, auto first) {
         using Tile = decltype(tile);
         dim3 grid((columns + Tile::cols - 1) / Tile::cols, max_u);
-        auto run = [&](auto order) {
-            bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile, decltype(first)::value, decltype(order)::value>
+        auto run = [&](auto order, auto use_mask) {
+            bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile, decltype(first)::value,
+                                            decltype(order)::value, decltype(use_mask)::value>
                 <<<grid, Tile::threads, 0, st>>>(
                     x, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx,
                     g_moe_sc.d_num_uniq, w, sf, y, topk, n, k, clamp, inv);
         };
-        if (packed) run(std::true_type{});
-        else run(std::false_type{});
+        if constexpr (!IS_UP && Tile::rows == 32) {
+            if (masked) {
+                bc_moe_activation_mask<<<max_u, 1792 / 4, 0, st>>>(
+                    x, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
+                run(std::true_type{}, std::true_type{});
+                return;
+            }
+        }
+        if (packed) run(std::true_type{}, std::false_type{});
+        else run(std::false_type{}, std::false_type{});
     };
     constexpr std::integral_constant<int, 0> all{};
     if (shift == 7) {
@@ -980,7 +1000,7 @@ static int32_t down_accum(bool grouped,
             (const uint8_t*)d_w2_u8 + (size_t)first * (k_local / 2),
             (const uint8_t*)d_w2_sf_u8 + (size_t)first * (k_local / 32),
             (void*)(slots + first),
-            topk, n_latent, k_local, 0.0f, 0.0f, packed);
+            topk, n_latent, k_local, 0.0f, 0.0f, packed, packed && m <= 512);
     }
     if (last < n_latent) return cudaGetLastError() == cudaSuccess ? 0 : -1;
     dim3 rgrid((n_latent + 255) / 256, m);

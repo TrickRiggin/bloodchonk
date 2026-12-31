@@ -366,6 +366,43 @@ The [CPU comparison](tests/test_sparse_down.cu) checks signed zeros, sparse and 
 
 The combined build passed 3,442 exact fixtures, 67 state comparisons and 20 active-history tests. A GPU trace of live requests confirmed all three sparse kernel variants ran. Ten initial document questions, ten follow-ups, ten edits and ten retries produced identical streams against the previous reference. The shuffled eight-document sequence retained all 48 hits.
 
+### Skipping zero inputs on short prompts
+
+A follow-up can add just a few tokens. That leaves many experts with one or two assigned rows. On the four-Spark layout, each expert now records one bit per four inputs, using the unused end of the routing workspace. If all rows in a small group have zeros there, the down projection skips that weight load. More than four assignments make the mask all ones. Extreme scale bytes above 250 retain the original load because a weight can round to infinity. Multiplying infinity by zero can produce a NaN.
+
+The table gives median milliseconds for a full target pass. Each of five variants ran ten times per width in rotating order in one weight load. Widths below nine use the same arithmetic as a short addition to an existing prompt. These are controlled GPU and network measurements, excluding the restore, model drafting, tokenization and client transport.
+
+| New rows | No mask | Up to 2 rows | Up to 4, check scale first | Up to 4, reload extreme scales | Single row, decide in each warp |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 40.578 | 40.524 | 40.325 | 39.946 | 40.406 |
+| 2 | 45.979 | 44.526 | 45.088 | 44.891 | 45.087 |
+| 4 | 52.381 | 50.953 | 50.639 | 51.193 | 52.158 |
+| 7 | 59.649 | 57.790 | 58.066 | 57.611 | 58.701 |
+| 8 | 61.868 | 60.049 | 58.974 | 59.602 | 60.428 |
+| 9 | 63.951 | 62.263 | 62.131 | 61.443 | 61.931 |
+| 12 | 68.477 | 65.976 | 64.816 | 65.870 | 67.116 |
+| 15 | 73.773 | 70.684 | 69.531 | 70.003 | 71.200 |
+| 16 | 75.383 | 71.503 | 71.682 | 71.357 | 72.226 |
+| 17 | 77.283 | 73.126 | 73.645 | 72.445 | 74.724 |
+| 23 | 82.892 | 79.448 | 79.008 | 78.610 | 80.215 |
+| 32 | 94.501 | 89.949 | 89.016 | 88.717 | 91.098 |
+| 48 | 108.808 | 103.586 | 102.488 | 102.994 | 105.144 |
+| 64 | 119.946 | 114.973 | 114.347 | 113.244 | 116.565 |
+| 96 | 143.328 | 138.704 | 136.550 | 136.777 | 141.132 |
+| 128 | 154.737 | 150.654 | 149.767 | 149.657 | 152.404 |
+| 194 | 196.726 | 190.392 | 189.040 | 189.543 | 190.921 |
+| 256 | 199.857 | 192.935 | 191.149 | 193.608 | 194.894 |
+| 384 | 239.279 | 235.926 | 234.130 | 236.164 | 236.664 |
+| 512 | 277.835 | 275.894 | 273.530 | 274.530 | 276.644 |
+| 768 | 353.143 | 350.977 | 348.979 | 352.121 | 353.381 |
+| 1023 | 429.422 | 427.684 | 427.530 | 429.634 | 432.010 |
+
+We chose **up to four rows with a reload for extreme scales**, through 512 new rows. At 17 rows it reduced the median from 77.283 to 72.445 ms. Past 512 the extra work bought less than 1% at either width measured for this variant. The selected kernel stores its bits next to the routing data. The experiment used separate scratch space.
+
+All 1,100 passes matched the control for the selected token, hidden rows, recurrent state, convolution, attention cache and index bytes. [The small GPU test](tests/test_sparse_down.cu) also checks the mask against a CPU calculation, compares the FP32 results with unmasked loads, checks the untouched gaps and deliberately clears the masks in two cases. Both planted errors were caught. CUDA memory, race, initialization and synchronization checks were clean.
+
+The combined build passed 3,451 exact fixtures and five checks against real model layers. A GPU trace confirmed the mask ran on the HTTP path. All 48 streamed responses from 12 sheets matched the saved reference, including reasoning and answer text. A separate test returned to eight chats in shuffled order. All 56 replies matched and all 48 returns reused the cache.
+
 ## What was checked
 
 The target is the original model's greedy path with the same precision and weights. Exact comparisons below are against that engine. The independent FP64 and PyTorch checks use numerical tolerances where the formats differ.
