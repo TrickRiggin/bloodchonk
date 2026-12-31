@@ -295,10 +295,12 @@ pub fn state_cases(
     // Actual template ending with [INST_END]. Append to the same user
     // message, edit successively earlier tokens, then replace that user
     // message and return to an earlier point on the original branch.
-    let edit_hits: Vec<i32> = [0, 4095, 4128, 4088, 4064, 4032, 3968, 878, 878, 1792]
+    let edit_hits: Vec<i32> = [0, 4095, 4128, 4088, 4064, 4032, 3968, 878, 878, 1792,
+                               0, 4093, 4085, 4069, 4101]
     let first_edit = lens.len()
     if b_pf.max_ctx >= 4128 {
-        for n in [4096i32, 4128, 4128, 4096, 4096, 4096, 4096, 944, 944, 4096] { lens.push(n) }
+        for n in [4096i32, 4128, 4128, 4096, 4096, 4096, 4096, 944, 944, 4096,
+                  4101, 4101, 4101, 4101, 4101] { lens.push(n) }
     }
     let cases: i32 = 0
     for step in 0..lens.len() {
@@ -314,7 +316,7 @@ pub fn state_cases(
         }
         if step >= first_edit {
             let i = step - first_edit
-            if i == 0 { for j in 0..banks.len() { prefix_cache_clear(mut banks[j]) } }
+            if i == 0 || i == 10 { for j in 0..banks.len() { prefix_cache_clear(mut banks[j]) } }
             pr[1] = SYS_START
             pr[877] = SYS_END
             pr[878] = INST_START
@@ -326,6 +328,11 @@ pub fn state_cases(
             if i == 6 { pr[3976] = 37662 }
             if i == 7 || i == 8 { pr[879] = 9908 + i.to_i64() * 3 }
             if i == 9 { pr[1930] = 2456 }
+            // The five-token tail stays on the original narrow path.
+            // These edits land just before the 4096-row boundary.
+            if i == 11 { pr[4093] = 37662 }
+            if i == 12 { pr[4092] = 37662 }
+            if i == 13 { pr[4077] = 37662 }
         }
         let begin = BlCuda.timer_ns()
         let slot = prefix_select(mut banks, states, pr, step + 1)

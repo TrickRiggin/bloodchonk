@@ -394,7 +394,7 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
     slot
 }
 
-pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, final_user: bool) -> Vec<PrefixCut> {
+pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, user_end: i32) -> Vec<PrefixCut> {
     let cuts: Vec<PrefixCut> = []
     if c.max_ckpts <= 1 { return cuts }
     // Save the shared system prompt and the history preceding the last
@@ -409,8 +409,10 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, final_user:
         // When a user amends their last message, the closing template
         // token moves. Keep the preceding row and a few progressively
         // earlier rows to absorb edits and tokenization changes near the end.
-        let tail = chunk.len() - i
-        let amend = final_user && (tail == 1 || tail == 8 || tail == 32 || tail == 64 || tail == 128)
+        // Measure from the whole prompt, including any short final
+        // chunk that follows this one across a workspace boundary.
+        let tail = user_end - pos
+        let amend = tail == 1 || tail == 8 || tail == 16 || tail == 32 || tail == 64 || tail == 128
         let boundary = amend || pos % PREFIX_STRIDE == 0 || chunk[i - 1] == SYS_END || i.to_i32() == last_user
         if boundary && (pos % PREFILL_BASE > 9 || pos % PREFILL_BASE == 0) {
             if chunk[i - 1] == SYS_END { c.system_end = pos }
