@@ -357,8 +357,8 @@ __global__ void bc_gemm_mma_kernel(
 // K advances in exactly the same m16n8k16 order as the general tail kernel.
 template <int BM, int BN, int BK, int NT, bool FP8>
 __device__ __forceinline__ void bc_stage_tile(
-    const __nv_bfloat16* x, const void* w, __nv_bfloat16 (*a)[BK+8],
-    __nv_bfloat16 (*b)[BK+8], int k, int off, int rows
+    const __nv_bfloat16* x, const void* w, __nv_bfloat16 (*a)[BK],
+    __nv_bfloat16 (*b)[BK], int k, int off, int rows
 ) {
     int tid = threadIdx.x;
     #pragma unroll
@@ -366,7 +366,7 @@ __device__ __forceinline__ void bc_stage_tile(
         int vec = i * NT + tid;
         int row = vec / (BK / 8), col = (vec % (BK / 8)) * 8;
         int source = min(row, rows - 1);
-        unsigned smem = (unsigned)__cvta_generic_to_shared(&a[row][col]);
+        unsigned smem = (unsigned)__cvta_generic_to_shared(&a[row][bc_tile_col<BK>(row, col)]);
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
                     "r"(smem), "l"(x + source * k + off + col) : "memory");
     }
@@ -375,7 +375,7 @@ __device__ __forceinline__ void bc_stage_tile(
         for (int i = 0; i < BN * BK / 8 / NT; ++i) {
             int vec = i * NT + tid;
             int row = vec / (BK / 8), col = (vec % (BK / 8)) * 8;
-            unsigned smem = (unsigned)__cvta_generic_to_shared(&b[row][col]);
+            unsigned smem = (unsigned)__cvta_generic_to_shared(&b[row][bc_tile_col<BK>(row, col)]);
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
                          "r"(smem), "l"((const __nv_bfloat16*)w + row * k + off + col) : "memory");
         }
@@ -385,7 +385,7 @@ __device__ __forceinline__ void bc_stage_tile(
 
 template <int BN, int BK, int NT>
 __device__ __forceinline__ void bc_unpack_weights(
-    const uint4* src, __nv_bfloat16 (*b)[BK + 8]) {
+    const uint4* src, __nv_bfloat16 (*b)[BK]) {
     #pragma unroll
     for (int i = 0; i < BN * BK / 16 / NT; ++i) {
         int vec = i * NT + threadIdx.x;
@@ -398,7 +398,7 @@ __device__ __forceinline__ void bc_unpack_weights(
             for (int j = 0; j < 4; ++j) {
                 values[j] = __float22bfloat162_rn(bc_fp8x2_to_f32x2(v[4*half+j]));
             }
-            *reinterpret_cast<uint4*>(&b[row][col + 8*half]) = *reinterpret_cast<const uint4*>(values);
+            *reinterpret_cast<uint4*>(&b[row][bc_tile_col<BK>(row, col + 8*half)]) = *reinterpret_cast<const uint4*>(values);
         }
     }
 }
@@ -410,8 +410,8 @@ __global__ void bc_prefill_mma_kernel(
 ) {
     constexpr int NT = (BM / WM) * (BN / WN) * 32;
     static_assert(BM * BK % (8 * NT) == 0 && BN * BK % (16 * NT) == 0);
-    __shared__ __align__(16) __nv_bfloat16 a[2][BM][BK + 8];
-    __shared__ __align__(16) __nv_bfloat16 b[2][BN][BK + 8];
+    __shared__ __align__(16) __nv_bfloat16 a[2][BM][BK];
+    __shared__ __align__(16) __nv_bfloat16 b[2][BN][BK];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     // Nearby CTAs reuse both A and B when the row axis is split
     // into L2-sized strips. The last strip may be partially populated.

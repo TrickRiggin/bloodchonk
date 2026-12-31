@@ -546,7 +546,7 @@ __device__ __forceinline__ uint2 bc_mxfp4_quad(uint32_t packed, __nv_bfloat162 s
     return make_uint2(*reinterpret_cast<const uint32_t*>(&f), *reinterpret_cast<const uint32_t*>(&g));
 }
 
-__device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_bfloat16* dst) {
+__device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_bfloat16* dst, int base) {
     uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
     if (e_sf >= 2u && e_sf <= 250u) {
         const __nv_bfloat162 scale = __float2bfloat162_rn(bc_ue8m0_to_f32(e_sf));
@@ -554,7 +554,7 @@ __device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_
         for (int w = 0; w < 4; ++w) {
             uint2 a = bc_mxfp4_quad(words[w], scale);
             uint2 b = bc_mxfp4_quad(words[w] >> 16, scale);
-            *reinterpret_cast<uint4*>(&dst[w * 8]) = make_uint4(a.x, a.y, b.x, b.y);
+            *reinterpret_cast<uint4*>(&dst[base ^ (w * 8)]) = make_uint4(a.x, a.y, b.x, b.y);
         }
     } else {
         float sc = bc_ue8m0_to_f32(e_sf);
@@ -566,7 +566,7 @@ __device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_
             out[1] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 8) * sc,  bc_e2m1_to_f32(p >> 12) * sc));
             out[2] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 16) * sc, bc_e2m1_to_f32(p >> 20) * sc));
             out[3] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p >> 24) * sc, bc_e2m1_to_f32(p >> 28) * sc));
-            *reinterpret_cast<uint4*>(&dst[w * 8]) = *reinterpret_cast<const uint4*>(out);
+            *reinterpret_cast<uint4*>(&dst[base ^ (w * 8)]) = *reinterpret_cast<const uint4*>(out);
         }
     }
 }
@@ -600,8 +600,8 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     const int64_t row = (int64_t)expert * N_dim + min(bn + r, N_dim - 1);
     const uint8_t* w = w_u8 + row * bytes;
     const uint8_t* scales = w_sf + row * blocks;
-    __shared__ __align__(16) __nv_bfloat16 sa[2][BM][BK+8];
-    __shared__ __align__(16) __nv_bfloat16 sb[BN][BK+8];
+    __shared__ __align__(16) __nv_bfloat16 sa[2][BM][BK];
+    __shared__ __align__(16) __nv_bfloat16 sb[BN][BK];
     __shared__ int s_pairs[BM];
     if (tid < BM) s_pairs[tid] = tid < count ? pair_idx[beg + tid] : -1;
     __syncthreads();
@@ -629,7 +629,7 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
             int rr = (tid + i * NT) / (BK / 8), col = ((tid + i*NT) % (BK / 8)) * 8;
             if (rr < BM) {
                 int sz = rr < count && off + col < K_dim ? 16 : 0;
-                unsigned addr = (unsigned)__cvta_generic_to_shared(&sa[phase][rr][col]);
+                unsigned addr = (unsigned)__cvta_generic_to_shared(&sa[phase][rr][bc_tile_col<BK>(rr, col)]);
                 const auto* src = rows[i] + (sz ? off + col : 0);
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
                     "r"(addr), "l"(src), "r"(sz) : "memory");
@@ -640,7 +640,7 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
     float acc[WM / 16][WN / 8][4] = {};
     int phase = 0;
     stage(0, phase);
-    bc_unpack_mx_block(raw, e_sf, &sb[r][sub * 32]);
+    bc_unpack_mx_block(raw, e_sf, sb[r], bc_tile_col<BK>(r, sub*32));
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     for (int start = 0; start < K_dim; start += BK) {
@@ -668,7 +668,7 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
         phase ^= 1;
         if (next) {
             __syncthreads(); // finished reading the previous weights
-            bc_unpack_mx_block(raw, e_sf, &sb[r][sub * 32]);
+            bc_unpack_mx_block(raw, e_sf, sb[r], bc_tile_col<BK>(r, sub*32));
             asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
         }

@@ -92,12 +92,23 @@ __device__ __forceinline__ uint8_t bc_f32_to_fp8_e4m3(float v) {
     return f.__x;
 }
 
-// Warp-cooperative load of a row-major 16x16 BF16 tile from padded
-// shared memory. Register order is TL, BL, TR, BR for m16n8k16.
+// Permute whole 16-byte vectors inside a shared-memory row. Each
+// ldmatrix group sees eight different banks of four words. A 128-wide
+// tile also spreads four unpackers writing the same row across banks.
+template<int STRIDE>
+__device__ __forceinline__ int bc_tile_col(int row, int col) {
+    if constexpr (STRIDE == 128) return col ^ ((row & 7) * 8) ^ ((col / 64) * 16);
+    if constexpr (STRIDE == 64) return col ^ ((row & 7) * 8);
+    if constexpr (STRIDE == 32) return col ^ (((row / 2) & 3) * 8);
+    return col;
+}
+
+// Load a 16x16 BF16 tile in TL, BL, TR, BR register order for m16n8k16.
 template<int STRIDE>
 __device__ __forceinline__ uint4 bc_load_tile(const __nv_bfloat16 (*tile)[STRIDE],
                                               int row, int col, int lane) {
-    const auto* p = &tile[row + (lane & 15)][col + (lane >> 4) * 8];
+    int r = row + (lane & 15);
+    const auto* p = &tile[r][bc_tile_col<STRIDE>(r, col + (lane >> 4) * 8)];
     unsigned addr = (unsigned)__cvta_generic_to_shared(p);
     uint4 result;
     asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
