@@ -81,7 +81,7 @@ pub fn replay_one(
 
 pub fn cmd_replay(
     pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, port: i32,
-    n_gen: i32, repeats: i32, plain: bool, dense_fp8: bool, max_ctx: i32
+    n_gen: i32, repeats: i32, plain: bool, dense_fp8: bool, max_ctx: i32, suite: str
 ) -> u8 needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
     if BlCuda.init(0) != 0 { fail LoadError { msg: "bc_init failed" } }
     if init_fabric(rank, world, master_ip, port) != 0 { fail LoadError { msg: "bc_fabric_init failed" } }
@@ -108,11 +108,54 @@ pub fn cmd_replay(
         "How many subsets of {1,2,...,20} have a sum divisible by 5? Give a rigorous proof with two methods.",
     ]
     let labels: Vec<str> = ["warmup", "prose", "code", "math"]
-    for i in 0..texts.len() {
+    let lengths: Vec<i32> = [64, 1021, 1025, 4096, 16384, 32768, 65536, 130944]
+    if suite == "work" {
+        texts = [
+            "Explain where rainbows get their color.",
+            "A maintenance crew needs a six-hour outage. The permit is approved for 9 AM to 2 PM, residents must get 48 hours notice, and two people are booked on another site until 11 AM. Draft a short internal note that flags any conflict and offers two workable options. Make assumptions explicit.",
+            "A customer wrote this after a custom order arrived early: ‘Well, that was fast. Now if only it came with the hardware.’ Draft a concise, human reply. Then tell me in plain English why it works and what you deliberately left out.",
+            "Write a single Python function to merge a list of half-open date ranges and compute the total covered days. Include tests for disjoint, adjacent, empty, nested and duplicate intervals.",
+            "For a hiking trip with 7 adults and 4 kids, the bus charges 8 dollars per adult and 5 per child, with a 15 percent discount for groups over 10. Tickets are sold in whole cents. Compare one group ticket to two smaller groups and show the arithmetic. Find the break-even group discount if a group administration fee is also 12 dollars.",
+            "Describe en español con ejemplos cómo un supervisor de obra puede planificar una ruta para cuatro cuadrillas si una calle está cerrada hasta el viernes. Incluye un párrafo de riesgos y otro de recomendaciones.",
+            "Translate this technical note into clear Japanese. Do not add information. Then give a glossary in English and Japanese. The first four assemblies came with a revised mounting plate. The dimensions on page 17 are still valid, but the insert shows the new bolt pattern. Please confirm that all site crews have a copy.",
+            "Reformat this record as JSON with snake_case field names, preserve all values exactly, and include no commentary. Job ID NE-151, Service area North, street 19 Walnut Street, quantity 9, crew Red, open July 1. Job ID NE-152, Service area South, street 47 Market Avenue, quantity 7, crew Green, open July 2. Job ID NE-153, Service area Central, street 1 Park Rd, quantity 21, crew Blue, open July 3.",
+        ]
+        labels = ["warmup", "schedule", "customer", "python", "tickets", "spanish", "japanese", "json"]
+    } else if suite == "reuse" {
+        let streets: Vec<str> = [
+            "North", "Mesa", "West", "Harbor", "Ridge", "Mountain", "Spring", "Castle",
+            "Oak", "Trestle", "Maple", "Market", "King", "Water", "Canyon", "Central",
+            "Elm", "Juniper", "Davis", "Dover", "South", "Lake", "Cedars", "Sterling",
+        ]
+        let records = ""
+        for j in 0..streets.len() {
+            if j > 0 { records.push("\n") }
+            records.push("Record S-${712 + j} is an open order for ${1001 + j * 2} ${streets[j]} Street. Crew ${(j + 1) % 5 + 1} is assigned to inspect all ${j * 7 % 93 + 11} transformer valves. The scheduled window is ${j % 8 + 8} to ${j % 8 + 10}. Check in at the west maintenance gate.")
+        }
+        texts = [
+            "Explain where rainbows get their color.",
+            "Return the following text verbatim. Do not explain, summarize, abbreviate, or add any other text.\n\n$records",
+            "Please make the following single edit. Replace “west maintenance gate” with “east service entrance” in all of these records. Keep every other character in the original text. Output the full edited text and nothing else.\n\n$records",
+            "Create a Markdown table with 20 rows for one area each (alpha, bravo, charlie, and so on). In each row include the full name of the area, a level from 1 to 4, the responsible utility department, and a short, original status update. Place the report date 2026-12-31 in every row.",
+        ]
+        labels = ["warmup", "copy", "edit", "list"]
+    } else if suite == "long" {
+        labels = []
+        for size in lengths { labels.push("ctx$size") }
+    }
+    for i in 0..labels.len() {
         let pr: Vec<i64> = []
         let plen: Vec<i32> = [0]
         if rank == 0 {
-            pr = encode_chat_messages(tok, [ChatMsg { role: "user", content: texts[i].clone() }])
+            if suite == "long" {
+                pr = [BOS_TOKEN, INST_START]
+                for k in 2..(lengths[i] - 1).to_u64() {
+                    pr.push((1000 + ((k * 131 + 17) % 20000)).to_i64())
+                }
+                pr.push(INST_END)
+            } else {
+                pr = encode_chat_messages(tok, [ChatMsg { role: "user", content: texts[i].clone() }])
+            }
             plen[0] = pr.len().to_i32()
         }
         if BlFabric.bcast_i32(mut plen, 1, 0) != 0 { fail LoadError { msg: "length broadcast failed" } }
