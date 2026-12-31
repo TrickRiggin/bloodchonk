@@ -139,7 +139,11 @@ EOF
     MASTER_IP="192.168.1.113"
     for idx in 0 1 2 3; do
       h="${SPARKS[$idx]}"
-      ssh -n -o BatchMode=yes "$h" "setsid bash -c 'export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && exec ./bloodchonk_bin serve \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $idx 4 $MASTER_IP $FPORT 127.0.0.1 $HTTP_PORT $MODE $MTP $MAX_CTX' > /tmp/bloodchonk_serve.log 2>&1 < /dev/null &" &
+      launch_args=("$idx" 4 "$MASTER_IP" "$FPORT" 127.0.0.1 "$HTTP_PORT" "$MODE" "$MTP" "$MAX_CTX")
+      if [[ -n "${6:-}" ]]; then launch_args+=("$6"); fi
+      printf -v args '%q ' "${launch_args[@]}"
+      printf -v remote_cmd '%q' "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && exec ./bloodchonk_bin serve \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $args"
+      ssh -n -o BatchMode=yes "$h" "setsid bash -c $remote_cmd > /tmp/bloodchonk_serve.log 2>&1 < /dev/null &" &
       jobs_to_wait+=($!)
     done
     wait_all

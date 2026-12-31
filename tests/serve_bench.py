@@ -92,8 +92,9 @@ if __name__ == "__main__":
     parser.add_argument("--decode-only", action="store_true")
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--reference", type=Path, help="compare all streamed pieces with a previous JSONL run")
+    parser.add_argument("--histories", type=int, default=8, help="history count for --isolate-prefill")
     parser.add_argument("--isolate-prefill", action="store_true",
-                        help="evict all four histories with unique short prompts before each pp case")
+                        help="evict all histories with unique short prompts before each pp case")
     args = parser.parse_args()
     reference = {}
     if args.reference:
@@ -104,7 +105,7 @@ if __name__ == "__main__":
     for name, messages, count in cases(not args.decode_only):
         if not args.only or name in args.only:
             if name.startswith("pp") and args.isolate_prefill:
-                for i in range(4):
+                for i in range(args.histories):
                     request(args.url, [{"role": "user", "content": f"{i} {name}"}], 4)
             result = dict(case=name, **request(args.url, messages, count))
             print(json.dumps(result), flush=True)

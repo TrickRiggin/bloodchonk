@@ -510,14 +510,31 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     banks[dst].seed_by_slot[0] = seed
 }
 
+// One extra working state lets a request end on a saved ancestor.
+// Without it, decoding the shorter prompt would either overwrite its
+// continuation or evict an unrelated history to hold a duplicate prefix.
+// Only the active marker and one checkpoint are needed in that state.
+pub fn create_histories(mut banks: Vec<PrefixCache>, mut states: Vec<KvState>, count: u64,
+                        slots: i32, max_ctx: i32, tp: i32, mtp: bool) needs { BlCuda } {
+    assert count > 0 && slots > 0 && banks.len() == 0 && states.len() == 0
+    for _ in 0..count {
+        states.push(create_kv_state(max_ctx, tp, mtp))
+        banks.push(create_prefix_cache(tp, slots))
+    }
+    states.push(create_kv_state(max_ctx, tp, mtp))
+    banks.push(create_prefix_cache(tp, 1))
+}
+
 // Longest usable prefix wins. For equal hits, extend a complete history
 // in place if possible. A branch borrows the most richly checkpointed
 // matching history, breaking ties by recency. Replace the LRU other bank.
 pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
                      prompt: Vec<i64>, seq: u64) -> u64 needs { BlCuda } {
+    assert banks.len() > 1 && banks.len() == states.len()
+    let histories = banks.len() - 1
     let best: u64 = 0
     let hit: i32 = 0
-    for i in 0..banks.len() {
+    for i in 0..histories {
         let cp = prefix_match(banks[i], prompt)
         let full = banks[i].tokens.len() == cp.to_u64()
         let was_full = banks[best].tokens.len() == hit.to_u64()
@@ -532,9 +549,18 @@ pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
             hit = cp
         }
     }
-    if hit > 0 && hit.to_u64() < banks[best].tokens.len() && banks.len() > 1 {
+    let shorter = hit > 0 && hit.to_u64() < banks[best].tokens.len()
+    if shorter && hit.to_u64() == prompt.len() {
+        banks[best].last_use = seq
+        let dst = histories
+        if banks[dst].tokens.len() != prompt.len() || prefix_match(banks[dst], prompt) != hit {
+            fork_prefix(mut banks, states, best, dst, hit, prompt)
+        }
+        return dst
+    }
+    if shorter && histories > 1 {
         let dst: u64 = if best == 0 { 1 } else { 0 }
-        for i in 0..banks.len() {
+        for i in 0..histories {
             if i != best && banks[i].last_use < banks[dst].last_use { dst = i }
         }
         fork_prefix(mut banks, states, best, dst, hit, prompt)

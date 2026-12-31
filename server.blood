@@ -449,7 +449,7 @@ priv fn emit_tok_rank0(
 
 pub fn cmd_serve(
     pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, fabric_port: i32,
-    http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32
+    http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32, histories: u64
 ) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc, BlCuda, BlFabric }
     fails { std.sys.IoError, LoadError }
@@ -478,10 +478,7 @@ pub fn cmd_serve(
     let plan = build_block_plan()
     let states: Vec<KvState> = []
     let caches: Vec<PrefixCache> = []
-    for _ in 0..PREFIX_BANKS.to_u64() {
-        states.push(create_kv_state(max_ctx, world, use_mtp))
-        caches.push(create_prefix_cache(world, PREFIX_MAX_CKPTS))
-    }
+    create_histories(mut caches, mut states, histories, PREFIX_MAX_CKPTS, max_ctx, world, use_mtp)
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
     let verify = create_verifier(max_ctx, world, use_mtp)
     let b1 = create_work_bufs(1, max_ctx, world)
@@ -491,7 +488,7 @@ pub fn cmd_serve(
     let req_seq: u64 = 0
     if rank == 0 {
         let vgib = w.total_vram_bytes.to_f64() / (1024.0 * 1024.0 * 1024.0)
-        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp=$use_mtp ctx=$max_ctx chunk=$PREFILL_CHUNK pfx_banks=$PREFIX_BANKS pfx_ckpts=$PREFIX_MAX_CKPTS ${vgib}GiB/Spark in ${load_s}s)\n")?
+        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp=$use_mtp ctx=$max_ctx chunk=$PREFILL_CHUNK pfx_banks=$histories pfx_ckpts=$PREFIX_MAX_CKPTS ${vgib}GiB/Spark in ${load_s}s)\n")?
         std.sys.Stdio.write_out("Listening on http://$http_host:$http_port/v1/chat/completions\n")?
 
         let addr = std.sys.SocketAddr.parse_ip(http_host, http_port) catch {
