@@ -5,8 +5,10 @@ A cache hit means the server finds an exact token prefix and a usable model chec
 ## Where a prompt lives
 
 1. **Active history.** Each chat has its own attention rows, recurrent checkpoints, opening marker and prior token guesses. A request first looks for the longest usable match. An edit can fork a sibling from a saved checkpoint. A rewind to an earlier question can borrow the full workspace without displacing another history.
-2. **Full workspace.** The four-way server keeps a quarter of the configured window in each history and one full window for long requests. At 131,072 positions, a request that fits in 32,768 rows can stay entirely in its own history. This decision includes the output budget. A longer request runs in the workspace. Its prompt rows are parked in the original history, divided across the four devices if necessary. The same owner can keep using a materialized window until another long request or rewind needs it.
+2. **Full workspace.** The four-way server keeps a quarter of the configured window in each history and one full window for long requests. At 131,072 positions, a request that fits in 32,768 rows can stay entirely in its own history. This decision includes the output budget. A longer request uses either the shared workspace or a full local window borrowed from free space. Its prompt rows are parked in the original history, divided across the four devices if necessary. The same owner can keep using a materialized window until another long request or rewind needs it.
 3. **Compact storage.** Once the active histories fill, an optional pool retains evicted prompts. It keeps each rank’s own recurrent state and one quarter of each replicated attention array. It also keeps a checkpoint before the most recent question when possible. For a document pasted into a user message, a saved position near the end of the document can be more useful than its short system instructions.
+
+**Borrowing spare capacity.** While there is enough contiguous free space, a long chat can keep a second, complete view of its attention rows on every Spark. Each array gets enough rows for the prompt, the requested output and an extra hidden marker, rounded up to a multiple of 4,096. The authoritative parked copy stays available. Compact storage can always reclaim a borrowed window before placing a record. When there is no free space, the shared workspace still handles the same context lengths.
 
 The four ranks make the same placement decisions using the prompt IDs, checkpoint positions and request sequence. A verified opening marker has its own extra row in the active histories. It is regenerated after compact storage restores a prompt. Generated attention rows never substitute for a cold prompt pass.
 
@@ -34,16 +36,20 @@ On promotion the allocator returns the winning record’s space to the free list
 
 ## Switching between long documents
 
-We opened four synthetic dispatch documents on an endpoint with 131,072 positions, eight active histories and a 4,096 MiB compact pool. For each we asked a new question, replaced it, repeated it and continued from the original follow-up. The smaller build also included the new edit proposal and free-space allocator. All 20 expected pickup codes were correct in each run. The prompt counts, hits and streamed digests matched.
+We opened four synthetic dispatch documents on an endpoint with 131,072 positions, eight active histories and a 4,096 MiB compact pool. For each we asked a new question, replaced it, repeated it and continued from the original follow-up. The smaller builds included the edit proposal and free-space allocator. The last run used free space for long attention windows as well. All three runs returned the 20 expected pickup codes. The prompt counts, hits and streamed digests matched.
 
-| Original prompt tokens | New tokens on follow-up | Full histories, first token | Smaller histories, first token | Smaller histories, first answer text |
-| ---: | ---: | ---: | ---: | ---: |
-| 20,430 | 17 | 82.3 ms | 82.9 ms | 1,014 ms |
-| 34,007 | 17 | 86.5 ms | 106.8 ms | 1,104 ms |
-| 61,155 | 16 | 85.9 ms | 114.2 ms | 1,540 ms |
-| 115,484 | 17 | 87.4 ms | 145.2 ms | 1,889 ms |
+| Original prompt tokens | New tokens | Full histories | Smaller histories | Smaller with borrowing | First answer text with borrowing |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,430 | 17 | 82.3 ms | 82.9 ms | 82.9 ms | 1,023 ms |
+| 34,007 | 17 | 86.5 ms | 106.8 ms | 86.3 ms | 1,065 ms |
+| 61,155 | 16 | 85.9 ms | 114.2 ms | 83.4 ms | 1,520 ms |
+| 115,484 | 17 | 87.4 ms | 145.2 ms | 86.9 ms | 1,838 ms |
 
-First-token timing comes from the server. First answer text comes from the streaming client after reasoning. These are individual requests, one of each length in each run. The longest new document took 35.63 seconds to read in both builds. Restoring a long document on a switch accounted for most of the added latency. A request that stays on the same long history can use the full window again.
+The first three timing columns measure the server’s first token on a follow-up. The last column measures the streaming client’s first answer text after reasoning. Each cell is one request. Reading the longest new document took 35.60–35.63 seconds. All three original long histories and their edits could borrow space on this workload. A busy pool may still require the transfer between machines. Forking a new branch can also cost a local copy. On the longest edit the first token took 78.8 ms with borrowing and 69.3 ms with fully allocated histories.
+
+Both smaller builds used 82,165 MiB per rank after startup, saving 6.27 GiB versus the fully allocated version at the same compact budget. A separate randomized check exercised 30,000 placements at six budgets, including 3,276 borrowed windows and 2,532 reclaims, and checked every occupied span against the independent replacement order.
+
+**Regression check.** A short sibling can leave the parent’s full window ready to use again. In a development build this path restored the prompt but missed its hidden opening marker. The state test fills the extra row with a known pattern, overwrites it in the rewind workspace, and checks all attention and index rows at that position after switching back. The test reproduced the defect on all four ranks and passed with the fix, with and without drafting. The 45-request HTTP sequence also matched the original full histories.
 
 ## Returning in a different order
 

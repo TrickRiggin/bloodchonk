@@ -629,7 +629,7 @@ pub fn cmd_serve(
                     }
                 }
 
-                let st = states[request_state(mut caches, states, bank, plen + max_gen - 1, mut pool)]
+                let st = request_state(mut caches, states, bank, plen + max_gen - 1, mut pool)
                 let hit_toks: i32 = 0
                 let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, use_mtp, d_h_anchor, mut hit_toks)
                 let _ = progress.fetch_add(1, .Relaxed)
@@ -660,7 +660,7 @@ pub fn cmd_serve(
                     }
                 }
 
-                park_state(caches[bank], states, bank, pool)
+                park_state(caches[bank], states[bank], st)
                 let tr1 = BlCuda.timer_ns()
                 let tot_ms = (tr1 - tr0).to_f64() / 1000000.0
                 let dec_ms = (tr1 - tr_pf).to_f64() / 1000000.0
@@ -712,7 +712,7 @@ pub fn cmd_serve(
             req_seq += 1
             let stats = new_stats()
             let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool, mut stats.prior)
-            let st = states[request_state(mut caches, states, bank, plen + max_gen - 1, mut pool)]
+            let st = request_state(mut caches, states, bank, plen + max_gen - 1, mut pool)
             let hit_toks: i32 = 0
             let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, do_mtp, d_h_anchor, mut hit_toks)
             let gen_cnt: i32 = 1
@@ -727,7 +727,7 @@ pub fn cmd_serve(
                     if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
                 }
             }
-            park_state(caches[bank], states, bank, pool)
+            park_state(caches[bank], states[bank], st)
         }
     }
 

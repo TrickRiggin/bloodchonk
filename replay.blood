@@ -445,6 +445,76 @@ priv fn check_overflow(
 // of a 1,034-row prompt. Include a rewind, a fork that returns to a short
 // input and an eviction to the compact pool. Check every state byte on
 // all four ranks against a fresh prefill for the same token sequence.
+// On a switch from a long document to an earlier question, the rewind
+// workspace can overwrite the hidden marker. A shorter sibling then
+// reassembles the parent and leaves it resident. Returning to the parent
+// must bring back both the prompt and the extra row after it.
+pub fn check_marker_return(world: i32, prime: bool) needs { BlCuda, BlFabric } fails { LoadError } {
+    if world != 4 { return }
+    let banks: Vec<PrefixCache> = []
+    let states: Vec<KvState> = []
+    allocate_histories(mut banks, mut states, 2, 3, 129, 514, world, prime)
+    let pool = create_overflow(0, 0, 0)
+    let prior: Vec<i32> = []
+    let kv = DSA_FP8_ROW_BYTES.to_u64()
+    let ix = IDX_ROW_BYTES.to_u64()
+    let width = H.to_u64() * 2
+    let bytes: Vec<u8> = Vec.filled(width, 167u8)
+    let pattern = BlCuda.alloc(width)
+    assert pattern != 0 && BlCuda.upload_u8(pattern, bytes, width) == 0
+    let original: Vec<i64> = Vec.filled(255, 8122i64)
+    let root = original[0..100].to_vec()
+    let edit = original[0..110].to_vec()
+    edit[100] = 8123
+    let source = select_prefix(mut banks, states, original, 1, mut pool, mut prior)
+    assert source == 0
+    let full = request_state(mut banks, states, source, 256, mut pool)
+    banks[source].tokens = original.clone()
+    prefix_cache_save(mut banks[source], full, pattern, 100, 1)
+    prefix_cache_save(mut banks[source], full, pattern, 255, 2)
+    for j in 0..N_DSA.to_u64() {
+        assert BlCuda.copy_d2d(full.dsa_kv[j] + 255 * kv, pattern, kv) == 0
+        assert BlCuda.copy_d2d(full.idx_k[j] + 255 * ix, pattern, ix) == 0
+    }
+    if prime {
+        assert BlCuda.copy_d2d(full.mtp_kv + 254 * kv, pattern, kv) == 0
+        assert BlCuda.copy_d2d(full.mtp_idx_k + 254 * ix, pattern, ix) == 0
+    }
+    banks[source].has_marker = true
+    park_state(banks[source], states[source], full)
+
+    let back = select_prefix(mut banks, states, root, 2, mut pool, mut prior)
+    assert back == 2
+    let rewind = request_state(mut banks, states, back, 256, mut pool)
+    for j in 0..N_DSA.to_u64() {
+        assert BlCuda.zero(rewind.dsa_kv[j] + 255 * kv, kv) == 0
+        assert BlCuda.zero(rewind.idx_k[j] + 255 * ix, ix) == 0
+    }
+    if prime {
+        assert BlCuda.zero(rewind.mtp_kv + 254 * kv, kv) == 0
+        assert BlCuda.zero(rewind.mtp_idx_k + 254 * ix, ix) == 0
+    }
+    let child = select_prefix(mut banks, states, edit, 3, mut pool, mut prior)
+    assert child == 1
+    let sibling = request_state(mut banks, states, child, 120, mut pool)
+    assert sibling.max_ctx == 129
+    let parent = select_prefix(mut banks, states, original, 4, mut pool, mut prior)
+    assert parent == source && banks[parent].has_marker
+    let live = request_state(mut banks, states, parent, 256, mut pool)
+    for j in 0..N_DSA.to_u64() {
+        raw_equal(live.dsa_kv[j] + 255 * kv, pattern, kv, "parent marker KV")?
+        raw_equal(live.idx_k[j] + 255 * ix, pattern, ix, "parent marker index")?
+    }
+    if prime {
+        raw_equal(live.mtp_kv + 254 * kv, pattern, kv, "parent marker draft KV")?
+        raw_equal(live.mtp_idx_k + 254 * ix, pattern, ix, "parent marker draft index")?
+    }
+    assert BlCuda.free(pattern) == 0
+    free_overflow(pool)
+    for bank in banks { free_prefix_cache(bank) }
+    for st in states { free_kv_state(st) }
+}
+
 priv fn check_resident(
     w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
     d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, gold: KvState, mut no_cache: PrefixCache
@@ -473,11 +543,10 @@ priv fn check_resident(
         let prior: Vec<i32> = []
         let bank = select_prefix(mut banks, states, pr, step + 1, mut pool, mut prior)
         if step == 10 { assert pool.restored }
-        let runner = request_state(mut banks, states, bank, n, mut pool)
-        let st = states[runner]
+        let st = request_state(mut banks, states, bank, n, mut pool)
         let hit = 0i32
         let seed = lockstep_prefill(w, st, mut banks[bank], b1, b_pf, plan, pr, prime, d_h, mut hit)
-        park_state(banks[bank], states, bank, pool)
+        park_state(banks[bank], states[bank], st)
         let unused = 0i32
         let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut unused)
         if seed != expected || hit != hits[step] || unused != 0 {
@@ -494,6 +563,8 @@ priv fn check_resident(
 pub fn state_cases(
     w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>, d_h: u64, prime: bool
 ) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    check_marker_return(w.tp_size, prime)?
+    if w.rank == 0 { std.sys.Stdio.write_out("MARKER_RETURN_PASS\n")? }
     check_lookup()?
     if w.rank == 0 { std.sys.Stdio.write_out("LOOKUP_TEST_PASS cases=1920\n")? }
     let base = create_work_bufs(PREFILL_BASE, b_pf.max_ctx, w.tp_size)

@@ -22,7 +22,18 @@ pub struct PackedPrefix {
     pub retry_draft: Vec<i32>
 }
 
+// Long active prompts always have a parked copy. Until a compact
+// record needs these free bytes, we can also keep full attention rows
+// here. This copy is expendable and never changes replacement order.
+@derive(Copy)
+pub struct WarmWindow {
+    pub bank: u64
+    pub span: PoolSpan
+    pub pitch: u64
+}
+
 pub struct PrefixOverflow {
+    pub windows: Vec<WarmWindow>
     pub base: u64
     pub capacity: u64
     pub used: u64
@@ -41,7 +52,7 @@ pub fn create_overflow(bytes: u64, scratch: u64, scratch_bytes: u64) -> PrefixOv
     assert bytes == 0 || base != 0
     let free: Vec<PoolSpan> = []
     if bytes > 0 { free.push(PoolSpan { offset: 0, bytes: bytes }) }
-    PrefixOverflow { base: base, capacity: bytes, used: 0, free: free, entries: [], restored: false, workspace: 0,
+    PrefixOverflow { windows: [], base: base, capacity: bytes, used: 0, free: free, entries: [], restored: false, workspace: 0,
                      scratch: scratch, scratch_bytes: scratch_bytes }
 }
 
@@ -197,7 +208,16 @@ priv fn reserve_record(mut pool: PrefixOverflow, bytes: u64) -> Vec<PoolSpan> {
             if (a < need && b > a) || (a >= need && b >= need && b < a) { best = i }
         }
         let bytes_here = if pool.free[best].bytes < need { pool.free[best].bytes } else { need }
-        spans.push(PoolSpan { offset: pool.free[best].offset, bytes: bytes_here })
+        let span = PoolSpan { offset: pool.free[best].offset, bytes: bytes_here }
+        let j = pool.windows.len()
+        while j > 0 {
+            j -= 1
+            let other = pool.windows[j].span
+            if span.offset < other.offset + other.bytes && other.offset < span.offset + span.bytes {
+                let _ = pool.windows.swap_remove(j) catch { _ => { assert false; return [] } }
+            }
+        }
+        spans.push(span)
         if bytes_here == pool.free[best].bytes {
             let _ = pool.free.swap_remove(best) catch { _ => { assert false; return [] } }
         } else {
@@ -346,30 +366,116 @@ pub fn resident_rows(storage: KvState, live: KvState, count: u64, marker: bool, 
     }
 }
 
+pub fn forget_window(mut pool: PrefixOverflow, bank: u64) {
+    if pool.workspace == bank + 1 { pool.workspace = 0 }
+    for i in 0..pool.windows.len() {
+        if pool.windows[i].bank == bank {
+            let _ = pool.windows.swap_remove(i) catch { _ => { assert false; return } }
+            return
+        }
+    }
+}
+
+// These non-owning views share the active history's recurrent state.
+// Keep one row of padding for the opening marker. The pitch is rounded
+// for alignment, and the advertised capacity never exceeds the server's.
+priv fn window_view(pool: PrefixOverflow, window: WarmWindow, st: KvState, limit: i32) -> KvState {
+    let kb = window.pitch * DSA_FP8_ROW_BYTES.to_u64()
+    let ib = window.pitch * IDX_ROW_BYTES.to_u64()
+    let ptr = pool.base + window.span.offset
+    let dsa: Vec<u64> = []
+    let idx: Vec<u64> = []
+    for _ in 0..N_DSA.to_u64() {
+        dsa.push(ptr)
+        idx.push(ptr + kb)
+        ptr += kb + ib
+    }
+    let mtp = if st.mtp_kv == 0 { 0u64 } else { ptr }
+    let mi = if mtp == 0 { 0u64 } else { mtp + kb }
+    if mtp != 0 { ptr += kb + ib }
+    assert ptr == pool.base + window.span.offset + window.span.bytes
+    let max = if window.pitch > limit.to_u64() { limit } else { (window.pitch - 1).to_i32() }
+    KvState { max_ctx: max, tp_size: st.tp_size,
+              gdp_conv: st.gdp_conv.clone(), gdp_ssm: st.gdp_ssm.clone(),
+              dsa_kv: dsa, idx_k: idx, mtp_kv: mtp, mtp_idx_k: mi }
+}
+
+pub fn active_window(pool: PrefixOverflow, bank: u64, st: KvState, limit: i32) -> Option<KvState> {
+    for window in pool.windows {
+        if window.bank == bank { return .Some(window_view(pool, window, st, limit)) }
+    }
+    .None
+}
+
+// Place windows at the high end of free runs. Compact allocations begin
+// at the low end and invalidate any overlapping window before writing.
+pub fn lend_window(mut pool: PrefixOverflow, bank: u64, st: KvState, limit: i32, end: i32) -> Option<KvState> {
+    if pool.free.is_empty() { return .None }
+    let pitch = ((end.to_u64() + 1 + 4095) / 4096) * 4096
+    let layers = N_DSA.to_u64() + if st.mtp_kv != 0 { 1u64 } else { 0u64 }
+    let bytes = layers * pitch * (DSA_FP8_ROW_BYTES + IDX_ROW_BYTES).to_u64()
+    for run in pool.free {
+        let top = ((run.offset + run.bytes) / 256) * 256
+        while top >= run.offset + bytes {
+            let base = top - bytes
+            for window in pool.windows {
+                let span = window.span
+                if base < span.offset + span.bytes && span.offset < top { top = span.offset }
+            }
+            if top == base + bytes {
+                let window = WarmWindow { bank: bank, span: PoolSpan { offset: base, bytes: bytes }, pitch: pitch }
+                pool.windows.push(window)
+                return .Some(window_view(pool, window, st, limit))
+            }
+        }
+    }
+    .None
+}
+
+// Clone only device addresses. The original state owns all allocations.
+pub fn kv_view(st: KvState) -> KvState {
+    KvState { max_ctx: st.max_ctx, tp_size: st.tp_size,
+              gdp_conv: st.gdp_conv.clone(), gdp_ssm: st.gdp_ssm.clone(),
+              dsa_kv: st.dsa_kv.clone(), idx_k: st.idx_k.clone(),
+              mtp_kv: st.mtp_kv, mtp_idx_k: st.mtp_idx_k }
+}
+
 pub fn request_state(mut banks: Vec<PrefixCache>, states: Vec<KvState>, bank: u64,
-                     end: i32, mut pool: PrefixOverflow) -> u64 needs { BlCuda, BlFabric } {
+                     end: i32, mut pool: PrefixOverflow) -> KvState needs { BlCuda, BlFabric } {
     let work = states.len() - 1
     let count = banks[bank].tokens.len()
     let local = states[bank].max_ctx
     if end <= local && count <= local.to_u64() {
-        if pool.workspace == bank + 1 { pool.workspace = 0 }
-        return bank
+        forget_window(mut pool, bank)
+        return kv_view(states[bank])
     }
-    assert bank != work && end <= states[work].max_ctx
-    if pool.workspace != bank + 1 {
+    let limit = states[work].max_ctx
+    assert bank != work && end <= limit
+    if pool.workspace == bank + 1 { return kv_view(states[work]) }
+    let marker = banks[bank].has_marker
+    if active_window(pool, bank, states[bank], limit) is .Some(live) {
+        if end <= live.max_ctx { return live }
+        // The requested output budget has grown beyond this view.
+        // A new branch may not have a parked copy until the request ends.
         prefix_cache_clear(mut banks[work])
-        if count > 0 {
-            resident_rows(states[bank], states[work], count, banks[bank].has_marker, true)
-        }
+        resident_rows(states[work], live, count, marker, false)
+        forget_window(mut pool, bank)
         pool.workspace = bank + 1
+        return kv_view(states[work])
     }
-    work
+    let n = if count > end.to_u64() { count.to_i32() } else { end }
+    if lend_window(mut pool, bank, states[bank], limit, n) is .Some(live) {
+        if count > 0 { resident_rows(states[bank], live, count, marker, true) }
+        return live
+    }
+    prefix_cache_clear(mut banks[work])
+    if count > 0 { resident_rows(states[bank], states[work], count, marker, true) }
+    pool.workspace = bank + 1
+    kv_view(states[work])
 }
 
-pub fn park_state(c: PrefixCache, states: Vec<KvState>, bank: u64, pool: PrefixOverflow)
-    needs { BlCuda, BlFabric } {
-    if pool.workspace == bank + 1 {
-        let count = c.tokens.len()
-        resident_rows(states[bank], states[states.len() - 1], count, c.has_marker, false)
+pub fn park_state(c: PrefixCache, storage: KvState, live: KvState) needs { BlCuda, BlFabric } {
+    if live.dsa_kv[0] != storage.dsa_kv[0] {
+        resident_rows(storage, live, c.tokens.len(), c.has_marker, false)
     }
 }

@@ -572,25 +572,39 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     assert BlCuda.copy_d2d(banks[dst].ckpt_last_h, banks[src].ckpt_last_h + slot * hb, hb) == 0
     let work = states.len() - 1
     let original = banks[src].tokens.len()
+    let limit = states[work].max_ctx
+    forget_window(mut pool, dst)
     if original > states[src].max_ctx.to_u64() {
-        // Quarters were cut at the original length. Reassemble them
-        // before taking a shorter prefix, even for a partial rewind.
-        if pool.workspace != src + 1 {
-            prefix_cache_clear(mut banks[work])
-            resident_rows(states[src], states[work], original, false, true)
-        }
-        pool.workspace = 0
-        // The source has a complete parked copy. Continue from these
-        // materialized rows without a save and second gather in between.
-        if dst != work {
-            if count > states[dst].max_ctx.to_u64() {
-                pool.workspace = dst + 1
-            } else {
-                resident_rows(states[dst], states[work], count, false, false)
+        // The parked quarters were cut at the original length. Use
+        // an intact local view, or reassemble them before shortening.
+        let from = if active_window(pool, src, states[src], limit) is .Some(live) {
+            live
+        } else {
+            if pool.workspace != src + 1 {
+                prefix_cache_clear(mut banks[work])
+                // This window may stay on the parent after a short
+                // sibling edit. Its verified marker must stay live too.
+                resident_rows(states[src], states[work], original, banks[src].has_marker, true)
             }
+            pool.workspace = src + 1
+            kv_view(states[work])
+        }
+        if dst == work { pool.workspace = 0 }
+        if count <= states[dst].max_ctx.to_u64() {
+            if states[dst].dsa_kv[0] != from.dsa_kv[0] {
+                resident_rows(states[dst], from, count, false, false)
+            }
+        } else if lend_window(mut pool, dst, states[dst], limit, hit) is .Some(dest) {
+            resident_rows(dest, from, count, false, false)
+        } else {
+            if from.dsa_kv[0] != states[work].dsa_kv[0] {
+                prefix_cache_clear(mut banks[work])
+                resident_rows(states[work], from, count, false, false)
+            }
+            pool.workspace = dst + 1
         }
     } else {
-        if dst == work || pool.workspace == dst + 1 { pool.workspace = 0 }
+        if dst == work { pool.workspace = 0 }
         resident_rows(states[dst], states[src], count, false, false)
     }
     banks[dst].system_end = 0
@@ -679,7 +693,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         for i in 1..histories {
             if banks[i].last_use < banks[dst].last_use { dst = i }
         }
-        if pool.workspace == dst + 1 { pool.workspace = 0 }
+        forget_window(mut pool, dst)
         overflow_take(mut pool, index, mut banks[dst], states[dst])
         let restored = prefix_match(banks[dst], prompt)
         assert restored > hit
@@ -714,7 +728,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         // them at prefill. Keep the warm workspace for other histories.
         if hit == 0 {
             prefix_cache_clear(mut banks[best])
-            if pool.workspace == best + 1 { pool.workspace = 0 }
+            forget_window(mut pool, best)
         }
     }
     banks[best].last_use = seq
