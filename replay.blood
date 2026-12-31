@@ -328,6 +328,26 @@ pub fn state_cases(
         }
         cases += 1
     }
+    // Force eviction. Both template boundaries lie very close to other
+    // samples and would otherwise disappear early during a long prefill.
+    if b_pf.max_ctx >= 4095 {
+        let small = create_prefix_cache(w.tp_size, 6)
+        for len in [4095i32, 2255, 2177] {
+            let pr = stream[0..len.to_u64()].to_vec()
+            let hit: i32 = 0
+            let unused: i32 = 0
+            let seed = lockstep_prefill(w, states[0], mut small, b1, b_pf, plan, pr, prime, d_h, mut hit)
+            let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut unused)
+            let wanted = if len == 4095 { 0 } else { len }
+            if hit != wanted || seed != expected { fail LoadError { msg: "eviction lost template prefix at $len" } }
+            raw_equal(d_h, anchor, H.to_u64() * 2, "retained hidden")?
+            raw_equal(states[0].gdp_conv[0], gold.gdp_conv[0], no_cache.conv_bytes_layer * N_GDP.to_u64(), "retained conv")?
+            raw_equal(states[0].gdp_ssm[0], gold.gdp_ssm[0], no_cache.ssm_bytes_layer * N_GDP.to_u64(), "retained ssm")?
+            cases += 1
+            if w.rank == 0 { std.sys.Stdio.write_out("STATE_EVICT len=$len hit=$hit seed=$seed\n")? }
+        }
+        free_prefix_cache(small)
+    }
     // The direct/split softmax transition at 1024 is numerically
     // observable. The old four-row verifier diverged at token 50 here.
     if prime {

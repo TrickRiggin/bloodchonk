@@ -260,6 +260,8 @@ pub struct PrefixCache {
     pub ckpt_pos: Vec<i32>
     pub ckpt_slot: Vec<i32>
     pub seed_by_slot: Vec<i32>
+    pub system_end: i32
+    pub user_start: i32
     pub has_marker: bool
     pub last_use: u64
     pub tokens: Vec<i64>
@@ -287,6 +289,8 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
         ckpt_pos: [],
         ckpt_slot: [],
         seed_by_slot: Vec.filled(mcu, -1),
+        system_end: 0,
+        user_start: 0,
         has_marker: false,
         last_use: 0,
         tokens: [],
@@ -303,6 +307,8 @@ pub fn prefix_cache_clear(mut c: PrefixCache) {
     c.ckpt_pos = []
     c.ckpt_slot = []
     c.tokens = []
+    c.system_end = 0
+    c.user_start = 0
     c.has_marker = false
 }
 
@@ -337,15 +343,21 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
             cand += 1
         }
     } else if n_cur >= 3 {
-        // Pool full: evict interior checkpoint with smallest gap (preserves anchor & tail!)
+        // Thin out the closest interior pair first. The exact system
+        // and last-user boundaries are more valuable than stride samples
+        // when a long document exceeds the checkpoint pool.
         let best_ev: u64 = 1
-        let best_gap: i32 = c.ckpt_pos[2] - c.ckpt_pos[0]
-        let j: u64 = 2
+        let best_gap: i32 = 0
+        let best_boundary = true
+        let j: u64 = 1
         while j + 1 < n_cur {
+            let at = c.ckpt_pos[j]
+            let boundary = at == c.system_end || at == c.user_start
             let gap = c.ckpt_pos[j + 1] - c.ckpt_pos[j - 1]
-            if gap < best_gap {
+            if j == 1 || (best_boundary && !boundary) || (boundary == best_boundary && gap < best_gap) {
                 best_gap = gap
                 best_ev = j
+                best_boundary = boundary
             }
             j += 1
         }
@@ -383,10 +395,13 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32) -> Vec<Pref
     for i in 0..chunk.len() {
         if chunk[i] == INST_START { last_user = i.to_i32() }
     }
+    if last_user == 0 { c.user_start = pos0 }
     for i in 1..chunk.len() {
         let pos = pos0 + i.to_i32()
         let boundary = pos % PREFIX_STRIDE == 0 || chunk[i - 1] == SYS_END || i.to_i32() == last_user
         if boundary && (pos % PREFILL_BASE > 9 || pos % PREFILL_BASE == 0) {
+            if chunk[i - 1] == SYS_END { c.system_end = pos }
+            if i.to_i32() == last_user { c.user_start = pos }
             let slot = prefix_reserve(mut c, pos, -1)
             if slot >= 0 {
                 let su = slot.to_u64()
@@ -404,6 +419,9 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32) -> Vec<Pref
 
 // Chunk boundaries and prompt tails can copy the contiguous state in bulk.
 pub fn prefix_cache_save(mut c: PrefixCache, st: KvState, d_last_h: u64, pos: i32, seed: i32) needs { BlCuda } {
+    if pos > 0 && c.tokens.len() == pos.to_u64() && c.tokens[c.tokens.len()-1] == SYS_END {
+        c.system_end = pos
+    }
     let slot = prefix_reserve(mut c, pos, seed)
     if slot < 0 { return }
     let su = slot.to_u64()
@@ -468,6 +486,8 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
         assert BlCuda.copy_d2d(states[dst].mtp_kv, states[src].mtp_kv, (count - 1) * kv) == 0
         assert BlCuda.copy_d2d(states[dst].mtp_idx_k, states[src].mtp_idx_k, (count - 1) * ix) == 0
     }
+    banks[dst].system_end = 0
+    banks[dst].user_start = 0
     banks[dst].has_marker = false
     banks[dst].tokens = prompt[0..count].to_vec()
     banks[dst].ckpt_pos = [hit]
@@ -527,6 +547,8 @@ pub fn prefix_cache_restore(
     c.ckpt_pos.truncate(keep)
     c.ckpt_slot.truncate(keep)
     c.tokens.truncate(best_pos.to_u64())
+    if c.system_end > best_pos { c.system_end = 0 }
+    if c.user_start > best_pos { c.user_start = 0 }
     let best_slot = c.ckpt_slot[c.ckpt_slot.len() - 1]
     let su = best_slot.to_u64()
     let ng = N_GDP.to_u64()
