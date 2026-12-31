@@ -58,6 +58,8 @@ The 34 streams covering both openings, 16 identical retries and 16 changed quest
 
 The [tokenizer test](tests/test_tokenizer.py) includes 13 message edits with 4,352 matching IDs. In a separate randomized check, 200,000 comparisons to full tokenization matched all 7,306,480 IDs. A version that allowed arbitrary split points failed on the seventh case.
 
+An additional [eviction test](docs/cache.md#when-an-archived-document-gets-one-token-shorter) checked that shortening a long message by one token still left a usable checkpoint on the next edit.
+
 ### Preparing a reply during a pause
 
 After a response, chat clients usually return the visible assistant message with their next question. The optional final `serve` parameter sets an idle delay in milliseconds. With a positive delay the server can process that message in its rewind workspace. It starts only after a complete user turn, normal end of generation and a quiet interval. The default is **0**, which disables this extra GPU work.

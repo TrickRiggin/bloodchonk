@@ -18,6 +18,21 @@ A checkpoint records the convolution and recurrent tensors, the final hidden row
 
 An exact retry can propose previously verified token IDs to the target. For an edit, the server can also search the previous response after the new continuation has matched at least four tokens. It first asks the neural draft for up to three guesses and requires agreement before extending the proposal with a matching passage. A repeated passage in the current request takes precedence. A disagreement always ends the accepted run at the target’s first different token.
 
+### When an archived document gets one token shorter
+
+The server normally keeps a checkpoint at least 64 tokens before the end of a pasted message. After an older chat has been restored and edited, the checkpoint from the previous request may be the earliest one left. If that edit shortened the message by one token, the checkpoint could now be just 63 tokens from the end. The old rule dropped it. A later edit could require the entire document to be read again.
+
+Compact storage now retains the earliest usable point in that last stride when the usual earlier point is missing. A longer match still wins. On two repeated edits this left just nine new tokens to process. These are individual requests in milliseconds, with the same tokenizer and the same 4,096 MiB compact budget per Spark.
+
+| Prompt tokens | Reused tokens | First text before | First text after | First answer before | First answer after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,845 | 0 → 100,836 | 29,527.6 | 161.1 | 29,825.4 | 462.4 |
+| 121,845 | 0 → 121,836 | 35,912.0 | 175.4 | 36,226.4 | 495.1 |
+
+The two input documents were the English and multilingual samples used for [inline edits](../BENCHMARKS.md#editing-text-inside-one-message). We added eight more edits per document and inserted eight unrelated requests before each to force it out of the active histories. The compact hit count rose from 14/16 to 16/16. All 50 measured streams matched, including two that ended at the output limit. Those two used a malformed two-character test code and are excluded from the answer comparison above.
+
+The [small regression test](../tests/test_archive_edits.py) uses a document that goes from 8,193 tokens to 8,192 and back to 8,193 across three visits, each with a different ending. The old version reused 8,129 tokens once and missed on the last edit. The new version reused 8,129 tokens twice. Both builds produced the same three responses. On a fresh server with eight histories and 4,096 MiB of compact storage, run `python3 tests/test_archive_edits.py` through the local port forward.
+
 ## What fits
 
 The sizes below apply to one Spark in a four-way run. Memory for weights, communication, work buffers and the active histories is separate from the configured compact pool.

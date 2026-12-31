@@ -474,15 +474,19 @@ priv fn store_prefix(mut pool: PrefixOverflow, mut c: PrefixCache, st: KvState,
                 branch = pos
                 branch_slot = c.ckpt_slot[j].to_u64()
             }
-            if pos.to_u64() + 64 <= n {
+            // A promoted document may start at its previous edit point.
+            // If it shrinks by a token, that point moves inside the final
+            // stride. Keep the earliest usable one when there is no older
+            // checkpoint, or the very next edit can cost a full prefill.
+            let stride = PREFIX_STRIDE.to_u64()
+            if pos.to_u64() + stride <= n || (n >= stride && branch == 0 && tail == 0) {
                 tail = pos
                 tail_slot = c.ckpt_slot[j].to_u64()
             }
         }
         // A document and question often arrive as one long user message.
-        // If it accounts for most of the input, keep the last 64-token
-        // edit point instead of the short initial instructions. A missing
-        // or changed earlier prefix still has to be processed normally.
+        // If it accounts for most of the input, favor an edit point
+        // near the question over the short initial instructions.
         if c.tokens[n-1] == INST_END && branch.to_u64() * 2 < n && tail > branch {
             branch = tail
             branch_slot = tail_slot
