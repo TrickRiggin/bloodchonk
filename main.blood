@@ -345,14 +345,14 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
                 }
                 if args[0] == "replay" {
                     if args.len() != 12 && args.len() != 13 {
-                        std.sys.Stdio.write_out("usage: bloodchonk replay <pack_dir> <tekken.json> <rank> <world> <ip> <port> <tokens> <repeats> <check_plain:1|0> <fp8|bf16> <max_ctx> [standard|work|reuse|long]\n")?
+                        std.sys.Stdio.write_out("usage: bloodchonk replay <pack_dir> <tekken.json> <rank> <world> <ip> <port> <tokens> <repeats> <check_plain:1|0> <fp8|bf16> <max_ctx> [standard|work|reuse|retry|long]\n")?
                         return 2
                     }
                     let count = (std.num.parse_i64(args[7]) catch { _ => return 2 }).to_i32()
                     let reps = (std.num.parse_i64(args[8]) catch { _ => return 2 }).to_i32()
                     if count < 2 || reps < 1 { return 2 }
                     let suite = if args.len() == 13 { args[12] } else { "standard" }
-                    if suite != "standard" && suite != "work" && suite != "reuse" && suite != "long" {
+                    if suite != "standard" && suite != "work" && suite != "reuse" && suite != "retry" && suite != "long" {
                         std.sys.Stdio.write_out("unknown replay suite: $suite\n")?
                         return 2
                     }

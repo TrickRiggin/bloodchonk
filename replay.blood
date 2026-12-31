@@ -72,6 +72,12 @@ pub fn replay_one(
     }
     if BlCuda.sync() != 0 { fail LoadError { msg: "decode sync failed" } }
     if stats.marker_hit && hit != plen { fail LoadError { msg: "marker reused after a prefix edit" } }
+    if stats.retry_rounds > 0 && hit != plen {
+        fail LoadError { msg: "draft reused after a prefix edit" }
+    }
+    if label == "cross" && pass >= 2 && ids.len() >= 4 && stats.retry_rounds == 0 {
+        fail LoadError { msg: "identical retry never verified its prior draft" }
+    }
     if label == "cross" && pass == 2 && seed == THINK_START && !stats.marker_hit {
         fail LoadError { msg: "marker retry did not reuse the verified hidden state" }
     }
@@ -102,7 +108,7 @@ pub fn replay_one(
         }
         let csv = ""
         for id in ids { csv.push("$id,") }
-        std.sys.Stdio.write_out("TUNE $label pass=$pass draft=$draft prompt=$plen hit=$hit pf_ms=$ms second_ms=$first_ms marker_hit=${stats.marker_hit} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} gen=$cnt steps=$steps dec_ms=$dm tps=$tps\nIDS $label $pass $draft $csv\n")?
+        std.sys.Stdio.write_out("TUNE $label pass=$pass draft=$draft prompt=$plen hit=$hit pf_ms=$ms second_ms=$first_ms marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} gen=$cnt steps=$steps dec_ms=$dm tps=$tps\nIDS $label $pass $draft $csv\n")?
     }
     ids
 }
@@ -201,7 +207,8 @@ pub fn cmd_replay(
             gold = replay_one(w, st, mut cache, b1, verify, b_pf, plan, pr, count, false, d_h, labels[i], 0)?
         }
         for j in 0..nr.to_u64() {
-            prefix_cache_clear(mut cache)
+            // Only the dedicated retry suite can reuse earlier guesses.
+            if suite != "retry" || j == 0 { prefix_cache_clear(mut cache) }
             let ids = replay_one(w, st, mut cache, b1, verify, b_pf, plan, pr, count, true, d_h, labels[i], j.to_i32() + 1)?
             if gold.len() > 0 { compare_ids(gold, ids, labels[i])? } else { gold = ids }
         }
@@ -429,6 +436,22 @@ pub fn state_cases(
         let retry = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 128, true,
                                d_h, "cross", 2)?
         compare_ids(plain, retry, "marker retry")?
+        // A shorter request must preserve later guesses. A planted bad
+        // guess must be rejected and repaired before it reaches the API.
+        let short = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 11, true,
+                               d_h, "short", 1)?
+        compare_ids(plain[0..short.len()].to_vec(), short, "short retry")?
+        let count = banks[0].retry_draft.len()
+        assert count >= plain.len() - 1
+        for idx in [1u64, 17, 32, 63, 96] {
+            if idx >= count { continue }
+            let bad = (banks[0].retry_draft[idx] + 1) % VOCAB
+            banks[0].retry_draft[idx] = bad
+            let checked = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 128, true,
+                                     d_h, "cross", idx.to_i32() + 2)?
+            compare_ids(plain, checked, "rejected draft")?
+            if banks[0].retry_draft[idx] == bad { fail LoadError { msg: "stale draft survived rollback" } }
+        }
         cross.push(INST_START)
         cross.push(5021)
         cross.push(INST_END)

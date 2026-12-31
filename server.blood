@@ -350,11 +350,23 @@ pub struct DecodeStats {
     pub history: DraftHistory
     pub lookups: u64
     pub lookup_accepted: u64
+    pub retry_rounds: u64
 }
 
 pub fn new_stats() -> DecodeStats {
     DecodeStats { draft_ns: 0, verify_ns: 0, repair_ns: 0, proposed: 0, marker_hit: false,
-                  history: empty_history(), lookups: 0, lookup_accepted: 0 }
+                  history: empty_history(), lookups: 0, lookup_accepted: 0, retry_rounds: 0 }
+}
+
+// Preserve a longer retry draft if generation stops early. Drop its
+// remaining guesses as soon as the target disagrees with one of them.
+priv fn record_verified(mut c: PrefixCache, offset: u64, id: i32) {
+    assert offset <= c.retry_draft.len()
+    if offset < c.retry_draft.len() {
+        if c.retry_draft[offset] == id { return }
+        c.retry_draft.truncate(offset)
+    }
+    c.retry_draft.push(id)
 }
 
 // Drafting only proposes IDs. The unmodified target verifies every emitted
@@ -376,13 +388,15 @@ pub fn lockstep_decode_round(
         stats.history.ids.push(cur_tok.to_i64())
         assert stats.history.ids.len() == pos.to_u64() + 1
     }
-    let marker = cur_tok == THINK_START && pos.to_u64() == cache.tokens.len()
+    let offset = pos.to_u64() - cache.tokens.len()
+    let marker = cur_tok == THINK_START && offset == 0
     if marker {
         // Return the first text immediately, without waiting for an entire
         // speculative round. A retry need only rescore the saved hidden row.
         if cache.has_marker {
             marker_state(mut cache, st, d_h_anchor, true)
             cur_tok = greedy_head(w, b1, d_h_anchor, 1)[0]
+            if use_mtp && w.mtp.loaded { record_verified(mut cache, offset, cur_tok) }
             stats.marker_hit = true
             pos += 1
             return [cur_tok]
@@ -392,16 +406,19 @@ pub fn lockstep_decode_round(
     if use_mtp && w.mtp.loaded && rows >= 2 {
         let ta = BlCuda.timer_ns()
         let proposed: Vec<i64> = [cur_tok.to_i64()]
-        let found = lookup_suffix(mut stats.history)
-        if found > 0 {
-            stats.lookups += 1
+        let retry = cache.retry_draft.len() > offset
+        let found = if retry { 0u64 } else { lookup_suffix(mut stats.history) }
+        if retry || found > 0 {
             // Only the live row is certain. Append its K/V now and repair
             // any accepted continuation from verified target states below.
             let _ = mtp_step_greedy(w, st, b1, [cur_tok.to_i64()], d_h_anchor, pos - 1, false)
+            if retry { stats.retry_rounds += 1 } else { stats.lookups += 1 }
             let available = stats.history.ids.len() - found
             for i in 0..(rows - 1).to_u64() {
+                if retry && offset + i >= cache.retry_draft.len() { break }
                 // A short repeated pattern may overlap itself.
-                let next = stats.history.ids[found + i % available]
+                let next = if retry { cache.retry_draft[offset + i].to_i64() }
+                           else { stats.history.ids[found + i % available] }
                 proposed.push(next)
                 if next == EOS_TOKEN { break }
             }
@@ -438,6 +455,7 @@ pub fn lockstep_decode_round(
         assert BlCuda.copy_d2d(d_h_anchor, verify.final_h + accepted * h_row_bytes, h_row_bytes) == 0
         if found > 0 { stats.lookup_accepted += accepted }
         for t in 1..(accepted + 1) { stats.history.ids.push(proposed[t]) }
+        for j in 0..(accepted + 1) { record_verified(mut cache, offset + j, ver[j]) }
         stats.proposed += proposed.len() - 1
         stats.draft_ns += tb - ta
         stats.verify_ns += tc - tb
@@ -452,6 +470,7 @@ pub fn lockstep_decode_round(
         let out = forward_step_greedy(w, st, b1, plan, [cur_tok.to_i64()], pos, true, false)
         assert BlCuda.copy_d2d(d_h_anchor, b1.final_h, h_row_bytes) == 0
         if marker { marker_state(mut cache, st, d_h_anchor, false) }
+        if use_mtp && w.mtp.loaded { record_verified(mut cache, offset, out[0]) }
         pos += 1
         cur_tok = out[0]
         return [cur_tok]
@@ -647,7 +666,7 @@ pub fn cmd_serve(
                                 }
                                 let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
                                 std.sys.Net.close_quiet(move client)
-                                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay\n")?
+                                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay\n")?
                             }
                         }
                     } else {

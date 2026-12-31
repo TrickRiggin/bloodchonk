@@ -273,6 +273,9 @@ pub struct PrefixCache {
     pub system_end: i32
     pub user_start: i32
     pub has_marker: bool
+    // Optional token guesses for an identical greedy retry. They follow
+    // the prefill seed and are never used as verified state or output.
+    pub retry_draft: Vec<i32>
     pub last_use: u64
     pub tokens: Vec<i64>
 }
@@ -301,7 +304,7 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
         seed_by_slot: Vec.filled(mcu, -1),
         system_end: 0,
         user_start: 0,
-        has_marker: false,
+        has_marker: false, retry_draft: [],
         last_use: 0,
         tokens: [],
     }
@@ -317,6 +320,7 @@ pub fn prefix_cache_clear(mut c: PrefixCache) {
     c.ckpt_pos = []
     c.ckpt_slot = []
     c.tokens = []
+    c.retry_draft = []
     c.system_end = 0
     c.user_start = 0
     c.has_marker = false
@@ -518,6 +522,7 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     banks[dst].system_end = 0
     banks[dst].user_start = 0
     banks[dst].has_marker = false
+    banks[dst].retry_draft = []
     banks[dst].tokens = prompt[0..count].to_vec()
     banks[dst].ckpt_pos = [hit]
     banks[dst].ckpt_slot = [0]
@@ -597,6 +602,7 @@ pub fn prefix_cache_restore(
     cached_seed = -1
     if best_pos.to_u64() != c.tokens.len() || best_pos.to_u64() != prompt.len() {
         c.has_marker = false
+        c.retry_draft = []
     }
     if best_pos <= 0 {
         prefix_cache_clear(mut c)
