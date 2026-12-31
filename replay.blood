@@ -289,6 +289,8 @@ pub fn state_cases(
         1, 5, 8, 9, 10, 33, 1024, 1025, 1028, 1032, 1033, 1034, 1041, 1050,
         2049, 2329, 2177, 2255, 2329, 2329, 2329, 4095, 4096, 4097, 4104, 4105, 4106,
         8192, 8193, 8195, 8200, 8201, 8224, 8225, 8228, 8236, 8256, 8256,
+        // Each nonzero remainder enters the four-way row exchange.
+        257, 258, 259, 1537, 3074, 4091,
     ]
     // Actual template ending with [INST_END]. Append to the same user
     // message, edit successively earlier tokens, then replace that user
@@ -307,7 +309,7 @@ pub fn state_cases(
         if step == 19 { pr[2190] = 3391 }
         // Exercise a single long cold chunk, its internal checkpoints and
         // a subsequent edit independently of the small incremental cases.
-        if step == 15 || len == 4095 || len == 8192 {
+        if step == 15 || len == 4095 || len == 8192 || (step >= 38 && step < first_edit) {
             for j in 0..banks.len() { prefix_cache_clear(mut banks[j]) }
         }
         if step >= first_edit {
