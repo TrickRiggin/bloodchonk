@@ -313,7 +313,7 @@ pub fn state_cases(
     let banks: Vec<PrefixCache> = []
     create_histories(mut banks, mut states, PREFIX_BANKS.to_u64(), PREFIX_MAX_CKPTS, b_pf.max_ctx, w.tp_size, prime)
     let stream: Vec<i64> = [BOS_TOKEN]
-    for i in 1..8256u64 { stream.push((2000 + ((i * 293 + 137) % 41257)).to_i64()) }
+    for i in 1..(2 * PREFILL_CHUNK + 1).to_u64() { stream.push((2000 + ((i * 293 + 137) % 41257)).to_i64()) }
     stream[2176] = SYS_END
     stream[2255] = INST_START
     let lens: Vec<i32> = [
@@ -323,6 +323,12 @@ pub fn state_cases(
         // Each nonzero remainder enters the four-way row exchange.
         257, 258, 259, 1537, 3074, 4091,
     ]
+    // Check the full working tile, a short final GEMV, the switch
+    // back to MMA on an extension, and two complete tiles plus one.
+    let first_large = lens.len()
+    for size in [PREFILL_CHUNK, PREFILL_CHUNK + 8, PREFILL_CHUNK + 9, PREFILL_CHUNK + 33, 2 * PREFILL_CHUNK + 1] {
+        lens.push(size)
+    }
     // Actual template ending with [INST_END]. Append to the same user
     // message, edit successively earlier tokens, then replace that user
     // message and return to an earlier point on the original branch.
@@ -342,7 +348,8 @@ pub fn state_cases(
         if step == 19 { pr[2190] = 3391 }
         // Exercise a single long cold chunk, its internal checkpoints and
         // a subsequent edit independently of the small incremental cases.
-        if step == 15 || len == 4095 || len == 8192 || (step >= 38 && step < first_edit) {
+        if step == 15 || len == 4095 || len == 8192 || (step >= 38 && step <= first_large)
+            || step + 1 == first_edit {
             for j in 0..banks.len() { prefix_cache_clear(mut banks[j]) }
         }
         if step >= first_edit {
@@ -384,6 +391,10 @@ pub fn state_cases(
         if step == 16 || step == 19 { assert hit == 2177 }
         if step == 17 || step == 18 { assert hit == 2255 }
         if step == 20 { assert hit == 2329 }
+        if step >= first_large && step < first_edit {
+            let expected_large: Vec<i32> = [0, PREFILL_CHUNK, PREFILL_CHUNK, PREFILL_CHUNK, 0]
+            assert hit == expected_large[step - first_large]
+        }
         raw_equal(d_h, anchor, H.to_u64() * 2, "hidden")?
         raw_equal(st.gdp_conv[0], gold.gdp_conv[0], no_cache.conv_bytes_layer * N_GDP.to_u64(), "conv")?
         raw_equal(st.gdp_ssm[0], gold.gdp_ssm[0], no_cache.ssm_bytes_layer * N_GDP.to_u64(), "ssm")?

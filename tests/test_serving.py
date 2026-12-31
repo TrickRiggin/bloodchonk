@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Black-box cache and stream checks. Run on an idle, dedicated BloodChonk endpoint.
+
+Issues serial synthetic chat completions, including deliberate LRU eviction.
+No server-side reset or diagnostic endpoint is needed.
+"""
+import argparse
+import http.client
+import json
+import time
+from urllib.parse import urlsplit
+
+MODEL = "nemochonk-flash-422b"
+
+
+def user(text):
+    return {"role": "user", "content": text}
+
+
+def post(url, messages, count, stream=False, status=200):
+    cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    conn = cls(url.netloc, timeout=600)
+    data = json.dumps(dict(model=MODEL, messages=messages, max_tokens=count, stream=stream, temperature=0))
+    try:
+        conn.request("POST", url.path.rstrip("/") + "/chat/completions", data, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != status:
+            raise AssertionError((response.status, response.read()[:512]))
+        if stream:
+            assert response.getheader("Content-Type", "").startswith("text/event-stream")
+            return read_stream(response)
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def read_stream(response):
+    meta = None
+    text = {}
+    finished = None
+    first = True
+    for line in response:
+        if not line.strip():
+            continue
+        assert line.startswith(b"data: "), line[:120]
+        if line.strip() == b"data: [DONE]":
+            assert not first and finished in ("stop", "length")
+            return text, finished
+        assert not finished
+        event = json.loads(line[6:])
+        assert event["object"] == "chat.completion.chunk" and event["model"] == MODEL
+        current = event["id"], event["created"]
+        if first:
+            meta = current
+            assert abs(time.time() - event["created"]) < 600
+        assert current == meta
+        choice = event["choices"][0]
+        if first:
+            assert choice["delta"]["role"] == "assistant"
+            first = False
+        for k, value in choice["delta"].items():
+            if k == "role":
+                text[k] = value
+            else:
+                text[k] = text.get(k, "") + value
+        finished = choice["finish_reason"]
+    raise AssertionError("stream ended without [DONE]")
+
+
+def exercise(url, context, histories, full_context):
+    def chat(label, rows, hit=None, length=None, count=12):
+        t0 = time.perf_counter()
+        body = post(url, rows, count)
+        assert body["object"] == "chat.completion" and body["model"] == MODEL
+        assert abs(time.time() - body["created"]) < 600
+        usage = body["usage"]
+        prompt = usage["prompt_tokens"]
+        cached = usage["prompt_tokens_details"]["cached_tokens"]
+        done = usage["completion_tokens"]
+        choice = body["choices"][0]
+        assert 0 <= cached <= prompt and 0 < done <= count
+        assert usage["total_tokens"] == prompt + done
+        if hit is not None:
+            assert cached == hit, (label, cached, hit)
+        if length is not None:
+            assert prompt == length, (label, prompt, length)
+        if choice["finish_reason"] == "length":
+            assert done == min(count, context - prompt + 1)
+        else:
+            assert choice["finish_reason"] == "stop"
+        print(label, body["id"], f"hit={cached}/{prompt}", f"generated={done}",
+              f"wall_ms={(time.perf_counter()-t0)*1000:.2f}", flush=True)
+        return choice
+
+    def flush(group):
+        for n in range(histories):
+            chat(f"fill-{group}-{n}", [user(f"{n} {group} " + "empty " * 9)], count=1)
+
+    flush("first")
+    original = [user(" north" * 1021)]
+    grow = original + [user(" road" * 30)]
+    change = original + [user(" bridge" * 30)]
+    chat("cold", original, 0, 1024)
+    answer = chat("next-turn", grow, 1024, 1056)
+    assert chat("retry", grow, 1056) == answer
+    edit = chat("replace-question", change, 1024, 1056)
+    chat("unrelated", [user(" south" * 253)], 0, 256)
+    assert chat("return", grow, 1056) == answer
+    assert chat("return-to-sibling", change, 1056) == edit
+    flush("second")
+    assert chat("cold-sibling", change, 0) == edit
+    assert chat("cold-original", grow, 1024) == answer
+    append = [user(" north" * 1053)]
+    late_edit = [user(" north" * 1018 + " west north north")]
+    chat("earlier-prompt", original, 1024, 1024)
+    # The first delivery of this transcript included later turns. Rewind
+    # to its initial question and edit that question in place.
+    previous = [user(" valley" * 984)]
+    transcript = previous + [{"role": "assistant", "content": " road" * 40},
+                             user(" south" * 73), user(" west" * 70)]
+    chat("whole-transcript", transcript, 0)
+    chat("revisit-first-question", previous, 987, 987)
+    previous_edit = [user(" valley" * 984 + " road" * 31)]
+    previous_answer = chat("amend-first-question", previous_edit, 986, 1018)
+    flush("transcript")
+    assert chat("fresh-first-edit", previous_edit, 0, 1018) == previous_answer
+    chat("edit-source", original, 0, 1024)
+    extended = chat("append-within-message", append, 1023, 1056)
+    late = chat("late-edit", late_edit, 1020, 1024)
+    flush("third")
+    assert chat("fresh-extended", append, 0, 1056) == extended
+    flush("fourth")
+    assert chat("fresh-edited", late_edit, 0, 1024) == late
+
+    # Touch the first history before admitting another. The second history
+    # should be evicted even though the first was populated earlier.
+    pool = [[user(f"{i} service order detail " + " note" * 20)] for i in range(histories+1)]
+    for rows in pool[:-1]:
+        chat("lru-insert", rows, 0, count=1)
+    first = post(url, pool[0], 1)["usage"]
+    assert first["prompt_tokens_details"]["cached_tokens"] == first["prompt_tokens"]
+    chat("lru-replace", pool[-1], 0, count=1)
+    chat("lru-survives", pool[0], first["prompt_tokens"], count=1)
+    chat("lru-evicted", pool[1], 0, count=1)
+
+    # A request ending at a previous turn must preserve every extended
+    # history, including when the LRU is already full.
+    starts = [[user(f"{i}" + " north"*508)] for i in range(histories)]
+    lengths = []
+    for rows in starts:
+        usage = post(url, rows, 1)["usage"]
+        lengths.append(usage["prompt_tokens"])
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+    followups = [rows + [user(" road"*14)] for rows in starts]
+    answers = [chat("extend-each", rows, n, n+16, count=12)
+               for rows, n in zip(followups, lengths)]
+    for rows, n in zip(starts, lengths):
+        chat("earlier-turn", rows, n, n, count=12)
+    for rows, n, answer in zip(followups, lengths, answers):
+        assert chat("preserved-continuation", rows, n+16, n+16, count=12) == answer
+
+    # The hidden opening token consumes budget. A truncated response and a
+    # full answer must agree between SSE and ordinary JSON.
+    question = [user("What is 17 plus 25? Reply with just the number.")]
+    for count in (1, 9, 1024):
+        choice = chat("stream-reference", question, count=count)
+        streamed, finish = post(url, question, count, stream=True)
+        assert finish == choice["finish_reason"]
+        streamed.setdefault("content", "")
+        assert streamed == choice["message"], (count, "SSE text changed")
+        if count == 1024:
+            assert finish == "stop" and choice["message"]["content"].strip()
+    if full_context:
+        # The final input row can produce a token without committing
+        # another KV row. A retry still has the full generation budget.
+        flush("capacity")
+        near = [user(" north" * (context - 11))]
+        part = chat("last-eight-rows", near, 0, context - 8, count=16)
+        assert part["finish_reason"] == "length"
+        assert chat("last-eight-retry", near, context - 8, context - 8, count=16) == part
+        # Consecutive digits can merge into groups of three. One number
+        # and five single-token words plus the two template delimiters
+        # fill exactly eight rows. Fork at the first position of the turn.
+        branches = [near + [user(str(i) + " road" * 5)] for i in range(histories)]
+        choices = []
+        for i, full in enumerate(branches):
+            expected = context - 8 if i < 10 else None
+            final = chat("at-limit", full, expected, context, count=16)
+            assert final["finish_reason"] == "length"
+            choices.append(final)
+        assert chat("near-limit-rewind", near, context - 8, context - 8, count=16) == part
+        for full, final in zip(branches, choices):
+            assert chat("at-limit-retry", full, context, context, count=16) == final
+    post(url, question, 0, status=400)
+    invalid = post(url, [user(" north" * (context-2))], 1, status=400)
+    assert str(context+1) in invalid["error"]["message"]
+    chat("after-invalid", question, count=2)
+    print("PASS chat cache, eviction, context limit, stream and non-stream parity")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:8888/v1")
+    parser.add_argument("--context", type=int, default=131072, help="context configured on the tested server")
+    parser.add_argument("--histories", type=int, default=8, help="server's configured prefix bank count")
+    parser.add_argument("--full-context", action="store_true",
+                        help="also prefill to capacity and verify retries on the final KV row")
+    args = parser.parse_args()
+    exercise(urlsplit(args.url), args.context, args.histories, args.full_context)
