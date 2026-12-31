@@ -302,6 +302,79 @@ pub fn load_tekken(path: str) -> TekkenTokenizer needs { BlCuda } fails { LoadEr
 
 // --- Exact Tiktoken byte_pair_merge over a byte piece [s..e) ---
 
+// Index unmerged byte boundaries in a doubly linked list. The rank tree
+// picks the smallest available merge, descending left on ties exactly as
+// the serial scan does. Only two surviving pairs change after a merge.
+priv const NO_PAIR: i32 = 2147483647
+
+priv fn pair_rank(tok: TekkenTokenizer, b: [u8], s: u64, next: Vec<u64>, i: u64) -> i32 {
+    let j = next[i]
+    if j == next.len() { return NO_PAIR }
+    let rank = ht_lookup(tok, b, s+i, s+next[j])
+    if rank < 0 { NO_PAIR } else { rank }
+}
+
+priv fn set_rank(mut tree: Vec<i32>, leaf: u64, rank: i32) {
+    let node = leaf
+    let value = rank
+    while tree[node] != value {
+        tree[node] = value
+        if node == 1 { break }
+        let peer = tree[node ^ 1]
+        if peer < value { value = peer }
+        node /= 2
+    }
+}
+
+priv fn merge_long_piece(tok: TekkenTokenizer, b: [u8], s: u64, e: u64, mut out: Vec<i64>) {
+    let n = e - s
+    let next: Vec<u64> = Vec.filled(n, 0)
+    let prev: Vec<u64> = Vec.filled(n, 0)
+    let leaves: u64 = 1
+    while leaves < n { leaves *= 2 }
+    let tree: Vec<i32> = Vec.filled(leaves*2, NO_PAIR)
+    for i in 0..n {
+        next[i] = i+1
+        if i > 0 { prev[i] = i-1 }
+        if i+1 < n {
+            let r = ht_lookup(tok, b, s+i, s+i+2)
+            if r >= 0 { tree[leaves+i] = r }
+        }
+    }
+    let parent = leaves - 1
+    while parent > 0 {
+        let a = tree[parent*2]
+        let other = tree[parent*2+1]
+        tree[parent] = if a < other { a } else { other }
+        parent -= 1
+    }
+    while tree[1] != NO_PAIR {
+        let node: u64 = 1
+        while node < leaves {
+            node *= 2
+            if tree[node] != tree[1] { node += 1 }
+        }
+        let left = node - leaves
+        let remove = next[left]
+        let end = next[remove]
+        next[left] = end
+        if end < n { prev[end] = left }
+        set_rank(mut tree, leaves+remove, NO_PAIR)
+        set_rank(mut tree, node, pair_rank(tok, b, s, next, left))
+        if left > 0 {
+            let j = prev[left]
+            set_rank(mut tree, leaves+j, pair_rank(tok, b, s, next, j))
+        }
+    }
+    let i: u64 = 0
+    while i < n {
+        let r = ht_lookup(tok, b, s+i, s+next[i])
+        assert r >= 0
+        out.push((TEKKEN_SPECIAL_OFFSET + r).to_i64())
+        i = next[i]
+    }
+}
+
 priv fn encode_piece_bpe(tok: TekkenTokenizer, b: [u8], s: u64, e: u64, mut out: Vec<i64>) {
     let n = e - s
     if n == 0 { return }
@@ -311,9 +384,8 @@ priv fn encode_piece_bpe(tok: TekkenTokenizer, b: [u8], s: u64, e: u64, mut out:
         out.push((TEKKEN_SPECIAL_OFFSET + whole).to_i64())
         return
     }
-    if n == 1 {
-        let r = ht_lookup(tok, b, s, e)
-        if r >= 0 { out.push((TEKKEN_SPECIAL_OFFSET + r).to_i64()) }
+    if n >= 32 {
+        merge_long_piece(tok, b, s, e, mut out)
         return
     }
 
@@ -341,13 +413,12 @@ priv fn encode_piece_bpe(tok: TekkenTokenizer, b: [u8], s: u64, e: u64, mut out:
         if best_idx < 0 { break }
         // Remove parts[best_idx + 1]
         let rm = (best_idx + 1).to_u64()
-        let next_parts: Vec<u64> = []
-        let j: u64 = 0
-        while j < parts.len() {
-            if j != rm { next_parts.push(parts[j]) }
+        let j = rm
+        while j + 1 < parts.len() {
+            parts[j] = parts[j+1]
             j += 1
         }
-        parts = move next_parts
+        parts.truncate(parts.len() - 1)
     }
 
     let m = parts.len() - 1
@@ -394,7 +465,14 @@ pub fn encode_plain_text(tok: TekkenTokenizer, text: str, mut out: Vec<i64>) {
             let rem = d_end - p
             let take = rem % 3
             if take == 0 { take = 3 }
-            p += take
+            // The remaining groups are all three bytes. Avoid rescanning
+            // the whole suffix for every group of a long numeric string.
+            while p < d_end {
+                encode_piece_bpe(tok, b, p, p+take, mut out)
+                p += take
+                take = 3
+            }
+            continue
         } else if (c == 32 && p + 1 < n && !is_ascii_ws(b[p + 1]) && !is_ascii_letter(b[p + 1]) && !is_ascii_digit(b[p + 1]))
                   || (!is_ascii_ws(c) && !is_ascii_letter(c) && !is_ascii_digit(c)) {
             if c == 32 { p += 1 }
