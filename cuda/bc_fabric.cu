@@ -872,19 +872,23 @@ int32_t bc_fabric_begin_shortcut(uint64_t slot, int32_t m, uint64_t stream_handl
     return cudaEventRecord(g_fab.stage_ready, g_fab.pending_stream) == cudaSuccess ? 0 : -1;
 }
 
-__global__ void bc_collect_shortcut(const uint8_t* arena, uint4* gate, uint4* latent, int m) {
+__global__ void bc_collect_shortcut(const uint8_t* arena, uint4* gate, uint4* latent, int m, bool rows) {
     int peer = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     const auto* src = reinterpret_cast<const uint4*>(arena + (size_t)peer * BC_SLOT_BYTES);
     if (i < m * BC_GATE_VECS) {
-        gate[(i / BC_GATE_VECS * 4 + peer) * BC_GATE_VECS + i % BC_GATE_VECS] = src[i];
+        int dst = rows ? peer * m * BC_GATE_VECS + i :
+                         (i / BC_GATE_VECS * 4 + peer) * BC_GATE_VECS + i % BC_GATE_VECS;
+        gate[dst] = src[i];
     } else if (i < m * (BC_GATE_VECS + BC_LATENT_VECS)) {
         int j = i - m * BC_GATE_VECS;
-        latent[(j / BC_LATENT_VECS * 4 + peer) * BC_LATENT_VECS + j % BC_LATENT_VECS] = src[i];
+        int dst = rows ? peer * m * BC_LATENT_VECS + j :
+                         (j / BC_LATENT_VECS * 4 + peer) * BC_LATENT_VECS + j % BC_LATENT_VECS;
+        latent[dst] = src[i];
     }
 }
 
-int32_t bc_fabric_finish_shortcut(uint64_t gate, uint64_t latent) {
+int32_t bc_fabric_finish_shortcut(uint64_t gate, uint64_t latent, int32_t rows) {
     if (!g_fab.pending_shortcut || g_fab.pending_buf < 0) return -1;
     const int slot = g_fab.pending_buf;
     const int m = (int)g_fab.pending_elems;
@@ -895,7 +899,7 @@ int32_t bc_fabric_finish_shortcut(uint64_t gate, uint64_t latent) {
     g_fab.pending_buf = -1;
     const auto* arena = g_fab.dev_arena + (size_t)slot * BC_ARENA_BYTES;
     dim3 grid((m * (BC_GATE_VECS + BC_LATENT_VECS) + 127) / 128, 4);
-    bc_collect_shortcut<<<grid, 128, 0, st>>>(arena, (uint4*)gate, (uint4*)latent, m);
+    bc_collect_shortcut<<<grid, 128, 0, st>>>(arena, (uint4*)gate, (uint4*)latent, m, rows != 0);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
@@ -970,10 +974,7 @@ static bool use_scatter(size_t bytes) {
     return bytes >= (1u << 20) && bytes % 64 == 0;
 }
 
-static int scatter_reduce(size_t bytes, int buf, cudaStream_t st, uint64_t dst_a,
-                          size_t bytes_a, uint64_t dst_b = 0) {
-    size_t q = bytes / BC_WORLD;
-    size_t base = buf * BC_ARENA_BYTES;
+static int scatter_inputs(size_t base, size_t q) {
     size_t me = base + g_fab.rank * BC_SLOT_BYTES;
     size_t next = base + g_fab.next_rank * BC_SLOT_BYTES;
     size_t prev = base + g_fab.prev_rank * BC_SLOT_BYTES;
@@ -986,6 +987,14 @@ static int scatter_reduce(size_t bytes, int buf, cudaStream_t st, uint64_t dst_a
         exchange4(prev + next_q, next + prev_q + q/2, q/2)) return -1;
     __sync_synchronize();
 
+    return 0;
+}
+
+static int scatter_reduce(size_t bytes, int buf, cudaStream_t st, uint64_t dst_a,
+                          size_t bytes_a, uint64_t dst_b = 0) {
+    size_t q = bytes / BC_WORLD;
+    size_t base = buf * BC_ARENA_BYTES;
+    if (scatter_inputs(base, q)) return -1;
     // Keep received reductions separate from all four input slots. A peer
     // can finish its own sum before this GPU has consumed its last input.
     size_t packed = base + BC_WORLD * BC_SLOT_BYTES;
@@ -1010,6 +1019,74 @@ static int scatter_reduce(size_t bytes, int buf, cudaStream_t st, uint64_t dst_a
     if (unpack(dst_a, 0, bytes_a)) return -1;
     if (bytes_a != bytes && unpack(dst_b, bytes_a, bytes - bytes_a)) return -1;
     return 0;
+}
+
+// With long prompts keep one contiguous quarter of the residual streams on
+// each rank. Reduce in exactly the original order. Only the normalized input
+// to the next TP projection needs to be gathered on every rank.
+constexpr int BC_H = 5632;
+constexpr int BC_LATENT = 1536;
+
+__global__ void bc_pack_quarters(const uint4* a, const uint4* b, uint4* out, int na, int nb) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int rank = blockIdx.y;
+    if (i < na + nb) out[rank * (na + nb) + i] = i < na ? a[rank * na + i] : b[rank * nb + i - na];
+}
+
+// Without a latent projection the local input is staged via begin_bf16 to
+// overlap communication with the routed experts. With a latent projection,
+// pair each quarter of the shared expert output with its own latent rows.
+int32_t bc_fabric_reduce_rows(uint64_t a, uint64_t b, int32_t m, uint64_t stream) {
+    if (!g_fab.initialized || g_fab.world != 4 || m <= 0 || m % 4 || !a ||
+        g_fab.pending_shortcut) return -1;
+    const size_t na = (size_t)m * BC_H / 4, nb = b ? (size_t)m * BC_LATENT / 4 : 0;
+    const size_t bytes = (na + nb) * sizeof(__nv_bfloat16);
+    if (4 * bytes > BC_SLOT_BYTES) return -1;
+    auto st = (cudaStream_t)stream;
+    auto* arena = g_fab.dev_arena;
+    size_t base;
+    if (b) {
+        if (g_fab.pending_buf >= 0) return -1;
+        base = (g_fab.call_idx++ & 1u) * BC_ARENA_BYTES;
+        auto* slot = arena + base + g_fab.rank * BC_SLOT_BYTES;
+        dim3 grid(((na + nb) / 8 + 255) / 256, 4);
+        bc_pack_quarters<<<grid, 256, 0, st>>>((const uint4*)a, (const uint4*)b, (uint4*)slot, na/8, nb/8);
+        if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) return -1;
+    } else {
+        if (g_fab.pending_buf < 0 || g_fab.pending_stream != st ||
+            g_fab.pending_dst != a || g_fab.pending_elems != (int64_t)na * 4) return -1;
+        base = (size_t)g_fab.pending_buf * BC_ARENA_BYTES;
+        g_fab.pending_buf = -1;
+        if (cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return -1;
+    }
+    if (scatter_inputs(base, bytes)) return -1;
+    auto* part = arena + base + g_fab.rank * bytes;
+    bc_sum4_2_bf16_kernel<<<(na + nb + 1023) / 1024, 256, 0, st>>>(
+        (__nv_bfloat16*)a, na, (__nv_bfloat16*)b, nb, na,
+        (const __nv_bfloat16*)(part + 0 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 1 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 2 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 3 * BC_SLOT_BYTES));
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// The fifth slot packs all four row ranges contiguously. It belongs to this
+// stream until the following two exchanges have been submitted.
+uint64_t bc_fabric_rows_slot(int32_t m) {
+    if (!g_fab.initialized || g_fab.world != 4 || g_fab.pending_buf >= 0 ||
+        m <= 0 || m % 4 || (size_t)m * BC_H * 2 > BC_SLOT_BYTES) return 0;
+    const size_t bytes = (size_t)m * BC_H * 2 / 4;
+    return (uint64_t)(g_fab.dev_arena + (g_fab.call_idx & 1u) * BC_ARENA_BYTES +
+                      4 * BC_SLOT_BYTES + g_fab.rank * bytes);
+}
+
+uint64_t bc_fabric_gather_rows(uint64_t slot, int32_t m, uint64_t stream) {
+    if (!slot || slot != bc_fabric_rows_slot(m)) return 0;
+    size_t base = (g_fab.call_idx++ & 1u) * BC_ARENA_BYTES + 4 * BC_SLOT_BYTES;
+    size_t bytes = (size_t)m * BC_H * 2 / 4;
+    if (cudaStreamSynchronize((cudaStream_t)stream) != cudaSuccess ||
+        fabric_allgather_slots(bytes, base, bytes)) return 0;
+    return (uint64_t)(g_fab.dev_arena + base);
 }
 
 static int32_t stage_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_handle) {

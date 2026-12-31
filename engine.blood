@@ -602,6 +602,22 @@ pub fn forward_step_greedy(
     forward_chunk(w, st, buf, plan, tokens, pos0, compute_all_logits, save_gdp_snap, true, [])
 }
 
+priv fn reduce_transition(update: u64, by_rows: bool, m: i32, stream: u64) needs { BlFabric } {
+    let elems = m.to_i64() * H.to_i64()
+    if by_rows {
+        assert BlFabric.begin_bf16(update, elems, stream) == 0
+        assert BlFabric.reduce_rows(update, 0, m, stream) == 0
+    } else { assert BlFabric.allreduce_bf16(update, elems, stream) == 0 }
+}
+
+priv fn gather_transition(slot: u64, dst: u64, m: i32, stream: u64) needs { BlFabric, BlCuda } {
+    let rows = BlFabric.gather_rows(slot, m, stream)
+    assert rows != 0
+    // Matrix tiles reread these inputs. Copy once from the mapped RDMA
+    // arena so those reads can use the GPU cache.
+    assert BlCuda.copy_d2d(dst, rows, (m * H).to_u64() * 2) == 0
+}
+
 pub fn forward_chunk(
     w: ModelWeights, st: KvState, buf: WorkBufs, plan: Vec<BlockSpec>,
     tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool,
@@ -633,24 +649,41 @@ pub fn forward_chunk(
     if plan[0].ffn_kind == FFN_MOE {
         assert BlCuda.wide_read_rmsnorm(buf.streams, initial.sc_read_logit, initial.sc_norm, NORM_EPS, m, H, buf.sc_in) == 0
     }
+    // Large, evenly divisible prefills keep a quarter of the three
+    // residual streams local. All attention, recurrence and expert work
+    // still sees the same ordered input on every rank.
+    // Keep the 1024-row reference workspace on replicated residuals
+    // so state-test compares the two complete execution paths.
+    let by_rows = tp == 4 && buf.max_m == PREFILL_CHUNK && m >= 256 && m % 4 == 0
+    let row_layout = if by_rows { 1i32 } else { 0i32 }
+    let local_m = if by_rows { m / 4 } else { m }
+    let local_off = if by_rows { (w.rank * local_m * H).to_u64() * 2 } else { 0u64 }
+    let streams = buf.streams + local_off * NUM_STREAMS.to_u64()
+    let sc_in = buf.sc_in + local_off
     for spec in plan {
         let blk = w.blocks[spec.block_idx.to_u64()]
 
         let partition = spec.ffn_kind == FFN_MOE && tp == 4
         if partition {
             // Both projections consume the shortcut from the preceding block.
-            // Keep the original column reduction order and split output rows.
+            // Keep the original dot order. Split tokens or output channels.
             let gates = MOE_EXPERTS / tp
             let latent = MOE_LATENT / tp
             let slot = BlFabric.shortcut_slot(m)
             assert slot != 0
-            let off = (w.rank * latent).to_u64()
-            let scale = if blk.down_proj_sc == 0 { 0u64 } else { blk.down_proj_sc + off * 4 }
-            let stride = if scale == 0 { 2u64 } else { 1u64 }
-            let gate_w = blk.gate_w + (w.rank * gates * H).to_u64() * 2
-            let down = blk.down_proj + off * H.to_u64() * stride
-            assert BlCuda.linear_f32(buf.sc_in, gate_w, 0, slot, m, gates, H) == 0
-            assert BlCuda.linear(buf.sc_in, down, scale, slot + (m * gates).to_u64() * 4, m, latent, H) == 0
+            if by_rows {
+                assert BlCuda.linear_f32(sc_in, blk.gate_w, 0, slot, local_m, MOE_EXPERTS, H) == 0
+                assert BlCuda.linear(sc_in, blk.down_proj, blk.down_proj_sc, slot + (m * gates).to_u64() * 4,
+                                     local_m, MOE_LATENT, H) == 0
+            } else {
+                let off = (w.rank * latent).to_u64()
+                let scale = if blk.down_proj_sc == 0 { 0u64 } else { blk.down_proj_sc + off * 4 }
+                let stride = if scale == 0 { 2u64 } else { 1u64 }
+                let gate_w = blk.gate_w + (w.rank * gates * H).to_u64() * 2
+                let down = blk.down_proj + off * H.to_u64() * stride
+                assert BlCuda.linear_f32(buf.sc_in, gate_w, 0, slot, m, gates, H) == 0
+                assert BlCuda.linear(buf.sc_in, down, scale, slot + (m * gates).to_u64() * 4, m, latent, H) == 0
+            }
             assert BlFabric.begin_shortcut(slot, m, stream) == 0
         }
         if spec.is_gdp {
@@ -730,7 +763,7 @@ pub fn forward_chunk(
                                            count, pos0 + first, 136, IDX_TOPK,
                                            buf.logits, (if m <= VERIFY_MAX { m.to_u64() } else { 0u64 }) * (VOCAB / tp).to_u64() * 4) == 0
             }
-            if partition { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in) == 0 }
+            if partition { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in, row_layout) == 0 }
             if split { assert BlFabric.gather_indices(buf.topk_idx, buf.valid_cnt, m, IDX_TOPK, pos0, stream) == 0 }
             let hint = if pos0 + m < IDX_TOPK { pos0 + m } else { IDX_TOPK }
             assert BlCuda.sparse_mqa_fp8_target(buf.dsa_qkv, st.dsa_kv[di], buf.topk_idx, buf.valid_cnt,
@@ -742,7 +775,7 @@ pub fn forward_chunk(
             // Only the routed experts consume the pre-mixer streams. Queue them
             // after staging the local attention result, then exchange that result
             // while the GPU is running the router and both expert projections.
-            if partition && spec.is_gdp { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in) == 0 }
+            if partition && spec.is_gdp { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in, row_layout) == 0 }
             assert BlFabric.begin_bf16(buf.update, m.to_i64() * H.to_i64(), stream) == 0
             if partition {
                 assert BlCuda.select_experts(buf.router_lg, blk.router_bias, buf.exp_ids, buf.exp_wts,
@@ -755,40 +788,46 @@ pub fn forward_chunk(
             assert BlCuda.moe_mxfp4_forward(buf.lat_in, buf.exp_ids, buf.exp_wts,
                 blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, buf.lat_out,
                 m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
-            assert BlFabric.finish_bf16() == 0
+            if by_rows { assert BlFabric.reduce_rows(buf.update, 0, m, stream) == 0 }
+            else { assert BlFabric.finish_bf16() == 0 }
         } else {
-            assert BlFabric.allreduce_bf16(buf.update, m.to_i64() * H.to_i64(), stream) == 0
+            reduce_transition(buf.update, by_rows, m, stream)
         }
 
         // On decode, hide two small exchanges behind independent compute.
-        // Larger prefill batches use one fused reduce-scatter + all-gather.
-        let overlap = partition && m <= 256
+        // Use the row partition above when large enough, otherwise fuse both reductions.
+        let overlap = partition && !by_rows && m <= 256
         if overlap {
             assert BlFabric.begin_bf16(buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0
         }
         // The shared expert consumes the post-attention read. Routed
         // experts have already consumed the *pre*-attention shortcut.
         if spec.ffn_kind != FFN_NONE {
-            assert BlCuda.wide_transition(buf.streams, buf.update, 0, blk.attn_write_logit, blk.attn_ret_logit,
-                MAX_FORGET, blk.ffn_read_logit, blk.ffn_norm, buf.x_in, 0, 0, 0, NORM_EPS, m, H) == 0
+            let dst = if by_rows { BlFabric.rows_slot(m) } else { buf.x_in }
+            assert dst != 0
+            assert BlCuda.wide_transition(streams, buf.update, 0, blk.attn_write_logit, blk.attn_ret_logit,
+                MAX_FORGET, blk.ffn_read_logit, blk.ffn_norm, dst, 0, 0, 0, NORM_EPS, local_m, H) == 0
+            if by_rows { gather_transition(dst, buf.x_in, m, stream) }
         }
         if spec.ffn_kind == FFN_DENSE {
             assert BlCuda.linear_clamped_relu2(buf.x_in, blk.dense_w1, blk.dense_w1_sc, buf.dense_h, m, dense_i_l, H, CLAMP_SCALE) == 0
             assert BlCuda.linear(buf.dense_h, blk.dense_w2, blk.dense_w2_sc, buf.update, m, H, dense_i_l) == 0
-            assert BlFabric.allreduce_bf16(buf.update, m.to_i64() * H.to_i64(), stream) == 0
+            reduce_transition(buf.update, by_rows, m, stream)
         } else if spec.ffn_kind == FFN_MOE {
             assert BlCuda.linear_clamped_relu2(buf.x_in, blk.sh_w1, blk.sh_w1_sc, buf.sh_h, m, moe_i_l, H, CLAMP_SCALE) == 0
             assert BlCuda.linear(buf.sh_h, blk.sh_w2, blk.sh_w2_sc, buf.shared_out, m, H, moe_i_l) == 0
 
-            if overlap {
+            if by_rows {
+                assert BlFabric.reduce_rows(buf.shared_out, buf.lat_out, m, stream) == 0
+            } else if overlap {
                 assert BlFabric.finish_bf16() == 0
                 assert BlFabric.begin_bf16(buf.shared_out, m.to_i64() * H.to_i64(), stream) == 0
             } else {
                 assert BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),
                                                 buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0
             }
-            assert BlCuda.rmsnorm(buf.lat_out, 0, blk.latent_norm, NORM_EPS, m, MOE_LATENT, buf.lat_in) == 0
-            assert BlCuda.linear(buf.lat_in, blk.up_proj, blk.up_proj_sc, buf.update, m, H, MOE_LATENT) == 0
+            assert BlCuda.rmsnorm(buf.lat_out, 0, blk.latent_norm, NORM_EPS, local_m, MOE_LATENT, buf.lat_in) == 0
+            assert BlCuda.linear(buf.lat_in, blk.up_proj, blk.up_proj_sc, buf.update, local_m, H, MOE_LATENT) == 0
             if overlap { assert BlFabric.finish_bf16() == 0 }
         }
 
@@ -796,15 +835,20 @@ pub fn forward_chunk(
         let ret = if spec.ffn_kind == FFN_NONE { blk.attn_ret_logit } else { blk.ffn_ret_logit }
         let extra: u64 = if spec.ffn_kind == FFN_MOE { buf.shared_out } else { 0 }
         let next = (spec.block_idx + 1).to_u64()
-        if next < plan.len() {
+        let last = next == plan.len()
+        let target = if last { buf.final_h } else { buf.x_in }
+        let dst = if by_rows { BlFabric.rows_slot(m) } else { target }
+        assert dst != 0
+        if !last {
             let n = w.blocks[next]
-            let shortcut: u64 = if plan[next].ffn_kind == FFN_MOE { buf.sc_in } else { 0 }
-            assert BlCuda.wide_transition(buf.streams, buf.update, extra, write, ret, MAX_FORGET,
-                n.attn_read_logit, n.attn_norm, buf.x_in, n.sc_read_logit, n.sc_norm, shortcut, NORM_EPS, m, H) == 0
+            let shortcut: u64 = if plan[next].ffn_kind == FFN_MOE { sc_in } else { 0 }
+            assert BlCuda.wide_transition(streams, buf.update, extra, write, ret, MAX_FORGET,
+                n.attn_read_logit, n.attn_norm, dst, n.sc_read_logit, n.sc_norm, shortcut, NORM_EPS, local_m, H) == 0
         } else {
-            assert BlCuda.wide_transition(buf.streams, buf.update, extra, write, ret, MAX_FORGET,
-                w.wide_readout_logit, w.final_norm, buf.final_h, 0, 0, 0, NORM_EPS, m, H) == 0
+            assert BlCuda.wide_transition(streams, buf.update, extra, write, ret, MAX_FORGET,
+                w.wide_readout_logit, w.final_norm, dst, 0, 0, 0, NORM_EPS, local_m, H) == 0
         }
+        if by_rows { gather_transition(dst, target, m, stream) }
     }
 
     for cut in cuts {

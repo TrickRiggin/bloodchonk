@@ -50,11 +50,12 @@ def run(rank, master, port):
         "sync": [], "fabric_barrier": [],
         "fabric_gather_indices": [u, u, i, i, i, u],
         "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
-        "fabric_finish_shortcut": [u, u],
+        "fabric_finish_shortcut": [u, u, i], "fabric_reduce_rows": [u, u, i, u],
+        "fabric_rows_slot": [i], "fabric_gather_rows": [u, i, u],
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
-        fn.restype = u if name in ("alloc", "stream_handle", "fabric_shortcut_slot") else i
+        fn.restype = u if name in ("alloc", "stream_handle", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_gather_rows") else i
 
     def ok(fn, *args):
         rc = fn(*args)
@@ -122,7 +123,7 @@ def run(rank, master, port):
             ok(lib.bc_free, ptr)
     # Every quarter has different bytes. Verify the two output strides
     # and all row boundaries, including rapid reuse of both exchange slots.
-    for m in widths:
+    for m, by_rows in [(m, 0) for m in widths] + [(m, 1) for m in (4, 252, 512, 2052, 4096)]:
         rows = []
         inputs = []
         dest = []
@@ -130,7 +131,10 @@ def run(rank, master, port):
             pattern_bytes = random.Random(811 + seed).randbytes(4093)
             whole = repeat(pattern_bytes, m * 4 * n // 2)
             rows.append(whole)
-            inputs.append(b"".join(whole[t:t+n] for t in range(rank*n, len(whole), 4*n)))
+            if by_rows:
+                inputs.append(whole[rank*m*n:(rank+1)*m*n])
+            else:
+                inputs.append(b"".join(whole[t:t+n] for t in range(rank*n, len(whole), 4*n)))
             ptr = lib.bc_alloc(len(whole))
             if not ptr:
                 raise MemoryError(m)
@@ -140,18 +144,56 @@ def run(rank, master, port):
         assert slot
         ok(lib.bc_upload_u8, slot, raw, len(raw))
         ok(lib.bc_fabric_begin_shortcut, slot, m, st)
-        ok(lib.bc_fabric_finish_shortcut, *dest)
+        ok(lib.bc_fabric_finish_shortcut, *dest, by_rows)
         for ptr, whole in zip(dest, rows):
             out = C.create_string_buffer(len(whole))
             ok(lib.bc_download_u8, out, ptr, len(whole))
             if out.raw != whole:
                 errors.append(("shortcut", m))
             ok(lib.bc_free, ptr)
+    # Keep only this rank's rows. Read back the quarter immediately, then
+    # reassemble it directly in the fifth slot and verify every byte.
+    data = [pattern(442+k, rank) for k in range(2)]
+    row_cases = [(m, pair) for m in (4, 12, 252, 512, 516, 776, 1024, 2048, 2052, 4096)
+                 for pair in (False, True)]
+    assert not lib.bc_fabric_rows_slot(513)
+    for m, pair in row_cases:
+        ptrs = []
+        gold = []
+        for k, cols in enumerate((5632, 1536) if pair else (5632,)):
+            n = m * cols
+            ptr = lib.bc_alloc(n*2)
+            if not ptr:
+                raise MemoryError(n)
+            ptrs.append(ptr)
+            gold.append(repeat(data[k][1], n))
+            ok(lib.bc_upload_u8, ptr, repeat(data[k][0], n), n*2)
+        if not pair:
+            ok(lib.bc_fabric_begin_bf16, ptrs[0], m*5632, st)
+        ok(lib.bc_fabric_reduce_rows, ptrs[0], ptrs[1] if pair else 0, m, st)
+        ok(lib.bc_sync)
+        for k, ptr in enumerate(ptrs):
+            chunk = len(gold[k])//4
+            out = C.create_string_buffer(chunk)
+            ok(lib.bc_download_u8, out, ptr, chunk)
+            if out.raw != gold[k][rank*chunk:(rank+1)*chunk]:
+                errors.append(("reduced rows", m, pair, k))
+            ok(lib.bc_free, ptr)
+        chunk = len(gold[0])//4
+        slot = lib.bc_fabric_rows_slot(m)
+        assert slot
+        ok(lib.bc_upload_u8, slot, gold[0][rank*chunk:(rank+1)*chunk], chunk)
+        combined = lib.bc_fabric_gather_rows(slot, m, st)
+        assert combined and combined + rank*chunk == slot
+        out = C.create_string_buffer(chunk*4)
+        ok(lib.bc_download_u8, out, combined, chunk*4)
+        if out.raw != gold[0]:
+            errors.append(("gather rows", m, pair))
     ok(lib.bc_fabric_barrier)
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions and {len(widths)} index and shortcut exchanges")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(widths)} index, {len(widths)+5} shortcut and {len(row_cases)} residual row exchanges")
 
 
 if __name__ == "__main__":
