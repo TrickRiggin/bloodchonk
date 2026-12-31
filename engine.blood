@@ -322,9 +322,8 @@ pub struct PrefixCache {
     pub max_ckpts: i32
     pub conv_bytes_layer: u64
     pub ssm_bytes_layer: u64
-    pub ckpt_conv: u64
-    pub ckpt_ssm: u64
-    pub ckpt_last_h: u64
+    // One contiguous [convolution, recurrent state, hidden row] per slot.
+    pub checkpoints: u64
     pub ckpt_pos: Vec<i32>
     pub ckpt_slot: Vec<i32>
     pub seed_by_slot: Vec<i32>
@@ -346,17 +345,14 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
     let mcu = max_ckpts.to_u64()
     // One extra slot per history for the optional invisible [THINK] marker.
     let slots = mcu + 1
-    let c_pool = if max_ckpts > 0 { alloc_device(slots * N_GDP.to_u64() * conv_b) } else { 0u64 }
-    let s_pool = if max_ckpts > 0 { alloc_device(slots * N_GDP.to_u64() * ssm_b) } else { 0u64 }
-    let h_pool = if max_ckpts > 0 { alloc_device(slots * H.to_u64() * 2) } else { 0u64 }
+    let bytes = (conv_b + ssm_b) * N_GDP.to_u64() + H.to_u64() * 2
+    let storage = if max_ckpts > 0 { alloc_device(slots * bytes) } else { 0u64 }
     PrefixCache {
         tp_size: tp_size,
         max_ckpts: max_ckpts,
         conv_bytes_layer: conv_b,
         ssm_bytes_layer: ssm_b,
-        ckpt_conv: c_pool,
-        ckpt_ssm: s_pool,
-        ckpt_last_h: h_pool,
+        checkpoints: storage,
         ckpt_pos: [],
         ckpt_slot: [],
         seed_by_slot: Vec.filled(mcu, -1),
@@ -369,9 +365,7 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
 }
 
 pub fn free_prefix_cache(c: PrefixCache) needs { BlCuda } {
-    if c.ckpt_conv != 0 { assert BlCuda.free(c.ckpt_conv) == 0 }
-    if c.ckpt_ssm != 0 { assert BlCuda.free(c.ckpt_ssm) == 0 }
-    if c.ckpt_last_h != 0 { assert BlCuda.free(c.ckpt_last_h) == 0 }
+    if c.checkpoints != 0 { assert BlCuda.free(c.checkpoints) == 0 }
 }
 
 pub fn prefix_cache_clear(mut c: PrefixCache) {
@@ -392,6 +386,20 @@ pub struct PrefixCut {
     pub conv: u64
     pub ssm: u64
     pub hidden: u64
+}
+
+pub fn checkpoint_bytes(c: PrefixCache) -> u64 {
+    (c.conv_bytes_layer + c.ssm_bytes_layer) * N_GDP.to_u64() + H.to_u64() * 2
+}
+
+// The last physical slot is always the marker. A loan can change the
+// logical count but never moves a checkpoint or changes its stride.
+pub fn checkpoint_at(c: PrefixCache, slot: u64, end_row: i32) -> PrefixCut {
+    assert c.checkpoints != 0 && (slot < c.max_ckpts.to_u64() || slot == c.seed_by_slot.len())
+    let conv = c.checkpoints + slot * checkpoint_bytes(c)
+    let ssm = conv + c.conv_bytes_layer * N_GDP.to_u64()
+    let hidden = ssm + c.ssm_bytes_layer * N_GDP.to_u64()
+    PrefixCut { end_row: end_row, conv: conv, ssm: ssm, hidden: hidden }
 }
 
 priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
@@ -418,6 +426,13 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
         // Thin out the closest interior pair first. The exact system
         // and last-user boundaries are more valuable than stride samples
         // when a long document exceeds the checkpoint pool.
+        // Keep room for the closely spaced end edits and turn markers.
+        // When lending slots, scale both recent tiers together. Otherwise
+        // they crowd out nearly every sample in the older document.
+        let spare = c.max_ckpts - PREFILL_BASE / PREFIX_STRIDE
+        let window = (spare / 4) * PREFIX_STRIDE
+        let recent = if window >= PREFILL_BASE { PREFILL_BASE }
+                     else if window < 128 { 128i32 } else { window }
         let best_ev: u64 = 1
         let best_gap: i32 = 0
         let best_class = 0i32
@@ -429,8 +444,8 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
             let age = pos - at
             let priority = if at == c.system_end || at == c.user_start { 4i32 }
                            else if age <= 128 { 3i32 }
-                           else if age < PREFILL_BASE + PREFIX_STRIDE { 2i32 }
-                           else if age < 4096 + 256 && at % 256 == 0 { 1i32 }
+                           else if age < recent + PREFIX_STRIDE { 2i32 }
+                           else if age < 4 * recent + 256 && at % 256 == 0 { 1i32 }
                            else { 0i32 }
             let gap = c.ckpt_pos[j + 1] - c.ckpt_pos[j - 1]
             if j == 1 || priority < best_class || (priority == best_class && gap < best_gap) {
@@ -502,12 +517,7 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, user_end: i
         let pos = c.ckpt_pos[j]
         if pos > pos0 {
             let su = c.ckpt_slot[j].to_u64()
-            cuts.push(PrefixCut {
-                end_row: pos - pos0,
-                conv: c.ckpt_conv + su * N_GDP.to_u64() * c.conv_bytes_layer,
-                ssm: c.ckpt_ssm + su * N_GDP.to_u64() * c.ssm_bytes_layer,
-                hidden: c.ckpt_last_h + su * H.to_u64() * 2,
-            })
+            cuts.push(checkpoint_at(c, su, pos - pos0))
         }
     }
     cuts
@@ -524,13 +534,12 @@ pub fn prefix_cache_save(mut c: PrefixCache, st: KvState, d_last_h: u64, pos: i3
     let ng = N_GDP.to_u64()
     let cb = c.conv_bytes_layer
     let sb = c.ssm_bytes_layer
-    let c_base = c.ckpt_conv + su * ng * cb
-    let s_base = c.ckpt_ssm  + su * ng * sb
-    assert BlCuda.copy_d2d(c_base, st.gdp_conv[0], ng * cb) == 0
-    assert BlCuda.copy_d2d(s_base, st.gdp_ssm[0], ng * sb) == 0
+    let saved = checkpoint_at(c, su, 0)
+    assert BlCuda.copy_d2d(saved.conv, st.gdp_conv[0], ng * cb) == 0
+    assert BlCuda.copy_d2d(saved.ssm, st.gdp_ssm[0], ng * sb) == 0
     if d_last_h != 0 {
         let hb = H.to_u64() * 2
-        assert BlCuda.copy_d2d(c.ckpt_last_h + su * hb, d_last_h, hb) == 0
+        assert BlCuda.copy_d2d(saved.hidden, d_last_h, hb) == 0
     }
 }
 
@@ -563,13 +572,11 @@ priv fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     let j: u64 = 0
     while banks[src].ckpt_pos[j] < hit { j += 1 }
     let slot = banks[src].ckpt_slot[j].to_u64()
-    let cb = banks[src].conv_bytes_layer * N_GDP.to_u64()
-    let sb = banks[src].ssm_bytes_layer * N_GDP.to_u64()
-    let hb = H.to_u64() * 2
     let seed = banks[src].seed_by_slot[slot]
-    assert BlCuda.copy_d2d(banks[dst].ckpt_conv, banks[src].ckpt_conv + slot * cb, cb) == 0
-    assert BlCuda.copy_d2d(banks[dst].ckpt_ssm, banks[src].ckpt_ssm + slot * sb, sb) == 0
-    assert BlCuda.copy_d2d(banks[dst].ckpt_last_h, banks[src].ckpt_last_h + slot * hb, hb) == 0
+    let bytes = checkpoint_bytes(banks[src])
+    assert checkpoint_bytes(banks[dst]) == bytes
+    let saved = checkpoint_at(banks[src], slot, 0)
+    assert BlCuda.copy_d2d(banks[dst].checkpoints, saved.conv, bytes) == 0
     let work = states.len() - 1
     let original = banks[src].tokens.len()
     let limit = states[work].max_ctx
@@ -687,8 +694,10 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
             hit = cp
         }
     }
+    pool.cycling = false
     // Promote the longest compact hit. Keep the rewind workspace intact.
     if overflow_match(pool, prompt, hit) is .Some(index) {
+        pool.distance = 0
         let dst = 0u64
         for i in 1..histories {
             if banks[i].last_use < banks[dst].last_use { dst = i }
@@ -699,8 +708,24 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         assert restored > hit
         prior = edit_guesses(banks[dst], restored, prompt)
         banks[dst].last_use = seq
+        reclaim_slots(mut pool, mut banks[dst], dst)
         return dst
     }
+    if hit == 0 {
+        note_miss(mut pool, prompt, seq, histories)
+        // A repeated scan is about to discard the next conversation.
+        // Recycle the previous cold miss, which is farthest from reuse.
+        if pool.cycling {
+            for i in 0..histories {
+                if banks[i].last_use == seq - 1 {
+                    let n = banks[i].tokens.len()
+                    if n == 0 { continue }
+                    let bytes = reserved_size(packed_size(banks[i], states[i], n))
+                    if bytes <= pool.capacity && bytes > pool.capacity - pool.used { best = i }
+                }
+            }
+        }
+    } else { pool.distance = 0 }
     prior = edit_guesses(banks[best], hit, prompt)
     let shorter = hit > 0 && hit.to_u64() < banks[best].tokens.len()
     if shorter && hit.to_u64() == prompt.len() {
@@ -716,20 +741,27 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         for i in 0..histories {
             if i != best && banks[i].last_use < banks[dst].last_use { dst = i }
         }
-        overflow_save(mut pool, banks[dst], states[dst])
+        overflow_save(mut pool, mut banks[dst], states[dst], true)
+        // A new long branch can live exclusively in a borrowed window
+        // until park_state runs. Reclaim the destination's free slots
+        // before placing that window, never between the fork and the park.
+        reclaim_slots(mut pool, mut banks[dst], dst)
         fork_prefix(mut banks, states, best, dst, hit, prompt, mut pool)
         // Reusing an ancestor is a cache access too. Retain it across
         // sibling edits, including the checkpoints before their fork.
         banks[best].last_use = seq
         best = dst
-    } else if hit == 0 || shorter {
-        overflow_save(mut pool, banks[best], states[best])
+    } else {
+        if hit == 0 || shorter {
+            overflow_save(mut pool, mut banks[best], states[best], hit == 0)
+        }
         // On a miss, avoid gathering the evicted rows solely to discard
         // them at prefill. Keep the warm workspace for other histories.
         if hit == 0 {
             prefix_cache_clear(mut banks[best])
             forget_window(mut pool, best)
         }
+        reclaim_slots(mut pool, mut banks[best], best)
     }
     banks[best].last_use = seq
     best
@@ -773,14 +805,13 @@ pub fn prefix_cache_restore(
     let ng = N_GDP.to_u64()
     let cb = c.conv_bytes_layer
     let sb = c.ssm_bytes_layer
-    let c_base = c.ckpt_conv + su * ng * cb
-    let s_base = c.ckpt_ssm  + su * ng * sb
+    let saved = checkpoint_at(c, su, 0)
     cached_seed = c.seed_by_slot[su]
-    assert BlCuda.copy_d2d(st.gdp_conv[0], c_base, ng * cb) == 0
-    assert BlCuda.copy_d2d(st.gdp_ssm[0], s_base, ng * sb) == 0
+    assert BlCuda.copy_d2d(st.gdp_conv[0], saved.conv, ng * cb) == 0
+    assert BlCuda.copy_d2d(st.gdp_ssm[0], saved.ssm, ng * sb) == 0
     if d_prev_last_h != 0 {
         let hb = H.to_u64() * 2
-        assert BlCuda.copy_d2d(d_prev_last_h, c.ckpt_last_h + su * hb, hb) == 0
+        assert BlCuda.copy_d2d(d_prev_last_h, saved.hidden, hb) == 0
     }
     best_pos
 }
@@ -791,22 +822,22 @@ pub fn prefix_cache_restore(
 // slot before it can overwrite the associated KV rows.
 pub fn marker_state(mut c: PrefixCache, st: KvState, anchor: u64, restore: bool) needs { BlCuda } {
     if c.max_ckpts == 0 { return }
-    let slot = c.max_ckpts.to_u64()
+    // Borrowed edit slots never include the marker. Its address
+    // remains stable even as the bank recovers free checkpoints.
+    let slot = c.seed_by_slot.len()
     let cb = c.conv_bytes_layer * N_GDP.to_u64()
     let sb = c.ssm_bytes_layer * N_GDP.to_u64()
     let hb = H.to_u64() * 2
-    let conv = c.ckpt_conv + slot * cb
-    let ssm = c.ckpt_ssm + slot * sb
-    let h = c.ckpt_last_h + slot * hb
+    let saved = checkpoint_at(c, slot, 0)
     if restore {
         assert c.has_marker
-        assert BlCuda.copy_d2d(st.gdp_conv[0], conv, cb) == 0
-        assert BlCuda.copy_d2d(st.gdp_ssm[0], ssm, sb) == 0
-        assert BlCuda.copy_d2d(anchor, h, hb) == 0
+        assert BlCuda.copy_d2d(st.gdp_conv[0], saved.conv, cb) == 0
+        assert BlCuda.copy_d2d(st.gdp_ssm[0], saved.ssm, sb) == 0
+        assert BlCuda.copy_d2d(anchor, saved.hidden, hb) == 0
     } else {
-        assert BlCuda.copy_d2d(conv, st.gdp_conv[0], cb) == 0
-        assert BlCuda.copy_d2d(ssm, st.gdp_ssm[0], sb) == 0
-        assert BlCuda.copy_d2d(h, anchor, hb) == 0
+        assert BlCuda.copy_d2d(saved.conv, st.gdp_conv[0], cb) == 0
+        assert BlCuda.copy_d2d(saved.ssm, st.gdp_ssm[0], sb) == 0
+        assert BlCuda.copy_d2d(saved.hidden, anchor, hb) == 0
         c.has_marker = true
     }
 }

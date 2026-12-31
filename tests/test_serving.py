@@ -114,8 +114,9 @@ def exercise(url, context, histories, full_context, overflow_mib=0):
         return choice
 
     def flush(group):
+        sequence = time.time_ns()
         for n in range(turnover_count(histories, overflow_mib)):
-            chat(f"fill-{group}-{n}", [user(f"{n} {group} " + "empty " * 9)], count=1)
+            chat(f"fill-{group}-{n}", [user(f"{n} {group} {sequence}")], count=1)
 
     flush("first")
     original = [user(" north" * 1021)]
@@ -162,9 +163,9 @@ def exercise(url, context, histories, full_context, overflow_mib=0):
     assert first["prompt_tokens_details"]["cached_tokens"] == first["prompt_tokens"]
     chat("lru-replace", pool[-1], 0, count=1)
     chat("lru-survives", pool[0], first["prompt_tokens"], count=1)
-    # One short prompt fits in 15 MiB, with or without the MTP cache.
+    # Even a small enabled pool can borrow space for this short prompt.
     # Re-reading an evicted chat should restore its terminal state when possible.
-    victim = first["prompt_tokens"] if overflow_mib >= 15 else 0
+    victim = first["prompt_tokens"] if overflow_mib else 0
     chat("lru-evicted", pool[1], victim, count=1)
 
     # A request ending at a previous turn must preserve every extended
@@ -216,7 +217,7 @@ def exercise(url, context, histories, full_context, overflow_mib=0):
         for full, final in zip(branches, choices):
             assert chat("at-limit-retry", full, context, context, count=16) == final
 
-        # Trigger a circular overwrite with the largest possible prompt.
+        # Promote the largest possible prompt twice after packing it.
         # One record needs the terminal TP4 checkpoint, 12 attention layers
         # and (when enabled) the shifted draft rows. At 128K this exercises
         # two consecutive restores of >1 GiB from four packed quarters.

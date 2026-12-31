@@ -30,13 +30,51 @@ The sizes below apply to one Spark in a four-way run. Memory for weights, commun
 | Compact record for N tokens, draft disabled | 14,808,064 + 1,980 × N |
 | Optional second checkpoint | 14,808,064 |
 
-Each record rounds up to the next MiB. A 6,840-token document with speculation uses 43 MiB with both checkpoints or 29 MiB with one. A 4,096 MiB pool can therefore hold 95 with both, or up to 141 with one, in addition to the active histories. The actual count depends on their lengths and available checkpoints. If even a single checkpoint plus the attention rows exceeds the pool, that prompt is dropped on eviction.
-
-On promotion the allocator returns the winning record’s space to the free list and joins adjacent gaps. It can split a record across several gaps. The idle prefill workspace protects the promoted bytes during this exchange. After reclaiming optional checkpoints, the allocator evicts the least recently used whole record only if the combined free space is still insufficient.
+Each allocation rounds up to the next **512 KiB**. With drafting enabled, a 6,840-token prompt needs 42.5 MiB with both checkpoints or 28.5 MiB with one. A 4,096 MiB pool by itself fits 96 or 143 such records, in addition to the active histories. Real lengths and checkpoint choices vary.
 
 ## Keeping more conversations under pressure
 
-A full compact record can hold two checkpoints. One is at the end, the other usually just before the last question. The allocator now releases optional end checkpoints in order of last use before evicting an entire conversation. If needed, it also saves the incoming prompt with just the earlier checkpoint. If the history or the entire pool is too small for two checkpoints, or there is no usable earlier point, it keeps the end. Restoring a shortened record rereads the missing tail even on a retry. The server compares the full prompt IDs before reusing retry guesses, then the target verifies them.
+A positive compact budget lets the pool grow inside the memory already allocated to the active histories. A zero budget disables both compact storage and these loans. The server does not reserve additional GPU memory for a loan.
+
+- Each history has 96 edit checkpoints and a separate slot for the opening marker. Each checkpoint stores its convolution state, recurrent state and hidden row together. An outgoing history can lend up to 64 high slots, or **903.8125 MiB**. Eight histories can supply 7,230.5 MiB on top of the configured budget. Each keeps at least 32 edit slots. The marker and the rewind workspace stay private.
+- The allocator first releases optional end checkpoints. If it would still lose a chat, it stages the departing state in idle prefill memory before reusing its slots. Records can span multiple free gaps. Old records lose space in order of last use when even the combined space cannot hold them. A record too large for the pool and the outgoing history's available slots cannot be saved.
+- Promotion protects the incoming bytes in scratch while exchanging histories. Adjacent free runs merge. When an active history is used again, it recovers whole free slots next to its retained checkpoints. It can therefore sample edits more densely again. The log reports the selected history's occupied and available slots in `checkpoints`, the bytes reserved for older chats in `compact_bytes` and total space on loan in `lent_bytes`.
+- Two consecutive misses at the same distance beyond capacity suggest a repeating scan. When keeping the missed item would displace another complete record, the server can recycle the most recent cold history and skip that save. A rolling signature and length from recently dropped prompts inform *placement only*. Every cache hit still compares actual token IDs and restores a compatible checkpoint.
+
+### The cost of a deep edit
+
+The tradeoff is fewer places to restart when a long document changes. With 32 slots, keeping the usual number of checkpoints near the end crowded out almost all older positions. The server now scales that recent region with the available slots while still prioritizing real turn boundaries.
+
+On a fresh server with eight histories and a **1 MiB** pool, we edited an 8,192-token prompt at 13 positions from 130 through 8,188. We then filled the cache with 512 distinct short prompts, edited a new document, and repeated the original edits. The table counts **unchanged** tokens reread in aggregate across the 13 edits. It excludes the initial open, the changed word and everything after it.
+
+| Test | No loans | Fixed recent region, earlier layout | Current layout |
+| --- | ---: | ---: | ---: |
+| Before filling the cache | 459 | 459 | 459 |
+| New document under pressure | 459 | 10,187 | 2,507 |
+| Original document under pressure | 459 | 10,187 | 1,675 |
+
+All 554 requests matched the reference run, including the 512 short inserts. A large pool with room to spare can preserve more edit positions. For a single long document with frequent edits far from the end, disabling compact storage is another option.
+
+### Sixteen conversations in too little space
+
+These measurements used eight active histories, 180 MiB per Spark, the same prompt order and identical response checks. Each stage has 16 requests. The first configuration used least-recently-used replacement after trimming end checkpoints. The second detected scans but could not lend slots. The third includes lending. Times are median milliseconds from request to first nonempty text, including reasoning, and to the first visible answer, after reasoning.
+
+| Visit | Old hits | Scan detection only | With loans | First text before → after | First answer before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open | 0 | 0 | 0 | 2,136.05 → 2,080.23 | 3,016.30 → 2,944.61 |
+| Follow-up | 0 | 13 | 16 | 2,145.68 → 132.37 | 2,973.54 → 943.31 |
+| Edited question | 0 | 13 | 16 | 2,150.16 → 114.13 | 2,903.36 → 843.22 |
+| Exact retry | 0 | 13 | 16 | 2,151.21 → 114.70 | 2,905.57 → 310.90 |
+
+All 64 streams in each run matched an independent set of reference replies. The full hit count means each return reused a checkpoint. Some reread the short tail after the last question boundary. The client still verifies the pickup code on every request.
+
+**Regression checks.** The state test fills the free slots, overwrites unused bytes, restores every compact record and recovers every slot. A separate test puts a long edited branch in a newly freed window. The server must reclaim the destination's free checkpoints *before* copying the branch. Doing it afterward can discard the only copy before the prompt is parked. The test compares the edited branch with a clean run on all four ranks.
+
+### Earlier 240 MiB experiment
+
+Before checkpoint loans and the smaller allocation unit, we measured the effect of trimming complete records alone. The following results describe that earlier layout.
+
+A full compact record can hold two checkpoints. One is at the end, the other usually just before the last question. The allocator released optional end checkpoints in order of last use before evicting an entire conversation. If needed, it also saves the incoming prompt with just the earlier checkpoint. If the history or the entire pool is too small for two checkpoints, or there is no usable earlier point, it keeps the end. Restoring a shortened record rereads the missing tail even on a retry. The server compares the full prompt IDs before reusing retry guesses, then the target verifies them.
 
 We forced this situation with **16 dispatch sheets, eight active histories and just 240 MiB of compact storage per Spark**. The old policy fit five more complete records. The new one had room for all eight evicted chats with one checkpoint each. Both runs used the same model, memory limit and prompt order. We asked for a second code on each sheet, replaced the last question, then retried that replacement exactly. Each row below covers 16 requests. Times are client medians in milliseconds.
 
@@ -89,9 +127,12 @@ Use the [launch instructions](../README.md) and a fresh, dedicated server per te
 | Test | Server arguments after `serve` | Client command |
 | --- | --- | --- |
 | Short and long state transitions | `8888 fp8 1 8192 29557 3 192` | `python3 tests/test_histories.py` |
-| Sixteen chats under pressure | `8888 fp8 1 131072 29557 8 240` | `python3 tests/serve_bench.py --rotate-orders 16 --edit-orders` |
+| Sixteen chats under pressure | `8888 fp8 1 131072 29557 8 180` | `python3 tests/serve_bench.py --rotate-orders 16 --edit-orders` |
+| Deep edits under pressure | `8888 fp8 1 131072 29557 8 1` | `python3 tests/test_cache_pressure.py` |
 | Eight documents in changing order | `8888 fp8 1 8192 29557 3 181` | `python3 tests/test_rotation.py` |
 | Long dispatch sheets | `8888 fp8 1 131072 29557 8 4096` | `python3 tests/serve_bench.py --long-orders` |
+
+Run `./scripts/sparks.sh state-test fp8 1 5000` on idle GPUs with serving stopped to exercise the low-level state checks. For the deep-edit test, redirect stdout to a JSONL file. Pass `--reference` with that file on the second run to compare complete choices and token counts.
 
 To repeat only the edits immediately after the 16-chat run, use the following command in Bash. Match each client request ID with its server log entry to see how much of the prompt was reused.
 

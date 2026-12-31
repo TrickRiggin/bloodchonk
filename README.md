@@ -52,10 +52,10 @@ set -o pipefail
 
 ```bash
 # serve HTTP_PORT DENSE_FORMAT MTP CONTEXT FABRIC_PORT HISTORIES OVERFLOW_MIB
-./scripts/sparks.sh serve 8888 fp8 1 131072 29557 8 2048
+./scripts/sparks.sh serve 8888 fp8 1 131072 29557 8 4096
 ```
 
-This example keeps eight active histories and gives older conversations another 2,048 MiB **per Spark**. Omit the last argument or use `0` to disable compact storage. The [cache guide](docs/cache.md) shows how many older chats fit and what happens on an edit. The server reports both settings when it is ready.
+This example keeps eight active histories and reserves another 4,096 MiB **per Spark** for older conversations. Under pressure the pool can borrow up to 7,230.5 MiB from those eight histories, leaving fewer checkpoints for deep edits. Omit the last argument or use `0` to disable compact storage and loans. The [cache guide](docs/cache.md) shows how many older chats fit and what happens on an edit. The server reports both settings when it is ready.
 
 ```bash
 ssh willow 'curl -fsS http://127.0.0.1:8888/health'
@@ -83,7 +83,7 @@ Check `~/model-lab-data/logs/bloodchonk_serve.log` on each rank. Once requests h
 - **Prefill.** [engine.blood](engine.blood) batches up to 16,384 prompt rows. GPU kernels overlap projections and expert work with ring transfers. Long batches partition residual work by row, keep the original rank summation order and write selected projections straight to the registered network buffer. Large projections use the Tensor Memory Accelerator to load activations. The [long-context index](docs/indexer.md) rules out losing keys before computing the original scores of all contenders.
 - **Decode.** [server.blood](server.blood) adapts how many tokens to propose. A compact signed index shortlists vocabulary entries for the **draft only**. Matching prompt passages or previous guesses from the same request can supply longer proposals. The target scores the full vocabulary, accepts only a matching greedy prefix and restores the recurrent state at the first disagreement. Set `MTP=0` for plain greedy decoding.
 - **Prefix reuse.** The default eight histories retain attention rows, up to 96 recurrent checkpoints each and a saved state after the hidden opening marker. Short prompts stay local. Longer requests borrow free space in the compact pool or share a full window, which also handles rewinds without losing a longer chat. The cache matches token IDs, so stable system text and an unchanged transcript help. Exact retries still run target verification. Use fewer histories to trade reuse for memory.
-- **Older conversations.** [Compact storage](docs/cache.md) keeps each Spark’s own recurrent state and one quarter of the replicated attention rows. When possible it keeps checkpoints both before and after the last question. Under pressure, it drops optional end checkpoints before evicting whole prompts. The next visit may reread a short tail. The model still verifies guesses from an earlier reply.
+- **Older conversations.** [Compact storage](docs/cache.md) keeps each Spark’s own recurrent state and one quarter of the replicated attention rows. When possible it keeps checkpoints both before and after the last question. Under pressure, it releases optional end checkpoints and borrows spare edit slots before evicting whole prompts. The next visit may reread a short tail. The model still verifies guesses from an earlier reply.
 - **Scope.** Generation runs one request at a time. The cache is shared across requests in one process. Use it on a trusted endpoint. The API implements a subset of chat completions, with no sampling, tool execution, image processing or persistent session storage.
 
 ### Code map

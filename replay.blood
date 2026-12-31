@@ -366,7 +366,7 @@ priv fn check_pressure(
         assert hit == 0
         banks[0].last_use = chat + 1
         banks[0].retry_draft = [4321]
-        overflow_save(mut pool, banks[0], states[0])
+        overflow_save(mut pool, mut banks[0], states[0], false)
         assert pool.entries.len() == chat + 1
         assert pool.entries[chat].branch == 1000
         if chat < 2 { assert pool.entries[chat].bytes > main }
@@ -409,7 +409,7 @@ priv fn check_pressure(
             // more insert. The first span must still be owned once.
             assert pool.free.len() == 2 && pool.entries.len() == 1
             banks[slot].retry_draft = [4321]
-            overflow_save(mut pool, banks[slot], states[slot])
+            overflow_save(mut pool, mut banks[slot], states[slot], false)
             assert pool.entries.len() == 2 && pool.entries[1].spans.len() == 2
             assert pool.entries[1].spans[0].bytes == reserved_size(main)
             pr[2] = 3343
@@ -417,7 +417,7 @@ priv fn check_pressure(
             let _ = lockstep_prefill(w, states[slot], mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
             assert hit == 0
             banks[slot].retry_draft = [4321]
-            overflow_save(mut pool, banks[slot], states[slot])
+            overflow_save(mut pool, mut banks[slot], states[slot], false)
             assert pool.entries.len() == 3 && pool.entries[1].spans.len() == 1
             assert pool.used == size && pool.free.is_empty()
         }
@@ -425,6 +425,112 @@ priv fn check_pressure(
     assert pool.entries.is_empty() && pool.used == 0
     assert pool.free.len() == 1 && pool.free[0].offset == 0 && pool.free[0].bytes == size
     if w.rank == 0 { std.sys.Stdio.write_out("PRESSURE_TEST_PASS trim skip split edit extend retry free\n")? }
+}
+
+// Two more histories than will fit. With unconditional LRU the next
+// request is always the one just evicted. Check the actual restore and
+// all live tensors, then switch to an unrelated prompt of the same size.
+priv fn check_rotation(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, mut banks: Vec<PrefixCache>,
+    states: Vec<KvState>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    for i in 0..banks.len() {
+        prefix_cache_clear(mut banks[i])
+        banks[i].last_use = 0
+    }
+    let size = 2 * reserved_size(packed_size(banks[0], states[0], 33))
+    let pool = create_overflow(size, b_pf.idx_scores, b_pf.scratch_bytes)
+    defer { free_overflow(pool) }
+    let period = banks.len() - 1 + 4
+    let hits = 0u64
+    for step in 0..(3 * period + 1) {
+        let id = if step == 3 * period { period } else { step % period }
+        let pr = stream[0..33].to_vec()
+        pr[1] = 6000 + id.to_i64()
+        let prior: Vec<i32> = []
+        let slot = select_prefix(mut banks, states, pr, step + 1, mut pool, mut prior)
+        let hit = 0i32
+        let seed = lockstep_prefill(w, states[slot], mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        if hit != 0 {
+            assert step >= period && id < period && hit == 33
+            hits += 1
+        }
+        if step >= period {
+            let ref_hit = 0i32
+            let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut ref_hit)
+            if seed != expected || ref_hit != 0 { fail LoadError { msg: "rotation seed mismatch" } }
+            check_live_state(states[slot], gold, no_cache, d_h, anchor, 33, prime)?
+        }
+    }
+    assert hits == 2 * (period - 3) && pool.entries.len() == 2 && pool.used == size
+    assert pool.drops.len() == 2 && pool.distance == 0 && !pool.cycling
+    if w.rank == 0 { std.sys.Stdio.write_out("ROTATION_TEST_PASS hits=$hits returns=${2 * period}\n")? }
+}
+
+// Pack enough distinct conversations to exhaust the spare recurrent
+// slots of a single history. The last saved state deliberately aliases
+// the new record. Reassemble records in a different order and compare
+// all tensors including the shifted draft rows to a cold pass.
+priv fn check_lending(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, mut banks: Vec<PrefixCache>,
+    states: Vec<KvState>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    for i in 0..banks.len() { prefix_cache_clear(mut banks[i]) }
+    let slots = banks[0].max_ckpts
+    let keep = 2 * (PREFILL_BASE / PREFIX_STRIDE)
+    let unit = checkpoint_bytes(banks[0])
+    let room = (slots - keep).to_u64() * unit
+    let size = reserved_size(packed_size(banks[0], states[0], 33))
+    let count = room / size + 1
+    let budget = count * size - room
+    let pool = create_overflow(budget, b_pf.idx_scores, b_pf.scratch_bytes)
+    defer { free_overflow(pool) }
+    share_checkpoints(mut pool, banks)
+    let hit = 0i32
+    for i in 0..count {
+        let pr = stream[0..33].to_vec()
+        pr[1] = 8000 + i.to_i64()
+        let seed = lockstep_prefill(w, states[0], mut banks[0], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        assert hit == 0 && banks[0].ckpt_pos.len() == 1 && banks[0].ckpt_slot[0] == 0
+        // Put the real data in the highest slot, the first to be lent.
+        let last = banks[0].max_ckpts.to_u64() - 1
+        let saved = checkpoint_at(banks[0], last, 0)
+        assert BlCuda.copy_d2d(saved.conv, banks[0].checkpoints, unit) == 0
+        banks[0].ckpt_slot[0] = last.to_i32()
+        banks[0].seed_by_slot[last] = seed
+        banks[0].last_use = i + 1
+        overflow_save(mut pool, mut banks[0], states[0], true)
+        prefix_cache_clear(mut banks[0])
+        assert pool.entries.len() == i + 1 && pool.used == (i + 1) * size
+        assert pool.capacity - pool.used < unit
+    }
+    assert pool.free.is_empty() && banks[0].max_ckpts == keep
+    let probe = stream[0..61].to_vec()
+    let _ = lockstep_prefill(w, states[0], mut banks[0], b1, b_pf, plan, probe, prime, d_h, mut hit)
+    marker_state(mut banks[0], states[0], d_h, false)
+    for i in 0..count {
+        let index = (37 * i + 5) % pool.entries.len()
+        let pr = pool.entries[index].tokens.clone()
+        overflow_take(mut pool, index, mut banks[1], states[1])
+        let seed = lockstep_prefill(w, states[1], mut banks[1], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        let other = 0i32
+        let ref_seed = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut other)
+        if hit != 33 || other != 0 || seed != ref_seed { fail LoadError { msg: "loan mismatch at $i" } }
+        check_live_state(states[1], gold, no_cache, d_h, anchor, 33, prime)?
+        prefix_cache_clear(mut banks[1])
+    }
+    assert pool.entries.is_empty() && pool.used == 0 && pool.free.len() == 2
+    let view = lend_window(mut pool, 1, states[1], states[1].max_ctx, 100)
+    assert view is .Some(_) && pool.windows.len() == 1
+    reclaim_slots(mut pool, mut banks[0], 0)
+    assert banks[0].max_ckpts == slots && pool.capacity == budget && pool.windows.is_empty()
+    assert pool.free.len() == 1 && pool.free[0].offset == 0 && pool.free[0].bytes == budget
+    marker_state(mut banks[0], states[0], d_h, true)
+    let _ = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, probe, prime, anchor, mut hit)
+    check_live_state(states[0], gold, no_cache, d_h, anchor, 61, prime)?
+    if w.rank == 0 { std.sys.Stdio.write_out("LENDING_TEST_PASS records=$count bytes=$room slots=$slots\n")? }
 }
 
 // Fill the pool to its last byte with unequal prefixes. Each promotion
@@ -499,7 +605,7 @@ priv fn check_overflow(
         let _ = lockstep_prefill(w, states[0], mut banks[0], b1, b_pf, plan, pr, prime, d_h, mut hit)
         assert hit == 0
         banks[0].retry_draft = [4321]
-        overflow_save(mut pool, banks[0], states[0])
+        overflow_save(mut pool, mut banks[0], states[0], false)
         let branch = if kind >= 4 { 970i32 } else { 1000i32 }
         assert pool.entries.len() == 1 && pool.entries[0].branch == branch
         prefix_cache_clear(mut banks[0])
@@ -646,6 +752,60 @@ priv fn check_resident(
     for bank in banks { free_prefix_cache(bank) }
     for st in states { free_kv_state(st) }
     if w.rank == 0 { std.sys.Stdio.write_out("RESIDENT_TEST_PASS cases=20\n")? }
+}
+
+// Fill a bank's loan, then release the records by promoting them into
+// another bank. Both long prompts can now put a full view in that loan.
+// Recovering the loan after a fork would discard the child's only copy.
+priv fn check_fork_loan(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let banks: Vec<PrefixCache> = []
+    let states: Vec<KvState> = []
+    allocate_histories(mut banks, mut states, 2, 40, 259, 1034, w.tp_size, prime)
+    let pool = create_overflow(1048576, b_pf.idx_scores, b_pf.scratch_bytes)
+    share_checkpoints(mut pool, banks)
+    let hit = 0i32
+    for i in 0..6u64 {
+        let pr = stream[0..33].to_vec()
+        pr[1] = 9000 + i.to_i64()
+        let _ = lockstep_prefill(w, states[1], mut banks[1], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        overflow_save(mut pool, mut banks[1], states[1], true)
+        prefix_cache_clear(mut banks[1])
+    }
+    assert pool.entries.len() == 6 && banks[1].max_ckpts < 40
+    while !pool.entries.is_empty() {
+        overflow_take(mut pool, 0, mut banks[0], states[0])
+        prefix_cache_clear(mut banks[0])
+    }
+    let parent = stream[0..513].to_vec()
+    parent[399] = SYS_END
+    parent[400] = INST_START
+    let child = parent.clone()
+    child[401] += 1
+    let prior: Vec<i32> = []
+    let src = select_prefix(mut banks, states, parent, 1, mut pool, mut prior)
+    assert src == 0
+    let live = request_state(mut banks, states, src, 513, mut pool)
+    let _ = lockstep_prefill(w, live, mut banks[src], b1, b_pf, plan, parent, prime, d_h, mut hit)
+    park_state(banks[src], states[src], live)
+    assert hit == 0 && pool.windows.len() == 1 && pool.windows[0].bank == src
+    let dst = select_prefix(mut banks, states, child, 2, mut pool, mut prior)
+    assert dst == 1 && banks[dst].max_ckpts == 40
+    let actual = request_state(mut banks, states, dst, 513, mut pool)
+    let seed = lockstep_prefill(w, actual, mut banks[dst], b1, b_pf, plan, child, prime, d_h, mut hit)
+    park_state(banks[dst], states[dst], actual)
+    let unused = 0i32
+    let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, child, prime, anchor, mut unused)
+    if seed != expected || hit != 400 || unused != 0 {
+        fail LoadError { msg: "loan fork got seed $seed vs $expected, hit $hit" }
+    }
+    check_live_state(actual, gold, no_cache, d_h, anchor, 513, prime)?
+    free_overflow(pool)
+    for bank in banks { free_prefix_cache(bank) }
+    for st in states { free_kv_state(st) }
+    if w.rank == 0 { std.sys.Stdio.write_out("FORK_LOAN_TEST_PASS hit=$hit restored=40\n")? }
 }
 
 pub fn state_cases(
@@ -823,8 +983,13 @@ pub fn state_cases(
                        mut banks, states, gold, mut no_cache)?
         check_pressure(w, b1, b_pf, base, plan, d_h, anchor, prime, stream,
                        mut banks, states, gold, mut no_cache)?
+        check_rotation(w, b1, b_pf, base, plan, d_h, anchor, prime, stream,
+                       mut banks, states, gold, mut no_cache)?
+        check_lending(w, b1, b_pf, base, plan, d_h, anchor, prime, stream,
+                       mut banks, states, gold, mut no_cache)?
     }
     if b_pf.max_ctx >= 1034 && w.tp_size == 4 {
+        check_fork_loan(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
         check_resident(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
     }
     for bank in banks { free_prefix_cache(bank) }

@@ -66,7 +66,9 @@ We rotated through 32 different dispatch sheets, asked a new question on each, t
 
 The follow-ups reused 218,871 tokens and read 557 new ones. The edits reused 219,012 and read 416, exactly 13 per edit. A separate pass repeated those edited requests. All 32 matched their original streams after promotion from compact storage. Median first text was 41.2 ms and first answer was 278.8 ms. These were exact retries.
 
-A separate [16-chat pressure test](docs/cache.md#keeping-more-conversations-under-pressure) held the budget at 240 MiB per Spark. Dropping optional end checkpoints before evicting whole conversations took the return visits from 0 to 48 hits. On a new question the median first answer went from 3.02 s to 0.98 s. All 64 streams matched the uncached reference.
+An earlier [16-chat pressure test](docs/cache.md#keeping-more-conversations-under-pressure) held the budget at 240 MiB per Spark. Dropping optional end checkpoints before evicting whole conversations took the return visits from 0 to 48 hits. On a new question the median first answer went from 3.02 s to 0.98 s. All 64 streams matched the uncached reference.
+
+The [180 MiB follow-up](docs/cache.md#sixteen-conversations-in-too-little-space) went below the capacity needed for one checkpoint per chat. Detecting a repeating scan saved 39 of 48 return visits. Lending space from active histories saved 48 of 48. Median time to the first answer on a new question fell from 2.97 seconds to 0.94 seconds. A [separate deep-edit test](docs/cache.md#the-cost-of-a-deep-edit) measures the work that can come back when those slots are busy.
 
 ### Returning to a pasted document
 

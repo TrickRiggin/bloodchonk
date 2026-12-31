@@ -555,6 +555,7 @@ pub fn cmd_serve(
     allocate_histories(mut caches, mut states, histories, PREFIX_MAX_CKPTS, local, max_ctx, world, use_mtp)
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
     let pool = create_overflow(overflow_mib * 1048576, b_pf.idx_scores, b_pf.scratch_bytes)
+    share_checkpoints(mut pool, caches)
     let verify = create_verifier(b_pf, use_mtp)
     let b1 = create_work_bufs(1, max_ctx, world)
     let d_h_anchor = BlCuda.alloc(H.to_u64() * 2)
@@ -686,7 +687,7 @@ pub fn cmd_serve(
                 }
                 let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
                 std.sys.Net.close_quiet(move client)
-                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()} prior=${stats.prior_rounds}/${stats.prior_accepted}\n") catch {
+                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()} prior=${stats.prior_rounds}/${stats.prior_accepted} checkpoints=${caches[bank].ckpt_pos.len()}/${caches[bank].max_ckpts} compact_bytes=${pool.used} lent_bytes=${pool.capacity - pool.budget}\n") catch {
                     e => { std.sync.Channel.close(jobs); std.tasks.Task.cancel(move io); fail e }
                 }
             }

@@ -11,9 +11,13 @@ from pathlib import Path
 
 
 def turnover_count(histories, overflow_mib):
-    # Even a one-token prefix has >14 MiB of recurrent state at TP4.
-    # Add one for the unused end of the circular buffer on wrap.
-    return histories + (overflow_mib // 14 + 1 if overflow_mib else 0)
+    # At TP4 each compact chat takes over 14 MiB, even for one token.
+    # A bank can lend 64 checkpoints of 14,808,064 bytes apiece.
+    # Include the largest possible loan so a cold run cannot hit one.
+    if overflow_mib == 0:
+        return histories
+    budget = (overflow_mib << 20) + 64 * 14_808_064 * histories
+    return histories + budget // (14 << 20) + 1
 
 
 def cases(long=True):
@@ -169,20 +173,36 @@ def message_reuse():
             yield f"{idx}-{group}-{i}", rows, 96, None
 
 
-def request(url, messages, count, expected=None, effort=None):
+def open_chat(url, body):
     parsed = urllib.parse.urlsplit(url)
     cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     conn = cls(parsed.netloc, timeout=600)
-    body = dict(model="nemochonk-flash-422b", messages=messages, stream=True,
-                max_tokens=count, temperature=0)
-    if effort is not None:
-        body["reasoning_effort"] = effort
     data = json.dumps(body)
     t0 = time.perf_counter()
     conn.request("POST", parsed.path + "/chat/completions", data, {"Content-Type": "application/json"})
     response = conn.getresponse()
     if response.status != 200:
         raise RuntimeError((response.status, response.read()[:512]))
+    return response, t0
+
+
+def turnover(url, text):
+    # A one-token request can end on a hidden reasoning marker. Read
+    # non-streaming usage so a valid empty piece cannot mask a failed run.
+    body = dict(model="nemochonk-flash-422b", messages=[{"role": "user", "content": text}],
+                stream=False, max_tokens=1, temperature=0)
+    response, _ = open_chat(url, body)
+    data = json.load(response)
+    if data["usage"]["completion_tokens"] != 1 or data["choices"][0]["finish_reason"] not in ("stop", "length"):
+        raise RuntimeError("incomplete turnover request")
+
+
+def request(url, messages, count, expected=None, effort=None):
+    body = dict(model="nemochonk-flash-422b", messages=messages, stream=True,
+                max_tokens=count, temperature=0)
+    if effort is not None:
+        body["reasoning_effort"] = effort
+    response, t0 = open_chat(url, body)
     first = {}
     metadata = None
     finish = None
@@ -288,8 +308,11 @@ if __name__ == "__main__":
                     request(args.url, [{"role": "user", "content": f"{i} archive turnover probe"}], 4)
                 evict_pasted = False
             if name.startswith("pp") and args.isolate_prefill:
+                # A new set of distinct prompts avoids the repeated-scan
+                # policy retaining warm samples across benchmark runs.
+                sequence = time.time_ns()
                 for i in range(turnover_count(args.histories, args.overflow_mib)):
-                    request(args.url, [{"role": "user", "content": f"{i} {name}"}], 4)
+                    turnover(args.url, f"{i} {name} {sequence}")
             if args.reference and reference[name].get("reasoning_effort") != args.reasoning_effort:
                 raise ValueError(f"{name} uses a different reasoning effort")
             result = dict(case=name, **request(args.url, messages, count, expected, args.reasoning_effort))
