@@ -793,45 +793,56 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
                 bool good = (used >> part) & 1;
                 float2 sk = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+512) : make_float2(0,0);
                 float score = (dot0 * sk.x + dot1 * sk.y) * sm_scale;
-                // The eight sparse keys occupy disjoint four-lane groups.
-                // A prefix maximum gives each group its exact incoming and
-                // outgoing maximum. Compute exponentials in parallel, retaining
-                // the original serial FP32 sum and value-update order.
-                float prefix = good ? fmaxf(e_max, score) : e_max;
-                #pragma unroll
-                for (int step = LANES; step < 32; step *= 2) {
-                    float prev = __shfl_up_sync(0xffffffffu, prefix, step);
-                    if (lane >= step) prefix = fmaxf(prefix, prev);
-                }
-                float prior = __shfl_up_sync(0xffffffffu, prefix, LANES);
-                if (lane < LANES) prior = e_max;
-                float decay = prior == -INFINITY ? 0.0f : expf(prior - prefix);
-                float weight = expf(score - prefix);
-                float2 sv = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+520) : make_float2(0,0);
-                e_max = __shfl_sync(0xffffffffu, prefix, 32-LANES);
-                #pragma unroll
-                for (int j = 0; j < V; ++j) {
-                    if (!valid[j]) continue;
-                    const uint8_t* row = s_kv[phase][r+j];
-                    float alpha = __shfl_sync(0xffffffffu, decay, j*LANES);
-                    float p = __shfl_sync(0xffffffffu, weight, j*LANES);
-                    float p0 = __shfl_sync(0xffffffffu, weight * sv.x, j*LANES);
-                    float p1 = __shfl_sync(0xffffffffu, weight * sv.y, j*LANES);
-                    e_sum = e_sum * alpha + p;
-                    uint32_t vp0 = *reinterpret_cast<const uint32_t*>(row + 256 + lane * 4);
-                    uint32_t vp1 = *reinterpret_cast<const uint32_t*>(row + 384 + lane * 4);
-                    float2 v0a = bc_fp8x2_to_f32x2((uint16_t)(vp0 & 0xFFFFu));
-                    float2 v0b = bc_fp8x2_to_f32x2((uint16_t)(vp0 >> 16));
-                    float2 v1a = bc_fp8x2_to_f32x2((uint16_t)(vp1 & 0xFFFFu));
-                    float2 v1b = bc_fp8x2_to_f32x2((uint16_t)(vp1 >> 16));
-                    acc0[0] = fmaf(p0, v0a.x, acc0[0] * alpha);
-                    acc0[1] = fmaf(p0, v0a.y, acc0[1] * alpha);
-                    acc0[2] = fmaf(p0, v0b.x, acc0[2] * alpha);
-                    acc0[3] = fmaf(p0, v0b.y, acc0[3] * alpha);
-                    acc1[0] = fmaf(p1, v1a.x, acc1[0] * alpha);
-                    acc1[1] = fmaf(p1, v1a.y, acc1[1] * alpha);
-                    acc1[2] = fmaf(p1, v1b.x, acc1[2] * alpha);
-                    acc1[3] = fmaf(p1, v1b.y, acc1[3] * alpha);
+                const float2 sv = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+520) : make_float2(0,0);
+                auto update = [&](bool rescale, float decay, float weight) {
+                    #pragma unroll
+                    for (int j = 0; j < V; ++j) {
+                        if (rescale && !valid[j]) continue;
+                        const uint8_t* row = s_kv[phase][r+j];
+                        float alpha = rescale ? __shfl_sync(0xffffffffu, decay, j*LANES) : 1.0f;
+                        float p = __shfl_sync(0xffffffffu, weight, j*LANES);
+                        float p0 = __shfl_sync(0xffffffffu, weight * sv.x, j*LANES);
+                        float p1 = __shfl_sync(0xffffffffu, weight * sv.y, j*LANES);
+                        e_sum = e_sum * alpha + p;
+                        uint32_t vp0 = *reinterpret_cast<const uint32_t*>(row + 256 + lane * 4);
+                        uint32_t vp1 = *reinterpret_cast<const uint32_t*>(row + 384 + lane * 4);
+                        float2 v0a = bc_fp8x2_to_f32x2((uint16_t)(vp0 & 0xFFFFu));
+                        float2 v0b = bc_fp8x2_to_f32x2((uint16_t)(vp0 >> 16));
+                        float2 v1a = bc_fp8x2_to_f32x2((uint16_t)(vp1 & 0xFFFFu));
+                        float2 v1b = bc_fp8x2_to_f32x2((uint16_t)(vp1 >> 16));
+                        acc0[0] = fmaf(p0, v0a.x, acc0[0] * alpha);
+                        acc0[1] = fmaf(p0, v0a.y, acc0[1] * alpha);
+                        acc0[2] = fmaf(p0, v0b.x, acc0[2] * alpha);
+                        acc0[3] = fmaf(p0, v0b.y, acc0[3] * alpha);
+                        acc1[0] = fmaf(p1, v1a.x, acc1[0] * alpha);
+                        acc1[1] = fmaf(p1, v1a.y, acc1[1] * alpha);
+                        acc1[2] = fmaf(p1, v1b.x, acc1[2] * alpha);
+                        acc1[3] = fmaf(p1, v1b.y, acc1[3] * alpha);
+                    }
+
+                };
+                // Most tiles follow an earlier, larger score. Then every
+                // decay is exp(0) == 1, so the ordered FMA updates need
+                // neither a prefix scan nor any accumulator rescaling.
+                if (__all_sync(0xffffffffu, good && isfinite(e_max) && score <= e_max)) {
+                    update(false, 1.0f, expf(score - e_max));
+                } else {
+                    // The eight sparse keys occupy disjoint four-lane groups.
+                    // A prefix maximum gives each group its exact incoming and
+                    // outgoing maximum. Compute exponentials in parallel, retaining
+                    // the original serial FP32 sum and value-update order.
+                    float prefix = good ? fmaxf(e_max, score) : e_max;
+                    #pragma unroll
+                    for (int step = LANES; step < 32; step *= 2) {
+                        float prev = __shfl_up_sync(0xffffffffu, prefix, step);
+                        if (lane >= step) prefix = fmaxf(prefix, prev);
+                    }
+                    float prior = __shfl_up_sync(0xffffffffu, prefix, LANES);
+                    if (lane < LANES) prior = e_max;
+                    float decay = prior == -INFINITY ? 0.0f : expf(prior - prefix);
+                    float weight = expf(score - prefix);
+                    e_max = __shfl_sync(0xffffffffu, prefix, 32-LANES);
+                    update(true, decay, weight);
                 }
             }
         }
