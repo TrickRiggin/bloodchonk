@@ -13,6 +13,8 @@ pub extern service BlFabric {
     fn stage_indices(ids: u64, m: i32, topk: i32, stream: u64) -> i32 = "bc_fabric_stage_indices"
     fn collect_indices(valid: u64, pos0: i32) -> i32 = "bc_fabric_collect_indices"
     fn gather_indices(ids: u64, valid: u64, m: i32, topk: i32, pos0: i32, stream: u64) -> i32 = "bc_fabric_gather_indices"
+    fn projection_slot(m: i32) -> u64 = "bc_fabric_projection_slot"
+    fn begin_projection(slot: u64, dst: u64, m: i32, stream: u64) -> i32 = "bc_fabric_begin_projection"
     fn reduce_rows(a: u64, cols: i32, m: i32, stream: u64) -> i32 = "bc_fabric_reduce_rows"
     fn rows_slot(m: i32) -> u64 = "bc_fabric_rows_slot"
     fn prepare_rows(slot: u64, m: i32, stream: u64) -> i32 = "bc_fabric_prepare_rows"

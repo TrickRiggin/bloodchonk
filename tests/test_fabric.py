@@ -49,6 +49,7 @@ def run(rank, master, port):
         "fabric_begin_bf16": [u, u, u], "fabric_finish_bf16": [], "stream_handle": [],
         "sync": [], "fabric_barrier": [],
         "fabric_gather_indices": [u, u, i, i, i, u],
+        "fabric_projection_slot": [i], "fabric_begin_projection": [u, u, i, u],
         "fabric_stage_indices": [u, i, i, u], "fabric_collect_indices": [u, i],
         "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
         "fabric_finish_shortcut": [u, u, i], "fabric_reduce_rows": [u, i, i, u],
@@ -56,7 +57,7 @@ def run(rank, master, port):
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
-        fn.restype = u if name in ("alloc", "stream_handle", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_gather_rows") else i
+        fn.restype = u if name in ("alloc", "stream_handle", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_gather_rows") else i
 
     def ok(fn, *args):
         rc = fn(*args)
@@ -217,11 +218,45 @@ def run(rank, master, port):
                 if out.raw != whole:
                     errors.append(("overlapped shortcut", m))
                 ok(lib.bc_free, ptr)
+    # A projection can write to the next arena while a shortcut is
+    # pending. Test both addresses and all residues of m modulo four.
+    direct = [256, 257, 258, 259, 1024, 4093, 16383, 16384]
+    data, spec = pattern(918, rank)
+    for m in direct:
+        elems = m * 5632
+        padded = ((m + 3) // 4) * 4 * 5632 * 2
+        padding = padded - 2 * elems
+        size = padded // 4
+        dst = lib.bc_alloc(size)
+        shortcut = lib.bc_fabric_shortcut_slot(4)
+        outputs = [lib.bc_alloc(4 * cols * 4) for cols in (512, 768)]
+        assert dst and shortcut and all(outputs)
+        ok(lib.bc_upload_u8, shortcut, bytes(4 * (128 * 4 + 384 * 2)), 4 * (128 * 4 + 384 * 2))
+        ok(lib.bc_fabric_begin_shortcut, shortcut, 4, st)
+        slot = lib.bc_fabric_projection_slot(m)
+        assert slot and slot != shortcut
+        packed = repeat(data, elems) + b"\xff" * padding
+        assert len(packed) == padded
+        ok(lib.bc_upload_u8, slot, packed, padded)
+        assert lib.bc_fabric_begin_projection(slot, dst, m, st) != 0
+        ok(lib.bc_fabric_finish_shortcut, *outputs, 1)
+        assert lib.bc_fabric_begin_projection(shortcut, dst, m, st) != 0
+        ok(lib.bc_fabric_begin_projection, slot, dst, m, st)
+        assert not lib.bc_fabric_projection_slot(m)
+        ok(lib.bc_fabric_reduce_rows, dst, 5632, (m + 3) // 4 * 4, st)
+        out = C.create_string_buffer(size)
+        ok(lib.bc_download_u8, out, dst, size)
+        gold = repeat(spec, elems) + bytes(padding)
+        assert len(gold) == padded
+        if out.raw != gold[rank*size:(rank+1)*size]:
+            errors.append(("direct row projection", m))
+        for ptr in (dst, *outputs):
+            ok(lib.bc_free, ptr)
     ok(lib.bc_fabric_barrier)
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections")
 
 
 if __name__ == "__main__":

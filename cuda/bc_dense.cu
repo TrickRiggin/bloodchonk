@@ -452,7 +452,7 @@ __device__ __forceinline__ void bc_unpack_weights(
     }
 }
 
-template<int BM, int BN, int BK, int WM, int WN, bool FP8, bool ACT, bool F32>
+template<int BM, int BN, int BK, int WM, int WN, bool FP8, bool ACT, bool F32, bool PACKED = false>
 __global__ void bc_prefill_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, const float* __restrict__ scales,
     void* __restrict__ y, int m, int n, int k, float cs, float inv_cs
@@ -517,6 +517,13 @@ __global__ void bc_prefill_mma_kernel(
             __syncthreads();
         }
     }
+    // The mapped ring buffer is slow with scattered 16-byte stores.
+    // The last MMA is finished. Reuse its first A tile to transpose the
+    // output fragments into contiguous 128-byte stores, one per row.
+    if constexpr (PACKED) {
+        static_assert(BM == 128 && BN == 64 && BK == BN && !F32 && !ACT);
+        __syncthreads();
+    }
     #pragma unroll
     for (int j = 0; j < WN / 8; ++j) {
         int col = c0 + wc + j * 8 + (lane & 3) * 2;
@@ -534,11 +541,28 @@ __global__ void bc_prefill_mma_kernel(
                     v = bc_clamped_relu2_f32(v, cs, inv_cs);
                 }
                 int64_t pos = (int64_t)row * n + col;
-                if constexpr (F32)
+                if constexpr (PACKED) {
+                    int offset = (col - c0) ^ ((row & 7) * 8);
+                    *reinterpret_cast<__nv_bfloat162*>(&a[0][row - r0][offset]) =
+                        __float22bfloat162_rn(make_float2(u, v));
+                } else if constexpr (F32)
                     *reinterpret_cast<float2*>((float*)y + pos) = make_float2(u, v);
                 else
                     *reinterpret_cast<__nv_bfloat162*>((__nv_bfloat16*)y + pos) =
                         __float22bfloat162_rn(make_float2(u, v));
+            }
+        }
+    }
+    if constexpr (PACKED) {
+        __syncthreads();
+        #pragma unroll
+        for (int v = 0; v < BM * BN / (8 * NT); ++v) {
+            int i = threadIdx.x + v * NT;
+            int r = i / (BN / 8), c = (i % (BN / 8)) * 8;
+            int row = r0 + r;
+            if (row < m) {
+                uint4 vec = *reinterpret_cast<const uint4*>(&a[0][r][c ^ ((r & 7) * 8)]);
+                *reinterpret_cast<uint4*>((__nv_bfloat16*)y + (int64_t)row * n + c0 + c) = vec;
             }
         }
     }
@@ -650,6 +674,13 @@ static int32_t dispatch_linear(
             int tiles = (M+127) / 128;
             int strip = tiles > 8 ? 8 : tiles;
             dim3 grid(strip, N/64, (tiles + strip - 1)/strip);
+            if constexpr (!OUT_F32 && !APPLY_ACT) {
+                if (N == 5632 && M >= 256 && !((uintptr_t)Y & 15u)) {
+                    bc_prefill_mma_kernel<128, 64, 64, 64, 32, IS_FP8, false, false, true>
+                        <<<grid, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
+                    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+                }
+            }
             bc_prefill_mma_kernel<128, 64, 64, 64, 32, IS_FP8, APPLY_ACT, OUT_F32>
                 <<<grid, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
             return cudaGetLastError() == cudaSuccess ? 0 : -1;

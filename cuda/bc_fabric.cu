@@ -1060,6 +1060,30 @@ static int scatter_reduce(size_t bytes, int buf, cudaStream_t st, uint64_t dst_a
 constexpr int BC_H = 5632;
 constexpr int BC_LATENT = 1536;
 
+// For a large projection, write the local matrix directly to the next
+// registered input slot. A pending shortcut owns the *previous* arena.
+// It must finish before we record this projection's completion event.
+uint64_t bc_fabric_projection_slot(int32_t m) {
+    if (!g_fab.initialized || g_fab.world != 4 || g_fab.pending_rows ||
+        (g_fab.pending_buf >= 0 && !g_fab.pending_shortcut) ||
+        m <= 0 || (((size_t)m + 3) & ~size_t(3)) * BC_H * 2 > BC_SLOT_BYTES) return 0;
+    return (uint64_t)(g_fab.dev_arena + (size_t)(g_fab.call_idx & 1u) * BC_ARENA_BYTES +
+                      (size_t)g_fab.rank * BC_SLOT_BYTES);
+}
+
+int32_t bc_fabric_begin_projection(uint64_t slot, uint64_t dst, int32_t m, uint64_t stream) {
+    if (!dst || !slot || g_fab.pending_buf >= 0 || slot != bc_fabric_projection_slot(m)) return -1;
+    const int rows = (m + 3) & ~3;
+    auto st = (cudaStream_t)stream;
+    if (rows != m && cudaMemsetAsync((__nv_bfloat16*)slot + (size_t)m * BC_H, 0,
+                                    (rows - m) * BC_H * 2, st) != cudaSuccess) return -1;
+    g_fab.pending_buf = (int)(g_fab.call_idx++ & 1u);
+    g_fab.pending_elems = (int64_t)rows * BC_H;
+    g_fab.pending_dst = dst;
+    g_fab.pending_stream = st;
+    return cudaEventRecord(g_fab.stage_ready, st) == cudaSuccess ? 0 : -1;
+}
+
 // Complete the staged reduction on one quarter of the rows. Both the
 // latent and shared matrices can now overlap independent projections.
 int32_t bc_fabric_reduce_rows(uint64_t a, int32_t cols, int32_t m, uint64_t stream) {
