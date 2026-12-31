@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import string
 import time
 import urllib.parse
 from pathlib import Path
@@ -37,7 +38,39 @@ def cases(long=True):
     yield "a-again", a + q, 64
 
 
-def request(url, messages, count):
+def order_sheet(base):
+    """A synthetic pick list. A stable identifier maps to an arbitrary code."""
+    lines = ["The following list is the entire dispatch sheet for today. Use the requested order only. "
+             "Return just its six-letter pickup code in uppercase, without other words or formatting."]
+    codes = {}
+    for i in range(156):
+        number = base + i * 7
+        value = (number * 178919177 + 43798125) % 26**6
+        code = "".join(string.ascii_uppercase[(value // 26**j) % 26] for j in range(6))
+        codes[number] = code
+        lines.append(f"Service order {number} at {102 + i*2} Route {10 + i%8}. The assigned crew is {2 + i%5}. "
+                     f"The pickup code for this order is {code}. Collect the transformer from bay {1 + i%9} "
+                     "and sign the release sheet.")
+    return {"role": "system", "content": "\n".join(lines)}, codes
+
+
+def service_orders():
+    def ask(number):
+        return {"role": "user", "content": f"Which pickup code goes with service order {number}?"}
+
+    a, codes_a = order_sheet(10800)
+    b, codes_b = order_sheet(23100)
+    first, second, other = 10800 + 87*7, 10800 + 33*7, 23100 + 115*7
+    start = [a, ask(first)]
+    follow = start + [{"role": "assistant", "content": codes_a[first]}, ask(second)]
+    yield "open", start, 1024, codes_a[first]
+    yield "followup", follow, 1024, codes_a[second]
+    yield "other", [b, ask(other)], 1024, codes_b[other]
+    yield "return", follow, 1024, codes_a[second]
+    yield "retry", follow, 1024, codes_a[second]
+
+
+def request(url, messages, count, expected=None):
     parsed = urllib.parse.urlsplit(url)
     cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     conn = cls(parsed.netloc, timeout=600)
@@ -80,6 +113,10 @@ def request(url, messages, count):
     conn.close()
     if not done or not pieces or finish not in ("stop", "length"):
         raise RuntimeError("No visible tokens or incomplete SSE stream")
+    if expected is not None:
+        answer = "".join(text for field, text in pieces if field == "content")
+        if answer != expected or finish != "stop":
+            raise AssertionError(f"{req_id} expected {expected!r}, got {answer!r} ({finish})")
     return dict(req_id=req_id, finish=finish, max_tokens=count, first_ms=min(first.values()),
                 first_reasoning_ms=first.get("reasoning_content"), first_answer_ms=first.get("content"),
                 total_ms=round(1000*(end-t0), 3), pieces=len(pieces),
@@ -89,7 +126,10 @@ def request(url, messages, count):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8888/v1")
-    parser.add_argument("--decode-only", action="store_true")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--decode-only", action="store_true")
+    suite.add_argument("--orders", action="store_true",
+                       help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--reference", type=Path, help="compare all streamed pieces with a previous JSONL run")
     parser.add_argument("--histories", type=int, default=8, help="history count for --isolate-prefill")
@@ -102,12 +142,13 @@ if __name__ == "__main__":
             row = json.loads(line)
             reference[row["case"]] = row
     seen = set()
-    for name, messages, count in cases(not args.decode_only):
+    rows = service_orders() if args.orders else (row + (None,) for row in cases(not args.decode_only))
+    for name, messages, count, expected in rows:
         if not args.only or name in args.only:
             if name.startswith("pp") and args.isolate_prefill:
                 for i in range(args.histories):
                     request(args.url, [{"role": "user", "content": f"{i} {name}"}], 4)
-            result = dict(case=name, **request(args.url, messages, count))
+            result = dict(case=name, **request(args.url, messages, count, expected))
             print(json.dumps(result), flush=True)
             seen.add(name)
             if args.reference:
