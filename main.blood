@@ -401,9 +401,9 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
                     )?
                 }
                 if args[0] == "serve" {
-                    // serve <pack_dir> <tekken.json> <rank> <world> <master_ip> <fabric_port> [http_host=127.0.0.1] [http_port=18095] [fp8|bf16] [mtp:1|0] [max_ctx=32768] [histories=8]
+                    // serve <pack_dir> <tekken.json> <rank> <world> <master_ip> <fabric_port> [http_host=127.0.0.1] [http_port=18095] [fp8|bf16] [mtp:1|0] [max_ctx=32768] [histories=8] [overflow_mib=0]
                     if args.len() < 7 {
-                        std.sys.Stdio.write_out("usage: bloodchonk serve <pack_dir> <tekken.json> <rank> <world> <master_ip> <fabric_port> [host] [http_port] [fp8|bf16] [mtp:1|0] [max_ctx] [histories]\n")?
+                        std.sys.Stdio.write_out("usage: bloodchonk serve <pack_dir> <tekken.json> <rank> <world> <master_ip> <fabric_port> [host] [http_port] [fp8|bf16] [mtp:1|0] [max_ctx] [histories] [overflow_mib]\n")?
                         return 2
                     }
                     let hhost = if args.len() > 7 { args[7] } else { "127.0.0.1" }
@@ -418,6 +418,13 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
                         std.sys.Stdio.write_out("history count must be positive\n")?
                         return 2
                     }
+                    let overflow_mib = if args.len() > 13 {
+                        std.num.parse_u64(args[13]) catch { _ => return 2 }
+                    } else { 0u64 }
+                    if overflow_mib > 17592186044415u64 {
+                        std.sys.Stdio.write_out("overflow capacity does not fit in a byte count\n")?
+                        return 2
+                    }
                     provide { std.tasks.PoolTasks } {
                         return cmd_serve(
                             args[1], args[2],
@@ -425,7 +432,7 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
                             (std.num.parse_i64(args[4]) catch { _ => return 2 }).to_i32(),
                             args[5],
                             (std.num.parse_i64(args[6]) catch { _ => return 2 }).to_i32(),
-                            hhost, hport, fp8, mtp, max_ctx, histories
+                            hhost, hport, fp8, mtp, max_ctx, histories, overflow_mib
                         )?
                     }
                 }

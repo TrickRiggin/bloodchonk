@@ -51,9 +51,11 @@ set -o pipefail
 4. Start the server from the controller. The wrapper launches all four ranks asynchronously. Allow time for weight loading, then check the endpoint on rank 0.
 
 ```bash
-# serve HTTP_PORT DENSE_FORMAT MTP CONTEXT FABRIC_PORT HISTORIES
-./scripts/sparks.sh serve 8888 fp8 1 131072 29557 8
+# serve HTTP_PORT DENSE_FORMAT MTP CONTEXT FABRIC_PORT HISTORIES OVERFLOW_MIB
+./scripts/sparks.sh serve 8888 fp8 1 131072 29557 8 2048
 ```
+
+This example keeps eight active histories and gives older conversations another 2,048 MiB **per Spark**. Omit the last argument or use `0` to disable compact storage. The count of older chats depends on their lengths. The server reports both settings when it is ready.
 
 ```bash
 ssh willow 'curl -fsS http://127.0.0.1:8888/health'
@@ -79,6 +81,7 @@ Check `~/model-lab-data/logs/bloodchonk_serve.log` on each rank. Once requests h
 - **Prefill.** [engine.blood](engine.blood) batches up to 16,384 prompt rows. GPU kernels overlap projections and expert work with ring transfers. Long batches partition residual work by row, keep the original rank summation order and write selected projections straight to the registered network buffer.
 - **Decode.** [server.blood](server.blood) adapts how many tokens to propose. A compact signed index shortlists vocabulary entries for the **draft only**. Matching prompt passages or previous guesses from the same request can supply longer proposals. The target scores the full vocabulary, accepts only a matching greedy prefix and restores the recurrent state at the first disagreement. Set `MTP=0` for plain greedy decoding.
 - **Prefix reuse.** The default eight histories retain attention rows, up to 96 recurrent checkpoints each and a saved state after the hidden opening marker. A separate work area handles rewinds without losing a longer chat. The cache matches token IDs, so stable system text and an unchanged transcript help. Exact retries still run target verification. Use fewer histories to trade reuse for memory.
+- **Older conversations.** [Compact storage](overflow.blood) keeps only the attention rows used by an evicted prompt, its end state and, when available and space permits, the boundary before the last question or after the system prompt. This lets a changed question reuse the part that still matches. The oldest records get overwritten as the buffer wraps. A record too large to fit is skipped. Previous replies can supply draft tokens for exact retries. Every proposed token still goes through the target.
 - **Scope.** Generation runs one request at a time. The cache is shared across requests in one process. Use it on a trusted endpoint. The API implements a subset of chat completions, with no sampling, tool execution, image processing or persistent session storage.
 
 ### Code map

@@ -10,6 +10,8 @@ import json
 import time
 from urllib.parse import urlsplit
 
+from serve_bench import turnover_count
+
 MODEL = "nemochonk-flash-422b"
 
 
@@ -67,7 +69,7 @@ def read_stream(response):
     raise AssertionError("stream ended without [DONE]")
 
 
-def exercise(url, context, histories, full_context):
+def exercise(url, context, histories, full_context, overflow_mib=0):
     def chat(label, rows, hit=None, length=None, count=12):
         t0 = time.perf_counter()
         body = post(url, rows, count)
@@ -93,7 +95,7 @@ def exercise(url, context, histories, full_context):
         return choice
 
     def flush(group):
-        for n in range(histories):
+        for n in range(turnover_count(histories, overflow_mib)):
             chat(f"fill-{group}-{n}", [user(f"{n} {group} " + "empty " * 9)], count=1)
 
     flush("first")
@@ -141,7 +143,10 @@ def exercise(url, context, histories, full_context):
     assert first["prompt_tokens_details"]["cached_tokens"] == first["prompt_tokens"]
     chat("lru-replace", pool[-1], 0, count=1)
     chat("lru-survives", pool[0], first["prompt_tokens"], count=1)
-    chat("lru-evicted", pool[1], 0, count=1)
+    # One short prompt fits in 15 MiB, with or without the MTP cache.
+    # Re-reading an evicted chat should restore its terminal state when possible.
+    victim = first["prompt_tokens"] if overflow_mib >= 15 else 0
+    chat("lru-evicted", pool[1], victim, count=1)
 
     # A request ending at a previous turn must preserve every extended
     # history, including when the LRU is already full.
@@ -191,6 +196,16 @@ def exercise(url, context, histories, full_context):
         assert chat("near-limit-rewind", near, context - 8, context - 8, count=16) == part
         for full, final in zip(branches, choices):
             assert chat("at-limit-retry", full, context, context, count=16) == final
+
+        # Trigger a circular overwrite with the largest possible prompt.
+        # One record needs the terminal TP4 checkpoint, 12 attention layers
+        # and (when enabled) the shifted draft rows. At 128K this exercises
+        # two consecutive restores of >1 GiB with a 2 GiB pool.
+        packed = 14_808_064 + 660 * (13 * context - 1)
+        if overflow_mib * 2**20 >= packed:
+            chat("push-full-out", [user("Make room for a new conversation.")], 0, count=1)
+            for i in range(min(histories, 2)):
+                assert chat("restore-full", branches[i], context, context, count=16) == choices[i]
     post(url, question, 0, status=400)
     invalid = post(url, [user(" north" * (context-2))], 1, status=400)
     assert str(context+1) in invalid["error"]["message"]
@@ -203,7 +218,11 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:8888/v1")
     parser.add_argument("--context", type=int, default=131072, help="context configured on the tested server")
     parser.add_argument("--histories", type=int, default=8, help="server's configured prefix bank count")
+    parser.add_argument("--overflow-mib", type=int, default=0,
+                        help="server's configured compact prefix memory in MiB")
     parser.add_argument("--full-context", action="store_true",
                         help="also prefill to capacity and verify retries on the final KV row")
     args = parser.parse_args()
-    exercise(urlsplit(args.url), args.context, args.histories, args.full_context)
+    if args.overflow_mib < 0 or args.histories < 1:
+        parser.error("set a positive count of histories and a nonnegative overflow capacity")
+    exercise(urlsplit(args.url), args.context, args.histories, args.full_context, args.overflow_mib)

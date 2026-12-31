@@ -141,6 +141,10 @@ EOF
       h="${SPARKS[$idx]}"
       launch_args=("$idx" 4 "$MASTER_IP" "$FPORT" 127.0.0.1 "$HTTP_PORT" "$MODE" "$MTP" "$MAX_CTX")
       if [[ -n "${6:-}" ]]; then launch_args+=("$6"); fi
+      if [[ -n "${7:-}" ]]; then
+        if [[ -z "${6:-}" ]]; then echo "Specify histories before overflow MiB" >&2; exit 2; fi
+        launch_args+=("$7")
+      fi
       printf -v args '%q ' "${launch_args[@]}"
       printf -v remote_cmd '%q' "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && exec ./bloodchonk_bin serve \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $args"
       ssh -n -o BatchMode=yes "$h" "mkdir -p ~/model-lab-data/logs || exit 1

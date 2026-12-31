@@ -55,7 +55,8 @@ pub struct WorkBufs {
     pub idx_kw: u64         // [M, 136] BF16
     pub idx_q_fp8: u64      // [M, 8 * 128] U8
     pub idx_weff: u64       // [M, 8] F32
-    pub idx_scores: u64     // [M, max_ctx] F32
+    pub idx_scores: u64     // prefill scratch base, also available during cache selection
+    pub scratch_bytes: u64
     pub topk_idx: u64       // [M, 2048] I32
     pub valid_cnt: u64      // [M] I32
     pub mid_o: u64          // [M, heads_local, 8, 256] F32
@@ -194,7 +195,8 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
     let shared_off = dense_off + halves * dense_i_l
     let layers = shared_off + halves * moe_i_l
     let scores = score_rows * max_ctx.to_u64() * 4
-    let scratch = alloc_track(if scores > layers { scores } else { layers }, mut allocs)
+    let scratch_bytes = if scores > layers { scores } else { layers }
+    let scratch = alloc_track(scratch_bytes, mut allocs)
 
     // A draft step begins after the previous target block has finished.
     // Reuse the three wide residuals for the concatenation and draft
@@ -231,6 +233,7 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
         idx_q_fp8:  alloc_track(mu * 1024, mut allocs),
         idx_weff:   alloc_track(mu * 8 * 4, mut allocs),
         idx_scores: scratch,
+        scratch_bytes: scratch_bytes,
         topk_idx:   alloc_track(mu * 2048 * 4, mut allocs),
         valid_cnt:  alloc_track(mu * 4, mut allocs),
         mid_o:      alloc_track(dec_mu * dsa_h_l * 8 * 256 * 4, mut allocs),
@@ -514,10 +517,7 @@ pub fn prefix_match(c: PrefixCache, prompt: Vec<i64>) -> i32 {
     let best: i32 = 0
     for pos in c.ckpt_pos {
         if pos > lcp { break }
-        let tail = pos % PREFILL_BASE
-        // The first shifted MTP input is a boundary projection, so
-        // nine prompt rows have only eight batched draft inputs.
-        if pos == n || tail == 0 || tail > 9 { best = pos }
+        if usable_checkpoint(pos, n) { best = pos }
     }
     best
 }
@@ -578,8 +578,15 @@ pub fn create_histories(mut banks: Vec<PrefixCache>, mut states: Vec<KvState>, c
 // matching history, breaking ties by recency. Replace the LRU other bank.
 pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
                      prompt: Vec<i64>, seq: u64) -> u64 needs { BlCuda } {
+    let empty = create_overflow(0, 0, 0)
+    select_prefix(mut banks, states, prompt, seq, mut empty)
+}
+
+pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: Vec<i64>,
+                     seq: u64, mut pool: PrefixOverflow) -> u64 needs { BlCuda } {
     assert banks.len() > 1 && banks.len() == states.len()
     let histories = banks.len() - 1
+    pool.restored = false
     let best: u64 = 0
     let hit: i32 = 0
     for i in 0..histories {
@@ -597,6 +604,17 @@ pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
             hit = cp
         }
     }
+    // Promote the longest compact hit. Keep the rewind workspace intact.
+    if overflow_match(pool, prompt, hit) is .Some(index) {
+        let dst = 0u64
+        for i in 1..histories {
+            if banks[i].last_use < banks[dst].last_use { dst = i }
+        }
+        overflow_take(mut pool, index, mut banks[dst], states[dst])
+        assert prefix_match(banks[dst], prompt) > hit
+        banks[dst].last_use = seq
+        return dst
+    }
     let shorter = hit > 0 && hit.to_u64() < banks[best].tokens.len()
     if shorter && hit.to_u64() == prompt.len() {
         banks[best].last_use = seq
@@ -611,11 +629,14 @@ pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
         for i in 0..histories {
             if i != best && banks[i].last_use < banks[dst].last_use { dst = i }
         }
+        overflow_save(mut pool, banks[dst], states[dst])
         fork_prefix(mut banks, states, best, dst, hit, prompt)
         // Reusing an ancestor is a cache access too. Retain it across
         // sibling edits, including the checkpoints before their fork.
         banks[best].last_use = seq
         best = dst
+    } else if hit == 0 || shorter {
+        overflow_save(mut pool, banks[best], states[best])
     }
     banks[best].last_use = seq
     best

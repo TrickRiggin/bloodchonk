@@ -433,7 +433,7 @@ priv fn emit_tok_rank0(
 
 pub fn cmd_serve(
     pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, fabric_port: i32,
-    http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32, histories: u64
+    http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32, histories: u64, overflow_mib: u64
 ) -> u8
     needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, BlCuda, BlFabric }
     fails { std.sys.IoError, LoadError }
@@ -464,6 +464,7 @@ pub fn cmd_serve(
     let caches: Vec<PrefixCache> = []
     create_histories(mut caches, mut states, histories, PREFIX_MAX_CKPTS, max_ctx, world, use_mtp)
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
+    let pool = create_overflow(overflow_mib * 1048576, b_pf.idx_scores, b_pf.scratch_bytes)
     let verify = create_verifier(max_ctx, world, use_mtp)
     let b1 = create_work_bufs(1, max_ctx, world)
     let d_h_anchor = BlCuda.alloc(H.to_u64() * 2)
@@ -472,7 +473,7 @@ pub fn cmd_serve(
     let req_seq: u64 = 0
     if rank == 0 {
         let vgib = w.total_vram_bytes.to_f64() / (1024.0 * 1024.0 * 1024.0)
-        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp=$use_mtp ctx=$max_ctx chunk=$PREFILL_CHUNK pfx_banks=$histories pfx_ckpts=$PREFIX_MAX_CKPTS ${vgib}GiB/Spark in ${load_s}s)\n")?
+        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp=$use_mtp ctx=$max_ctx chunk=$PREFILL_CHUNK pfx_banks=$histories pfx_ckpts=$PREFIX_MAX_CKPTS overflow_mib=$overflow_mib ${vgib}GiB/Spark in ${load_s}s)\n")?
         std.sys.Stdio.write_out("Listening on http://$http_host:$http_port/v1/chat/completions\n")?
 
         let addr = std.sys.SocketAddr.parse_ip(http_host, http_port) catch {
@@ -517,7 +518,7 @@ pub fn cmd_serve(
                 assert BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) == 0
 
                 let tr0 = BlCuda.timer_ns()
-                let bank = prefix_select(mut caches, states, prompt, req_seq)
+                let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool)
                 let prefix = if creq.stream { sse_prefix(req_id, creq.model, created) } else { "" }
                 let nodelay = creq.stream && stream_nodelay(client)
                 let initial = ""
@@ -589,7 +590,7 @@ pub fn cmd_serve(
                 }
                 let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
                 std.sys.Net.close_quiet(move client)
-                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay\n") catch {
+                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()}\n") catch {
                     e => { std.sync.Channel.close(jobs); std.tasks.Task.cancel(move io); fail e }
                 }
             }
@@ -613,7 +614,7 @@ pub fn cmd_serve(
             for t in p32 { prompt.push(t.to_i64()) }
 
             req_seq += 1
-            let bank = prefix_select(mut caches, states, prompt, req_seq)
+            let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool)
             let st = states[bank]
             let hit_toks: i32 = 0
             let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, do_mtp, d_h_anchor, mut hit_toks)
@@ -634,6 +635,7 @@ pub fn cmd_serve(
     }
 
     assert BlCuda.free(d_h_anchor) == 0
+    free_overflow(pool)
     for cache in caches { free_prefix_cache(cache) }
     free_work_bufs(b1); free_work_bufs(verify); free_work_bufs(b_pf)
     for st in states { free_kv_state(st) }

@@ -1,0 +1,207 @@
+namespace bloodchonk
+
+// Compact evictions. Each record contains only the live attention rows
+// and the terminal checkpoint. When it fits, retain the boundary before
+// the last question too. Generated rows never enter the prompt state.
+// Variable-sized records share one circular device allocation per rank.
+// All ranks choose offsets from the same token IDs and lengths.
+pub struct PackedPrefix {
+    pub offset: u64
+    pub bytes: u64
+    pub seed: i32
+    pub branch: i32
+    pub branch_seed: i32
+    pub tokens: Vec<i64>
+    pub retry_draft: Vec<i32>
+}
+
+pub struct PrefixOverflow {
+    pub base: u64
+    pub capacity: u64
+    pub cursor: u64
+    pub entries: Vec<PackedPrefix>
+    pub restored: bool
+    pub scratch: u64
+    pub scratch_bytes: u64
+}
+
+pub fn create_overflow(bytes: u64, scratch: u64, scratch_bytes: u64) -> PrefixOverflow needs { BlCuda } {
+    let base = if bytes == 0 { 0u64 } else { BlCuda.alloc(bytes) }
+    assert bytes == 0 || base != 0
+    PrefixOverflow { base: base, capacity: bytes, cursor: 0, entries: [], restored: false,
+                     scratch: scratch, scratch_bytes: scratch_bytes }
+}
+
+pub fn free_overflow(pool: PrefixOverflow) needs { BlCuda } {
+    if pool.base != 0 { assert BlCuda.free(pool.base) == 0 }
+}
+
+pub fn usable_checkpoint(pos: i32, end: i32) -> bool {
+    // A very short final chunk and the start of a longer chunk can
+    // have different reduction orders, including the shifted MTP rows.
+    let tail = pos % PREFILL_BASE
+    pos == end || tail == 0 || tail > 9
+}
+
+pub fn overflow_match(pool: PrefixOverflow, prompt: Vec<i64>, hot: i32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let longest = hot.to_u64()
+    for i in 0..pool.entries.len() {
+        let entry = pool.entries[i]
+        let count = entry.tokens.len()
+        if count <= longest { continue }
+        let n = prompt.len()
+        let full = count <= n && usable_checkpoint(count.to_i32(), n.to_i32())
+        let branch = entry.branch.to_u64()
+        if !full && (branch <= longest || branch > n) { continue }
+        let limit = if full { count } else { branch }
+        let j = 0u64
+        while j < limit && entry.tokens[j] == prompt[j] { j += 1 }
+        let hit = if j == count { count } else if j >= branch { branch } else { 0u64 }
+        if hit > longest {
+            best = .Some(i)
+            longest = hit
+            if hit == n { break }
+        }
+    }
+    best
+}
+
+priv fn checkpoint_bytes(c: PrefixCache) -> u64 {
+    (c.conv_bytes_layer + c.ssm_bytes_layer) * N_GDP.to_u64() + H.to_u64() * 2
+}
+
+pub fn packed_size(c: PrefixCache, st: KvState, count: u64) -> u64 {
+    assert count > 0
+    let row = (DSA_FP8_ROW_BYTES + IDX_ROW_BYTES).to_u64()
+    let mtp = if st.mtp_kv != 0 { count - 1 } else { 0u64 }
+    checkpoint_bytes(c) + (N_DSA.to_u64() * count + mtp) * row
+}
+
+priv fn transfer(mut cursor: u64, live: u64, bytes: u64, restore: bool) needs { BlCuda } {
+    if restore { assert BlCuda.copy_d2d(live, cursor, bytes) == 0 }
+    else { assert BlCuda.copy_d2d(cursor, live, bytes) == 0 }
+    cursor += bytes
+}
+
+priv fn transfer_checkpoint(start: u64, c: PrefixCache, slot: u64, restore: bool) needs { BlCuda } {
+    let ptr = start
+    let cb = c.conv_bytes_layer * N_GDP.to_u64()
+    let sb = c.ssm_bytes_layer * N_GDP.to_u64()
+    let hb = H.to_u64() * 2
+    transfer(mut ptr, c.ckpt_conv + slot * cb, cb, restore)
+    transfer(mut ptr, c.ckpt_ssm + slot * sb, sb, restore)
+    transfer(mut ptr, c.ckpt_last_h + slot * hb, hb, restore)
+    assert ptr == start + checkpoint_bytes(c)
+}
+
+priv fn transfer_prefix(start: u64, bytes: u64, c: PrefixCache, st: KvState,
+                        slot: u64, count: u64, restore: bool) needs { BlCuda } {
+    assert count <= st.max_ctx.to_u64() && bytes == packed_size(c, st, count)
+    transfer_checkpoint(start, c, slot, restore)
+    let ptr = start + checkpoint_bytes(c)
+    let kv = DSA_FP8_ROW_BYTES.to_u64()
+    let ix = IDX_ROW_BYTES.to_u64()
+    for j in 0..N_DSA.to_u64() {
+        transfer(mut ptr, st.dsa_kv[j], count * kv, restore)
+        transfer(mut ptr, st.idx_k[j], count * ix, restore)
+    }
+    if st.mtp_kv != 0 && count > 1 {
+        transfer(mut ptr, st.mtp_kv, (count - 1) * kv, restore)
+        transfer(mut ptr, st.mtp_idx_k, (count - 1) * ix, restore)
+    }
+    assert ptr == start + bytes
+}
+
+// Keep similarly sized prompts in the same space on successive laps.
+// With a byte-packed ring, a single extra token can erase the next record.
+pub fn reserved_size(bytes: u64) -> u64 {
+    ((bytes + 1048575) / 1048576) * 1048576
+}
+
+// Save the victim before replacing its device state. Only if the write
+// would overlap the winning record, borrow idle prefill scratch to move
+// it out of the way. Every transfer uses the same ordered CUDA stream.
+priv fn store_prefix(mut pool: PrefixOverflow, c: PrefixCache, st: KvState,
+                     protect: u64, size: u64) -> u64 needs { BlCuda } {
+    let src = pool.base + protect
+    if pool.capacity == 0 || c.tokens.is_empty() { return src }
+    let n = c.tokens.len()
+    let main = packed_size(c, st, n)
+    if main > pool.capacity { return src }
+    let last = c.ckpt_pos.len() - 1
+    assert c.ckpt_pos[last].to_u64() == n
+    let slot = c.ckpt_slot[last].to_u64()
+    let branch = 0i32
+    let branch_slot = 0u64
+    let bytes = main
+    if c.max_ckpts >= 2 && main + checkpoint_bytes(c) <= pool.capacity {
+        for j in 0..last {
+            let pos = c.ckpt_pos[j]
+            if (pos == c.user_start || pos == c.system_end) && usable_checkpoint(pos, c.tokens.len().to_i32()) {
+                branch = pos
+                branch_slot = c.ckpt_slot[j].to_u64()
+            }
+        }
+        if branch > 0 { bytes += checkpoint_bytes(c) }
+    }
+    if bytes > pool.capacity - pool.cursor { pool.cursor = 0 }
+    let end = pool.cursor + bytes
+    if size > 0 && protect < end && pool.cursor < protect + size {
+        assert pool.scratch != 0 && size <= pool.scratch_bytes
+        assert BlCuda.copy_d2d(pool.scratch, src, size) == 0
+        src = pool.scratch
+    }
+    let i = pool.entries.len()
+    while i > 0 {
+        i -= 1
+        let offset = pool.entries[i].offset
+        if offset < end && pool.cursor < offset + pool.entries[i].bytes {
+            let _ = pool.entries.swap_remove(i) catch { _ => { assert false; return 0 } }
+        }
+    }
+    let start = pool.base + pool.cursor
+    transfer_prefix(start, main, c, st, slot, n, false)
+    if branch > 0 { transfer_checkpoint(start + main, c, branch_slot, false) }
+    pool.entries.push(PackedPrefix {
+        offset: pool.cursor, bytes: bytes, seed: c.seed_by_slot[slot],
+        branch: branch, branch_seed: c.seed_by_slot[branch_slot], tokens: c.tokens.clone(),
+        retry_draft: c.retry_draft.clone(),
+    })
+    let next = pool.cursor + reserved_size(bytes)
+    pool.cursor = if next < pool.capacity { next } else { pool.capacity }
+    src
+}
+
+pub fn overflow_save(mut pool: PrefixOverflow, c: PrefixCache, st: KvState) needs { BlCuda } {
+    let _ = store_prefix(mut pool, c, st, 0, 0)
+}
+
+pub fn overflow_take(mut pool: PrefixOverflow, index: u64, mut c: PrefixCache, st: KvState)
+    needs { BlCuda } {
+    let entry = pool.entries.swap_remove(index) catch { _ => { assert false; return } }
+    let src = store_prefix(mut pool, c, st, entry.offset, entry.bytes)
+    let n = entry.tokens.len()
+    let main = packed_size(c, st, n)
+    prefix_cache_clear(mut c)
+    if entry.branch > 0 {
+        assert c.max_ckpts >= 2 && entry.bytes == main + checkpoint_bytes(c)
+        transfer_checkpoint(src + main, c, 0, true)
+        c.ckpt_pos.push(entry.branch)
+        c.ckpt_slot.push(0)
+        c.seed_by_slot[0] = entry.branch_seed
+        let at = entry.branch.to_u64()
+        if entry.tokens[at] == INST_START { c.user_start = entry.branch }
+        if entry.tokens[at - 1] == SYS_END { c.system_end = entry.branch }
+    } else { assert entry.bytes == main }
+    let slot = c.ckpt_pos.len()
+    transfer_prefix(src, main, c, st, slot, n, true)
+    c.ckpt_pos.push(n.to_i32())
+    c.ckpt_slot.push(slot.to_i32())
+    c.seed_by_slot[slot] = entry.seed
+    c.tokens = entry.tokens
+    // A non-identical prompt discards these in prefix_cache_restore.
+    // An exact retry still verifies every guess with the target.
+    c.retry_draft = entry.retry_draft
+    pool.restored = true
+}

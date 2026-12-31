@@ -10,6 +10,12 @@ import urllib.parse
 from pathlib import Path
 
 
+def turnover_count(histories, overflow_mib):
+    # Even a one-token prefix has >14 MiB of recurrent state at TP4.
+    # Add one for the unused end of the circular buffer on wrap.
+    return histories + (overflow_mib // 14 + 1 if overflow_mib else 0)
+
+
 def cases(long=True):
     def swap(text, count):
         return [{"role": "user", "content": text}], count
@@ -77,19 +83,28 @@ def service_orders():
     yield "switch-edit", follow[:-1] + [ask_order(new_a)], 1024, codes_a[new_a]
 
 
-def rotated_orders():
-    """Come back to each sheet after seven intervening conversations."""
-    for follow in (False, True):
-        for i in range(8):
+def rotated_orders(sheets=8, edit=False):
+    """Return to each distinct conversation with a new question."""
+    for label in (("open", "follow", "edit") if edit else ("open", "follow")):
+        for i in range(sheets):
             base = 32000 + 5000 * i
             sheet, codes = order_sheet(base)
-            first = base + (17 * i + 29) * 7
-            second = base + (140 - 16 * i) * 7
+            first_row = (17 * i + 29) % len(codes)
+            second_row = (140 - 16 * i) % len(codes)
+            if first_row == second_row:
+                second_row = (second_row + 1) % len(codes)
+            first = base + first_row * 7
+            target = first
             messages = [sheet, ask_order(first)]
-            if follow:
-                messages += [{"role": "assistant", "content": codes[first]}, ask_order(second)]
-            label = "follow" if follow else "open"
-            yield f"{label}-{i+1}", messages, 1024, codes[second if follow else first]
+            if label != "open":
+                row = second_row
+                if label == "edit":
+                    row = (53 * i + 81) % len(codes)
+                    while row in (first_row, second_row):
+                        row = (row + 1) % len(codes)
+                target = base + row * 7
+                messages += [{"role": "assistant", "content": codes[first]}, ask_order(target)]
+            yield f"{label}-{i+1}", messages, 1024, codes[target]
 
 
 def request(url, messages, count, expected=None):
@@ -152,22 +167,32 @@ if __name__ == "__main__":
     suite.add_argument("--decode-only", action="store_true")
     suite.add_argument("--orders", action="store_true",
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
-    suite.add_argument("--rotate-orders", action="store_true",
-                       help="open eight dispatch sheets and come back to each for a new pickup code")
+    suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
+                       help="open dispatch sheets (default 8) and return for a different code on each")
+    parser.add_argument("--edit-orders", action="store_true",
+                        help="with --rotate-orders, replace each final question on a third pass")
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--reference", type=Path, help="compare all streamed pieces with a previous JSONL run")
     parser.add_argument("--histories", type=int, default=8, help="history count for --isolate-prefill")
+    parser.add_argument("--overflow-mib", type=int, default=0,
+                        help="server's compact prefix memory in MiB for --isolate-prefill")
     parser.add_argument("--isolate-prefill", action="store_true",
                         help="evict all histories with unique short prompts before each pp case")
     args = parser.parse_args()
+    if args.edit_orders and args.rotate_orders is None:
+        parser.error("--edit-orders requires --rotate-orders")
+    if args.overflow_mib < 0 or args.histories < 1:
+        parser.error("set a positive count of histories and a nonnegative overflow capacity")
     reference = {}
     if args.reference:
         for line in args.reference.read_text().splitlines():
             row = json.loads(line)
             reference[row["case"]] = row
     seen = set()
-    if args.rotate_orders:
-        rows = rotated_orders()
+    if args.rotate_orders is not None:
+        if args.rotate_orders < 1:
+            parser.error("--rotate-orders needs at least one sheet")
+        rows = rotated_orders(args.rotate_orders, args.edit_orders)
     elif args.orders:
         rows = service_orders()
     else:
@@ -175,7 +200,7 @@ if __name__ == "__main__":
     for name, messages, count, expected in rows:
         if not args.only or name in args.only:
             if name.startswith("pp") and args.isolate_prefill:
-                for i in range(args.histories):
+                for i in range(turnover_count(args.histories, args.overflow_mib)):
                     request(args.url, [{"role": "user", "content": f"{i} {name}"}], 4)
             result = dict(case=name, **request(args.url, messages, count, expected))
             print(json.dumps(result), flush=True)

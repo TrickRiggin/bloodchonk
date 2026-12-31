@@ -33,6 +33,18 @@ A second workload opens eight distinct 156-order sheets, then revisits them in t
 
 The original engine hit **0 of 8** previous prompts. The tuned server reused the complete first prompt on **8 of 8**, reading only 17–18 new tokens per follow-up. Another 128 identical retries across those histories reproduced the full output streams. The eight histories share a single sequential server. After the first 16 requests, all 128 retries hit their complete prompts. Process memory and open file counts were unchanged across five samples during those retries.
 
+### Returning to older conversations
+
+We rotated through 32 different dispatch sheets, asked a new question on each, then edited each second question. The comparison here starts from the **already tuned eight-history server** with the revised HTTP reader. It had to reread each sheet by the time we came back. The next build shares temporary buffers and adds 2,048 MiB of compact storage per rank. Both ran once with a 131,072-token context. All 96 pickup codes were distinct and correct. The two builds produced identical streams, including reasoning.
+
+| Median of 32 requests | Prompt hits | First text | First answer | Finished |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 0 → 0 | 2,314.2 → 2,320.8 ms | 3,204.1 → 3,214.5 ms | 3,242.2 → 3,253.1 ms |
+| Follow-up | 0 → 32 | 2,357.8 → 125.1 ms | 3,228.5 → 983.7 ms | 3,266.2 → 1,026.1 ms |
+| Edit | 0 → 32 | 2,346.2 → 116.8 ms | 3,145.8 → 899.7 ms | 3,193.0 → 942.6 ms |
+
+The follow-ups reused 218,871 tokens and read 557 new ones. The edits reused 219,012 and read 416, exactly 13 per edit. A separate pass repeated those edited requests. All 32 matched their original streams after promotion from compact storage. Median first text was 41.2 ms and first answer was 278.8 ms. These were exact retries.
+
 ## Fresh decode
 
 The replay command clears history before every fresh pass and synchronizes the four ranks. Each prompt has a 256-token output budget. The rate counts the 255 tokens after the prefill seed, including any reasoning tokens. Plain greedy is one run per prompt. Speculative rates are medians of three independent runs per prompt. A separate 96-token warmup is excluded.
@@ -155,7 +167,11 @@ On an isolated four-Spark run through a loopback SSH forward, [the same client t
 
 The 131,072-token test used eight resident histories, 96 recurrent checkpoints per history, and a separate rewind workspace. Each resident history uses approximately 2.40 GiB per Spark for attention and recurrent state at this capacity. The rewind workspace adds approximately 1.09 GiB. The model, including the draft index, uses 58.65 GiB per Spark. After the same dispatch tests, `nvidia-smi` reported **89,347 MiB (87.25 GiB)** for the server on each Spark, up from 63,091 MiB (61.61 GiB). This includes weights, caches, work buffers, communication storage and the CUDA runtime.
 
-The old rollout kept one history and 64 checkpoints. More histories use more memory. Reducing the last argument of `serve` reduces the history count. The model still generates one response at a time. It caches exact prefixes in GPU memory across requests and discards them at shutdown. Decoded rows that would change cold prefill arithmetic are never substituted for prompt rows.
+The original rollout kept one history and 64 checkpoints. With shared scratch and 2,048 MiB of compact storage, the 32-chat test used **89,081 MiB per rank**, down 266 MiB from the earlier eight-history server. The sixth argument of the serve wrapper sets active histories. Its optional seventh argument sets compact storage in MiB per rank and defaults to zero.
+
+A compact record stores a 14,808,064-byte final checkpoint plus 8,580 bytes per prompt token with speculation enabled, less one 660-byte shifted row. A saved question boundary costs another checkpoint. The circular buffer rounds placements up to whole MiB. Actual capacity depends on prompt length, the presence of those boundaries and the order in which records expire.
+
+The model still generates one response at a time. It caches exact prefixes in GPU memory across requests and discards them at shutdown. Decoded rows that would change cold prefill arithmetic are never substituted for prompt rows.
 
 These are measurements on one four-node ring. They do not characterize concurrent throughput, sampled decoding, other checkpoints or the model's full architectural context limit.
 
@@ -215,11 +231,15 @@ python3 tests/serve_bench.py --isolate-prefill > /tmp/bloodchonk-before.jsonl
 python3 tests/serve_bench.py --orders > /tmp/bloodchonk-orders-before.jsonl
 python3 tests/serve_bench.py --rotate-orders > /tmp/bloodchonk-eight-before.jsonl
 
-# After starting the new server, check both workloads and all eight histories.
-python3 tests/serve_bench.py --isolate-prefill --reference /tmp/bloodchonk-before.jsonl
+# Save the rotation with just eight histories before enabling compact storage.
+python3 tests/serve_bench.py --rotate-orders 32 --edit-orders > /tmp/bloodchonk-32-before.jsonl
+
+# After starting the tuned server with eight histories and 2,048 MiB of compact storage.
+python3 tests/serve_bench.py --isolate-prefill --overflow-mib 2048 --reference /tmp/bloodchonk-before.jsonl
 python3 tests/serve_bench.py --orders --reference /tmp/bloodchonk-orders-before.jsonl
 python3 tests/serve_bench.py --rotate-orders --reference /tmp/bloodchonk-eight-before.jsonl
-python3 tests/test_serving.py --full-context
+python3 tests/serve_bench.py --rotate-orders 32 --edit-orders --reference /tmp/bloodchonk-32-before.jsonl
+python3 tests/test_serving.py --full-context --overflow-mib 2048
 python3 tests/test_responsiveness.py
 ```
 
