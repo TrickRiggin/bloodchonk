@@ -523,6 +523,22 @@ For each estimate we resampled 6,000 times, drawing complete repeats within each
 
 Every pair agreed on token IDs, all final hidden rows, convolution and recurrent state, every new attention and index row, and the state after rolling back to a selected row. The [network test](tests/test_fabric.py) also checked 24 pipelined decode reductions on the four machines. All 32 projection comparisons passed under each of Compute Sanitizer's memory, synchronization and race checks. The build added eight GPU functions and retained the normalized instructions of all 222 preexisting kernels.
 
+### Computing the small local projection in the same launch
+
+The shortcut reads the previous block's output. The GDP decay and beta projection (40 columns) or the indexer's keys and weights (136 columns) read the current normalized input. Both inputs are ready at the beginning of a short decode step. Separate blocks in [one GPU launch](cuda/bc_dense.cu) now handle these two jobs. Only the shortcut output crosses the network.
+
+We compared the complete target step with the previous direct-send path. Each of 32 combinations of context length and batch width ran on 12 inputs, once in each order. All 768 pairs matched on token IDs, hidden vectors, recurrent state and newly written attention and index rows. The [kernel checks](tests/test_exact.py) also compare both local projections with separate calls and check guard bytes at four output alignments.
+
+| Prefix tokens | Separate launches, ms | Combined, ms |
+| ---: | ---: | ---: |
+| 128 | 37.019 | 36.498 |
+| 6,840 | 38.667 | 38.020 |
+| 32,640 | 39.290 | 38.819 |
+| 121,846 | 40.447 | 40.046 |
+| Equal mix of contexts | 38.855 | 38.345 |
+
+Using the same observed width mix as the direct-send measurement, target throughput improved **1.33%** (paired bootstrap 95% interval **0.99–1.67%**, resampling both orders together within each context). The test excludes drafting and text streaming. The build replaced the eight shortcut kernels and preserved the normalized instructions of all 222 other kernels.
+
 ### Sharing attention rows across heads
 
 [The attention kernel](cuda/bc_attn.cu) loads each group of selected key and value rows into shared memory. A warp can then reuse the same unpacked FP8 values for one, two or four query heads. Each head keeps its own running maximum, denominator and output, and consumes the values in their original order.

@@ -224,8 +224,6 @@ __global__ void bc_gemv_channels(
     }
 }
 
-// Each warp produces a single channel. Gather eight channels in the
-// block before storing them contiguously in the mapped send buffer.
 // Scattered writes to the registered buffer slowed down decode on GB10.
 // Gather sixteen adjacent outputs in shared memory and write two aligned
 // vectors per row. The dot product is unchanged.
@@ -267,12 +265,24 @@ extern "C" int32_t bc_project_decode(uint64_t x, uint64_t w, uint64_t scale, uin
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
-// The FP32 gate rows come first, followed by the BF16 latent rows.
+// The first 512 channels read the shortcut. Each block gathers eight
+// channels for contiguous writes to the network slot, with all FP32 gate
+// rows first and BF16 latent rows second. Independent blocks in the same
+// grid read the normalized stream and compute the local GDP decay and
+// beta projection or the indexer's key and weights. No extra transfer.
 template<int M, int W>
-__global__ void bc_shortcut_gemv(const __nv_bfloat16* x, const __nv_bfloat16* gate,
-                                 const uint8_t* down, const float* scale, uint8_t* y) {
+__global__ void bc_shortcut_side_kernel(
+    const __nv_bfloat16* x, const __nv_bfloat16* gate, const uint8_t* down,
+    const float* scale, uint8_t* y, const __nv_bfloat16* src,
+    const __nv_bfloat16* weight, __nv_bfloat16* out, int n
+) {
+    static_assert(W == 8);
     __shared__ __align__(16) uint8_t tile[M * W * sizeof(float)];
     const int first = blockIdx.x * W;
+    if (first >= 512) {
+        bc_gemv_row<M, false, false, false>(blockIdx.x - 512 / W, src, weight, nullptr, out, n, 5632, 0, 0);
+        return;
+    }
     const int i = threadIdx.x;
     auto* dst = reinterpret_cast<uint32_t*>(y);
     const auto* data = reinterpret_cast<const uint32_t*>(tile);
@@ -294,13 +304,17 @@ __global__ void bc_shortcut_gemv(const __nv_bfloat16* x, const __nv_bfloat16* ga
     }
 }
 
-extern "C" int32_t bc_project_shortcut(uint64_t x, uint64_t gate, uint64_t down,
-                                      uint64_t scale, uint64_t y, int32_t m) {
+extern "C" int32_t bc_project_side(
+    uint64_t x, uint64_t gate, uint64_t down, uint64_t scale, uint64_t y, int32_t m,
+    uint64_t src, uint64_t weight, uint64_t out, int32_t n
+) {
+    if (!src || !weight || !out || (n != 40 && n != 136)) return -1;
     if (!x || !gate || !down || !scale || !y || (y & 3) || m < 1 || m > 8 || bc_wide_suffix) return -1;
     constexpr int warps = 8;
     auto launch = [&](auto size) {
-        bc_shortcut_gemv<decltype(size)::value, warps><<<512 / warps, warps * 32, 0, bc_get_stream()>>>(
-            (const __nv_bfloat16*)x, (const __nv_bfloat16*)gate, (const uint8_t*)down, (const float*)scale, (uint8_t*)y);
+        bc_shortcut_side_kernel<decltype(size)::value, warps><<<(512 + n) / warps, warps * 32, 0, bc_get_stream()>>>(
+            (const __nv_bfloat16*)x, (const __nv_bfloat16*)gate, (const uint8_t*)down, (const float*)scale, (uint8_t*)y,
+            (const __nv_bfloat16*)src, (const __nv_bfloat16*)weight, (__nv_bfloat16*)out, n);
     };
     switch (m) {
         case 1: launch(std::integral_constant<int, 1>{}); break;

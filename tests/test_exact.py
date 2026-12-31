@@ -111,7 +111,7 @@ class Check:
 def shortcut(c):
     # Check both packed strides and both result types. Each rank has
     # different weights, with the same layout and FP8 row scales.
-    lib.bc_project_shortcut.argtypes = [C.c_uint64]*5 + [C.c_int32]
+    lib.bc_project_side.argtypes = [C.c_uint64]*5 + [C.c_int32] + [C.c_uint64]*3 + [C.c_int32]
     k = 5632
     for m in range(1, 9):
         x = c.put(bfloat((m, k)))
@@ -120,22 +120,32 @@ def shortcut(c):
         scale = c.put(rng.random(384, dtype=np.float32))
         size = m * (128*4 + 384*2)
         guard = np.full(128, 0xa5, dtype=np.uint8)
-        # All four FP32-aligned residues must support the same layout.
-        for offset in (0, 4, 8, 12):
-            out = c.put(np.full(offset + size + guard.size * 2, 0xa5, np.uint8)) + guard.size + offset
-            latent = out + m * 128 * 4
+        src = c.put(bfloat((m, k)))
+        for n in (40, 136):
+            w = c.put(bfloat((n, k)))
+            aux = c.put(np.full(m * n * 2 + guard.size * 2, 0xa5, np.uint8)) + guard.size
+            # The registered shortcut buffer is only guaranteed 4-byte alignment.
+            for offset in (0, 4, 8, 12):
+                out = c.put(np.full(offset + size + guard.size * 2, 0xa5, np.uint8)) + guard.size + offset
+                latent = out + m * 128 * 4
 
-            def run(impl):
-                if impl is lib:
-                    c.call(impl, "bc_project_shortcut", x, gate, down, scale, out, m)
-                else:
-                    c.call(impl, "bc_linear_f32", x, gate, 0, out, m, 128, k)
-                    c.call(impl, "bc_linear", x, down, scale, latent, m, 384, k)
+                def run(impl):
+                    if impl is lib:
+                        c.call(impl, "bc_project_side", x, gate, down, scale, out, m, src, w, aux, n)
+                    else:
+                        c.call(impl, "bc_linear_f32", x, gate, 0, out, m, 128, k)
+                        c.call(impl, "bc_linear", x, down, scale, latent, m, 384, k)
+                        c.call(impl, "bc_linear", src, w, 0, aux, m, n, k)
 
-            c.compare(f"shortcut m={m} offset={offset}", run,
-                      [(out, (m, 128), np.float32), (latent, (m, 384), np.uint16)], 100 if not offset else 0)
-            for addr in (out - guard.size, out + size):
-                assert np.array_equal(guard, gpu_download(addr, guard.shape, guard.dtype))
+                c.compare(f"shortcut-{n} m={m} offset={offset}", run,
+                          [(out, (m, 128), np.float32), (latent, (m, 384), np.uint16),
+                           (aux, (m, n), np.uint16)], 100 if not offset else 0)
+                for addr in (out - guard.size, out + size, aux - guard.size, aux + m * n * 2):
+                    assert np.array_equal(guard, gpu_download(addr, guard.shape, guard.dtype))
+            for invalid in (0, n - 1, n + 1, 512):
+                assert lib.bc_project_side(x, gate, down, scale, out, m, src, w, aux, invalid) != 0
+            for invalid in (0, 9):
+                assert lib.bc_project_side(x, gate, down, scale, out, invalid, src, w, aux, n) != 0
         c.release()
 
 

@@ -1009,6 +1009,7 @@ pub fn forward_chunk(
         let blk = w.blocks[spec.block_idx.to_u64()]
 
         let partition = spec.ffn_kind == FFN_MOE && tp == 4
+        let side = false
         let slot = if partition { BlFabric.shortcut_slot(exchanged) } else { 0u64 }
         if partition {
             // Both projections consume the shortcut from the preceding block.
@@ -1027,9 +1028,16 @@ pub fn forward_chunk(
                 let gate_w = blk.gate_w + (w.rank * gates * H).to_u64() * 2
                 let down = blk.down_proj + off * H.to_u64() * stride
                 if compute_all_logits && m <= 8 && scale != 0 {
-                    // Decode and verification write both projections
-                    // straight into this rank's aligned send slot.
-                    assert BlCuda.project_shortcut(buf.sc_in, gate_w, down, scale, slot, m) == 0
+                    // A short decode has its entire attention input
+                    // already available. Include the independent narrow
+                    // projection in the shortcut launch.
+                    assert pending_input == 0
+                    let weight = if spec.is_gdp { blk.gdp_w_decay_beta } else { blk.idx_wk_weights }
+                    let out = if spec.is_gdp { buf.gdp_db } else { buf.idx_kw }
+                    let n = if spec.is_gdp { gdp_h_l * 4 } else { 136i32 }
+                    assert BlCuda.project_side(buf.sc_in, gate_w, down, scale, slot, m,
+                                               buf.x_in, weight, out, n) == 0
+                    side = true
                 } else {
                     assert BlCuda.linear_f32(buf.sc_in, gate_w, 0, slot, m, gates, H) == 0
                     assert BlCuda.linear(buf.sc_in, down, scale, slot + (exchanged * gates).to_u64() * 4, m, latent, H) == 0
@@ -1071,7 +1079,9 @@ pub fn forward_chunk(
         }
         if spec.is_gdp {
             let gi = spec.gdp_idx.to_u64()
-            assert BlCuda.linear(buf.x_in, blk.gdp_w_decay_beta, 0, buf.gdp_db, m, gdp_h_l * 4, H) == 0
+            if !side {
+                assert BlCuda.linear(buf.x_in, blk.gdp_w_decay_beta, 0, buf.gdp_db, m, gdp_h_l * 4, H) == 0
+            }
             if save_gdp_snap {
                 assert BlCuda.gdp_conv1d_silu_snap(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], buf.gdp_conv_snap[gi], m, conv_dim_l, qkvg_l) == 0
                 assert BlCuda.gdp_delta_rule_snap(buf.gdp_qkv, buf.gdp_db, blk.gdp_a_log, blk.gdp_dt_bias,
@@ -1132,7 +1142,9 @@ pub fn forward_chunk(
                 assert BlCuda.linear(buf.idx_qn, blk.idx_wq_b, blk.idx_wq_b_sc, buf.idx_q, count, 1024, H) == 0
                 if small_partition { assert BlCuda.prefill_wide(0) == 0 }
             }
-            assert BlCuda.linear(buf.x_in, blk.idx_wk_weights, 0, buf.idx_kw, m, 136, H) == 0
+            if !side {
+                assert BlCuda.linear(buf.x_in, blk.idx_wk_weights, 0, buf.idx_kw, m, 136, H) == 0
+            }
             assert BlCuda.indexer_k_write(buf.idx_kw, blk.idx_k_norm_w, blk.idx_k_norm_b, st.idx_k[di], m, pos0, 136, IDX_EPS) == 0
             if count > 0 {
                 // The index query projection has consumed idx_qn. The
