@@ -338,6 +338,7 @@ def experts(c, full, verify=False):
 
 def indexer(c, full):
     lib.bc_indexer_workspace.argtypes = lib.bc_indexer_topk.argtypes + [C.c_uint64]*2
+    lib.bc_indexer_routes.argtypes = lib.bc_indexer_workspace.argtypes
     # The reference fills scores for the full rectangle including future keys.
     shapes = [(m, 2049, "random") for m in MATRIX]
     shapes += [(m, length, kind)
@@ -355,6 +356,8 @@ def indexer(c, full):
         shapes += [(257, 65537, "cut"), (129, 131071, "ties")]
         shapes += [(m, l, t) for m in (2, 3, 7, 8, 9) for l in (16383, 16384, 65537, 131071)
                    for t in ("ties", "random", "zeros")]
+        shapes += [(129, 16385, t) for t in
+                   ("one_more", "half", "one_less", "extreme", "nonfinite", "invalid_scale", "tail")]
     for m, length, kind in shapes:
         q = bfloat((m, 8, 128))
         kw = bfloat((m, 136))
@@ -364,7 +367,24 @@ def indexer(c, full):
             k[:, :128] = 0
         if kind == "ties":
             k[:] = k[np.arange(length) % 7]
-        if kind == "cut":
+        if kind == "nonfinite":
+            k[::503, 5] = 0x7f
+            k[1::587, 51] = 0xff
+            kw[::4, 129] = 0x7f80
+            q[::7, 3, 33] = 0x7fc1
+        if kind == "invalid_scale":
+            scale = k[:, 128:].view(np.float32)
+            scale[::7] *= -1
+            scale[1::51] = np.inf
+            scale[2::51] = np.nan
+            scale[3::51] = 0
+        if kind == "extreme":
+            k[:, :128] = np.resize(np.array([1, 2, 126, 254, 129, 130, 4, 5], np.uint8), (length, 128))
+            k[:, 128:].view(np.float32)[::8] = 2**80
+            kw[::5, 128:] = 0x7f7f  # maximum finite BF16
+        if kind == "tail":
+            k[:-2049, :128] = 0
+        if kind in ("cut", "one_more", "half", "one_less"):
             # Constant queries. Row i sees (3200 - m//2 + i) high
             # keys, including the trailing causal keys, and zeroes.
             k[:, :128] = 0
@@ -372,6 +392,11 @@ def indexer(c, full):
             q[:] = f32_to_bf16_u16(np.ones(q.shape, np.float32))
             kw[:] = f32_to_bf16_u16(np.ones(kw.shape, np.float32) * (1/8))
             fixed = 3200 - m//2 - 1
+            if kind != "cut":
+                # Tight bounds for strong keys versus a zero background.
+                # Cross the exact ID storage limit in the last causal row.
+                delta = {"one_less": -1, "half": 0, "one_more": 1}[kind]
+                fixed = length // 2 - m + delta
             k[:fixed, :128] = 0x38  # E4M3(1)
             k[-m:, :128] = 0x38
 
@@ -395,6 +420,29 @@ def indexer(c, full):
                 c.call(impl, "bc_indexer_topk", *args)
 
         c.compare(f"indexer m={m} len={length} {kind}", run, outputs, reps)
+        if m >= 127 and length >= 16383:
+            # The engine consumes prepared Q, effective weights, ordered
+            # IDs and causal counts. Its scores are private transient data.
+            # Keep the full rectangle comparison above for the public API.
+            need = (((m + 15) // 16) * 2048 + ((length + 7) // 8) * 128 + m * 8 + length) * 16
+            guard = 64
+            arena = c.put(np.full(need + 2 * guard, 0xa5, np.uint8))
+            variants = [(0, need)]
+            if (m, length, kind) == (129, 16385, "random"):
+                variants += [(0, need - 1), (1, need), (0, 0)]
+            for skew, available in variants:
+                def routes(impl):
+                    if impl is lib:
+                        c.call(impl, "bc_indexer_routes", *args, arena + guard + skew, available)
+                    else:
+                        c.call(impl, "bc_indexer_topk", *args)
+
+                slow = m < 128 or length < 16384 or skew or available < need
+                checked = outputs if slow else outputs[:2] + outputs[3:]
+                c.compare(f"routes m={m} len={length} {kind} skew={skew} bytes={available}",
+                          routes, checked, reps)
+                for ptr in (arena, arena + need + guard):
+                    assert (gpu_download(ptr, (guard,), np.uint8) == 0xa5).all()
         c.release()
 
 

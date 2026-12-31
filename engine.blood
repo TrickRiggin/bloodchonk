@@ -1008,11 +1008,19 @@ pub fn forward_chunk(
             assert BlCuda.linear(buf.x_in, blk.idx_wk_weights, 0, buf.idx_kw, m, 136, H) == 0
             assert BlCuda.indexer_k_write(buf.idx_kw, blk.idx_k_norm_w, blk.idx_k_norm_b, st.idx_k[di], m, pos0, 136, IDX_EPS) == 0
             if count > 0 {
+                // The index query projection has consumed idx_qn. The
+                // shared_out panel is free until attention writes dsa_out.
+                let arena = if m > VERIFY_MAX { buf.shared_out } else { buf.logits }
+                let available = if m > VERIFY_MAX {
+                    buf.max_m.to_u64() * H.to_u64() * 2
+                } else {
+                    m.to_u64() * (VOCAB / tp).to_u64() * 4
+                }
                 assert BlCuda.indexer_topk(buf.idx_q, buf.idx_kw + off * 136 * 2, st.idx_k[di],
                                            buf.idx_q_fp8, buf.idx_weff, buf.idx_scores,
                                            buf.topk_idx + off * IDX_TOPK.to_u64() * 4, buf.valid_cnt + off * 4,
                                            count, pos0 + first, 136, IDX_TOPK,
-                                           buf.logits, (if m <= VERIFY_MAX { m.to_u64() } else { 0u64 }) * (VOCAB / tp).to_u64() * 4) == 0
+                                           arena, available) == 0
             }
             if partition { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in, row_layout) == 0 }
             if split && by_rows {

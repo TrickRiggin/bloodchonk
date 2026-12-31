@@ -111,7 +111,7 @@ pub extern service BlCuda {
                     d_q_fp8_scratch: u64, d_weff_scratch: u64, d_scores_scratch: u64,
                     d_topk_indices_i32: u64, d_valid_counts_i32: u64,
                     m: i32, pos0: i32, kw_row_stride: i32, topk: i32,
-                    workspace: u64, available: u64) -> i32 = "bc_indexer_workspace"
+                    workspace: u64, available: u64) -> i32 = "bc_indexer_routes"
     fn sparse_mqa_fp8_target(d_q_bf16: u64, d_kv_cache_u8: u64,
                           d_topk_indices_i32: u64, d_valid_counts_i32: u64,
                           d_mid_out_f32: u64, d_mid_lse_f32: u64, d_out_bf16: u64,

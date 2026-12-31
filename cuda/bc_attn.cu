@@ -193,42 +193,32 @@ __device__ __forceinline__ float bc_packed_sum(float (&d)[TILE]) {
 
 static constexpr int BC_SCORE_TILE = 16;
 
-__global__ void bc_indexer_score_kernel(
-    const uint8_t* __restrict__ q_fp8,
-    const float* __restrict__ w_eff,
-    const uint8_t* __restrict__ idx_k_cache,
-    float* __restrict__ scores_out,
-    int32_t M,
-    int32_t pos0,
-    int32_t max_len
+__device__ __forceinline__ void bc_score_tile(
+    const uint8_t* __restrict__ q_fp8, const float* __restrict__ w_eff,
+    const uint8_t* __restrict__ idx_k_cache, float* dst, int tok, int start,
+    int limit, int max_len, const int* ids
 ) {
     // Each eight-lane group covers four keys. Fold offsets 16 and 8
     // within a lane and then 4, 2 and 1 within that group. This is the
     // original FP32 reduction tree, including the four-product FMA order.
     constexpr int L = 4, T = 4, G = 32 / L, TILE = BC_SCORE_TILE;
     static_assert(TILE == L * T);
-    const int tok = blockIdx.y;
-    const int block = blockIdx.x + blockIdx.z * gridDim.x;
-    const int start = (block * 4 + threadIdx.x / 32) * TILE;
     const int lane = threadIdx.x & 31;
-    const int limit = pos0 + tok + 1;
-    if (start >= max_len || tok >= M) return;
-    float* dst = scores_out + (int64_t)tok * max_len;
-    if (start >= limit) {
-        if (lane < TILE && start + lane < max_len) dst[start + lane] = -INFINITY;
-        return;
-    }
+    auto entry = [&](int k) {
+        int at = min(k, limit - 1);
+        return ids ? ids[at] : at;
+    };
     const uint8_t* q = q_fp8 + (int64_t)tok * BC_IDX_N_HEADS * BC_IDX_HEAD_DIM + lane % G * 4;
     const float* weights = w_eff + (int64_t)tok * BC_IDX_N_HEADS;
     float2 k01[T][L], k23[T][L];
     constexpr int GROUP = G / T;
     const int key = start + lane / GROUP;
-    const auto* row = idx_k_cache + (int64_t)min(key, limit - 1) * BC_IDX_ROW_BYTES;
+    const auto* row = idx_k_cache + (int64_t)entry(key) * BC_IDX_ROW_BYTES;
     const float scale = *reinterpret_cast<const float*>(row + 128);
     float total = 0.0f;
     #pragma unroll
     for (int i = 0; i < T; ++i) {
-        const uint8_t* k = idx_k_cache + (int64_t)min(start + (lane / G) * T + i, limit - 1) * BC_IDX_ROW_BYTES;
+        const uint8_t* k = idx_k_cache + (int64_t)entry(start + (lane / G) * T + i) * BC_IDX_ROW_BYTES;
         #pragma unroll
         for (int j = 0; j < L; ++j) {
             uint32_t kp = *reinterpret_cast<const uint32_t*>(k + (lane % G + j * G) * 4);
@@ -261,6 +251,30 @@ __global__ void bc_indexer_score_kernel(
         dst[key] = key < limit ? total * scale : -INFINITY;
 }
 
+__global__ void bc_indexer_score_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ w_eff,
+    const uint8_t* __restrict__ idx_k_cache,
+    float* __restrict__ scores_out,
+    int32_t M,
+    int32_t pos0,
+    int32_t max_len
+) {
+    constexpr int TILE = BC_SCORE_TILE;
+    const int tok = blockIdx.y;
+    const int block = blockIdx.x + blockIdx.z * gridDim.x;
+    const int start = (block * 4 + threadIdx.x / 32) * TILE;
+    const int lane = threadIdx.x & 31;
+    const int limit = pos0 + tok + 1;
+    if (start >= max_len || tok >= M) return;
+    float* dst = scores_out + (int64_t)tok * max_len;
+    if (start >= limit) {
+        if (lane < TILE && start + lane < max_len) dst[start + lane] = -INFINITY;
+        return;
+    }
+    bc_score_tile(q_fp8, w_eff, idx_k_cache, dst, tok, start, limit, max_len, nullptr);
+}
+
 // Fast exact top-K selector over scores [M, max_len]:
 // - When seq_len <= topk: writes [0 .. seq_len-1] directly.
 // - When seq_len > topk: 256-bin IEEE-754 ordered-uint32 radix threshold selection (exact top-K!).
@@ -285,6 +299,10 @@ __device__ __forceinline__ void bc_narrow_digit(
         if (tid >= off) inclusive += val;
     }
     uint32_t before = inclusive - count;
+    // The caller can store the next prefix and remaining rank over
+    // the inputs. All 32 lanes must finish reading them before the
+    // winning lane publishes either result. Shuffles do not fence memory.
+    __syncwarp();
     if (before < rem && rem <= inclusive) {
         rem -= before;
         int bin = hi;
@@ -570,6 +588,8 @@ __global__ void bc_compact_topk_kernel(
     bc_select_ordered_row(src, dst, length, topk, original);
     if (!tid) valid[row] = topk;
 }
+
+#include "bc_index_bounds.cuh"
 
 // ============================================================================
 // 4. Sparse MQA FP8 Attention Forward (head_dim=256, 8 local Q heads, 1 KV head)
@@ -1040,6 +1060,37 @@ int32_t bc_indexer_workspace(
         (const float*)d_scores_scratch, (int32_t*)d_topk_indices_i32,
         (int32_t*)d_valid_counts_i32, m, pos0, max_len, topk);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+// Engine path. The score rectangle is temporary storage here. Call
+// bc_indexer_workspace or bc_indexer_topk for all FP32 scores.
+int32_t bc_indexer_routes(
+    uint64_t d_q_bf16, uint64_t d_kw_bf16, uint64_t d_idx_k_cache_u8,
+    uint64_t d_q_fp8_scratch, uint64_t d_weff_scratch, uint64_t d_scores_scratch,
+    uint64_t d_topk_indices_i32, uint64_t d_valid_counts_i32,
+    int32_t m, int32_t pos0, int32_t kw_row_stride, int32_t topk,
+    uint64_t workspace, uint64_t available
+) {
+    int n = pos0 + m;
+    if (m >= 128 && n >= 16384 && pos0 >= topk && topk == bc_bounds::topk &&
+        workspace && !(workspace % alignof(uint4))) {
+        bc_bounds::Scratch layout(m, n);
+        if (available >= layout.bytes) {
+            cudaStream_t st = bc_get_stream();
+            dim3 qgrid(m, BC_IDX_N_HEADS);
+            bc_indexer_q_prep_kernel<<<qgrid, 32, 0, st>>>(
+                (const __nv_bfloat16*)d_q_bf16, (const __nv_bfloat16*)d_kw_bf16,
+                (uint8_t*)d_q_fp8_scratch, (float*)d_weff_scratch, m, kw_row_stride);
+            bc_bounds::run(layout, (uint4*)workspace, (const uint8_t*)d_q_fp8_scratch,
+                           (const float*)d_weff_scratch, (const uint8_t*)d_idx_k_cache_u8,
+                           (float*)d_scores_scratch, (int*)d_topk_indices_i32,
+                           (int*)d_valid_counts_i32, m, pos0, n, st);
+            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        }
+    }
+    return bc_indexer_workspace(d_q_bf16, d_kw_bf16, d_idx_k_cache_u8, d_q_fp8_scratch,
+                                d_weff_scratch, d_scores_scratch, d_topk_indices_i32,
+                                d_valid_counts_i32, m, pos0, kw_row_stride, topk, workspace, available);
 }
 
 int32_t bc_indexer_topk(

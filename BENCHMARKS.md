@@ -164,6 +164,25 @@ Four-way row exchange now lets a Spark start the attention projection on its own
 
 For long prompts, the indexer uses a coarse histogram to find a bin containing the 2,048th score. Every key in that bin and every higher bin stays in contention. A second selection uses all the original score bits and keeps ties in key order. If more than 3,200 keys qualify, the full row goes to the exact selector. In 372 timed calls during a 130,944-token replay, the average cumulative time per rank for selection fell from 2.63 s to 0.77 s. All selected indices, order and counts matched.
 
+### Bounding scores before ranking the survivors
+
+On the longest inputs, the engine can also skip most of the FP32 scoring pass. It uses integer matrix products to find lower and upper score bounds. Any key that could still make the top 2,048 is scored again with the original FP32 operations. The [derivation and test procedure](docs/indexer.md) cover ties, exceptional values, workspace reuse and fallback to the complete row. The full-score APIs keep their original output.
+
+We ran both paths on the same model activations for a 130,944-token synthetic prompt. After preparing the queries, the instrumented build ran the full path, checked two screening variants in alternating order, then timed the full path again. The table compares the second full timing to the three-product candidate. It includes scoring and selection, excluding the host comparison. These are concurrent GPU times on separate ranks. They should not be summed as user latency.
+
+| Rank | Eligible calls | Full scoring (ms) | Bounded scoring (ms) |
+| ---: | ---: | ---: | ---: |
+| 0 | 84 | 5,462.7 | 2,030.1 |
+| 1 | 84 | 5,831.6 | 2,148.5 |
+| 2 | 84 | 6,250.2 | 2,283.7 |
+| 3 | 96 | 6,640.3 | 2,472.6 |
+
+Both candidates reproduced all **2,916,089,856 ordered IDs** and the valid counts. In a separate uninstrumented run, the three-product version read the full prompt in **42.074 s** and generated at **53.30 tokens/s** after the first token. All eight long-prompt replays matched the original greedy decoder.
+
+The [interval check](tests/test_index_bounds.cu) passed **31,899,649** causal comparisons, including candidates the algorithm discarded. The smaller sanitizer run exposed a race in the shared radix selector. One lane could publish the next rank before every lane read the current one. A warp barrier now separates those accesses. The corrected build passed the full interval check, **2,743** frozen-library comparisons, five real-weight checks and the four-rank communication suite. Compute Sanitizer reported zero errors or hazards in the smaller run. The full-prompt timing above preceded the explicit barrier.
+
+### Expert verification
+
 On GB10 the decoder can unpack pairs of four-bit expert weights directly. We tried sharing that work over groups of five expert assignments. The extra logic slowed several small batches, so only verification batches with at least 24 rows use the grouped version. Here are the medians of 18 interleaved runs per width. Each run compared selected tokens, final hidden rows, recurrent state and attention data. These timings measure a single target pass over a fixed token sequence.
 
 | Target rows | Original unpack (ms) | Direct unpack (ms) | Direct and grouped (ms) |
