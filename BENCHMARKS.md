@@ -95,7 +95,7 @@ One fresh 512-token run per task. A matching passage in the prompt or the text a
 
 ### Identical retries
 
-The retry suite deliberately keeps the same prompt and its previous guesses. Each retry still runs the target verifier. Changing the prompt invalidates the guesses. All three passes produced the same IDs as plain greedy.
+The retry suite deliberately keeps the same prompt and its previous guesses. Each retry still runs the target verifier. Changing the prompt disables the exact retry path. The later [edit path](docs/cache.md) can verify individual passages that agree with the new continuation and the draft model. All three passes produced the same IDs as plain greedy.
 
 | Prompt | First pass (tok/s) | Retry 1 | Retry 2 |
 | --- | ---: | ---: | ---: |
@@ -282,11 +282,13 @@ On an isolated four-Spark run through a loopback SSH forward, [the same client t
 
 ## Memory and limits
 
-The 131,072-token test used eight resident histories, 96 recurrent checkpoints per history, and a separate rewind workspace. Each resident history uses approximately 2.40 GiB per Spark for attention and recurrent state at this capacity. The rewind workspace adds approximately 1.09 GiB. The model, including the draft index, uses 58.65 GiB per Spark. After the same dispatch tests, `nvidia-smi` reported **89,347 MiB (87.25 GiB)** for the server on each Spark, up from 63,091 MiB (61.61 GiB). This includes weights, caches, work buffers, communication storage and the CUDA runtime.
+The 131,072-token test used eight resident histories, 96 recurrent checkpoints per history, and a separate rewind workspace. Each resident history in that build used approximately 2.40 GiB per Spark for attention and recurrent state at this capacity. The rewind workspace adds approximately 1.09 GiB. The model, including the draft index, uses 58.65 GiB per Spark. After the same dispatch tests, `nvidia-smi` reported **89,347 MiB (87.25 GiB)** for the server on each Spark, up from 63,091 MiB (61.61 GiB). This includes weights, caches, work buffers, communication storage and the CUDA runtime.
 
 The original rollout kept one history and 64 checkpoints. With shared scratch and 2,048 MiB of compact storage, the 32-chat test used **89,081 MiB per rank**, down 266 MiB from the earlier eight-history server. The sixth argument of the serve wrapper sets active histories. Its optional seventh argument sets compact storage in MiB per rank and defaults to zero.
 
-The 32-chat build stored a full copy of the replicated attention rows on every rank. The current TP4 layout divides those rows evenly across the four ranks. Each Spark now stores a 14,808,064-byte final checkpoint plus 2,145 bytes per prompt token with speculation enabled, less 165 bytes for the missing first shifted row. The corresponding row costs used to be 8,580 and 660 bytes. An optional question boundary costs another checkpoint. The circular buffer rounds placements up to whole MiB. Actual capacity depends on prompt length, the presence of those boundaries and the order in which records expire.
+The 32-chat build stored a full copy of the replicated attention rows on every rank. The current TP4 layout divides those rows evenly across the four ranks. Each Spark now stores a 14,808,064-byte final checkpoint plus 2,145 bytes per prompt token with speculation enabled, less 165 bytes for the missing first shifted row. The corresponding row costs used to be 8,580 and 660 bytes. An optional question boundary costs another checkpoint. Each record rounds up to a whole MiB. The allocator reuses gaps, even when a record needs more than one gap. Actual capacity depends on prompt length and the presence of earlier checkpoints.
+
+The [smaller active histories](docs/cache.md) use about **1.61 GiB each** per Spark at 131,072 positions. With eight of them and a 4,096 MiB compact pool, reported memory after loading fell from 88,586–88,588 to 82,165 MiB per rank. At the same time, reassembling a long prompt can add a transfer between machines. See the [long switch timings](docs/cache.md#switching-between-long-documents) and [shuffled chat test](docs/cache.md#returning-in-a-different-order).
 
 In a separate restore test, we saved two prefixes across the four Sparks, cleared the destination buffers and compared the restored state with an independent prefill. The 16,384-token record occupied 49,951,579 bytes per rank and took about 10 ms to restore. The 131,072-token record occupied 295,957,339 bytes per rank and took about 60 ms. Both used one checkpoint. Each live byte and the next token matched. These figures exclude request handling and response generation.
 

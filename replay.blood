@@ -339,9 +339,9 @@ priv fn check_live_state(st: KvState, gold: KvState, no_cache: PrefixCache,
     }
 }
 
-// Fill the pool to its last byte with unequal prefixes. Promoting the
-// oldest one forces a wrap. The next promotion also overlaps the source
-// it is restoring, so both operations must read before replacing a victim.
+// Fill the pool to its last byte with unequal prefixes. Each promotion
+// reuses some of the restored record's space, so the winner must be
+// copied before the next victim can be saved.
 priv fn check_overflow(
     w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
     d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, mut banks: Vec<PrefixCache>,
@@ -364,7 +364,7 @@ priv fn check_overflow(
         let pr = stream[0..count].to_vec()
         pr[1] = 2001 + id.to_i64()
         if revisit && id == 0 {
-            assert pool.cursor == bytes && pool.entries.len() == 2
+            assert pool.used == bytes && pool.entries.len() == 2
             let other = pr.clone()
             other[1000] += 1
             assert overflow_match(pool, other, 0) is .None
@@ -375,9 +375,9 @@ priv fn check_overflow(
         let slot = select_prefix(mut banks, states, pr, step + 1, mut pool, mut prior)
         let hit = 0i32
         let seed = lockstep_prefill(w, states[slot], mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
-        // The third promotion writes past the end of the first tiny record,
-        // invalidating the adjacent fourth as well.
-        let expect = revisit && id < 2
+        // Saving the 800-row victim needs one of the two tiny records.
+        // The older one has an edited token. Its neighbor must survive.
+        let expect = revisit && (id < 2 || id == 3)
         if pool.restored != expect || hit != (if expect { n.to_i32() } else { 0 }) {
             fail LoadError { msg: "incorrect packed prefix at step $step, hit $hit" }
         }
@@ -405,7 +405,8 @@ priv fn check_overflow(
         pr[end - 1] = INST_END
         for i in 0..banks.len() { prefix_cache_clear(mut banks[i]) }
         pool.entries = []
-        pool.cursor = 0
+        pool.used = 0
+        pool.free = [PoolSpan { offset: 0, bytes: pool.capacity }]
         let hit = 0i32
         let _ = lockstep_prefill(w, states[0], mut banks[0], b1, b_pf, plan, pr, prime, d_h, mut hit)
         assert hit == 0
@@ -437,7 +438,7 @@ priv fn check_overflow(
         }
         check_live_state(states[slot], gold, no_cache, d_h, anchor, pr.len().to_i32(), prime)?
     }
-    if w.rank == 0 { std.sys.Stdio.write_out("OVERFLOW_TEST_PASS exact extend edit wrap branch tail retry rewind pasted\n")? }
+    if w.rank == 0 { std.sys.Stdio.write_out("OVERFLOW_TEST_PASS exact extend edit split branch tail retry rewind pasted\n")? }
 }
 
 // Three active histories, each with room for 259 local rows or a quarter

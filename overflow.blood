@@ -3,10 +3,17 @@ namespace bloodchonk
 // Compact evictions. Each record contains only the live attention rows
 // and the terminal checkpoint. When it fits, retain the boundary before
 // the last question too. Generated rows never enter the prompt state.
-// Variable-sized records share one circular device allocation per rank.
+// Variable-sized records share one device allocation per rank.
 // All ranks choose offsets from the same token IDs and lengths.
-pub struct PackedPrefix {
+@derive(Copy)
+pub struct PoolSpan {
     pub offset: u64
+    pub bytes: u64
+}
+
+pub struct PackedPrefix {
+    pub spans: Vec<PoolSpan>
+    pub last_use: u64
     pub bytes: u64
     pub seed: i32
     pub branch: i32
@@ -18,7 +25,8 @@ pub struct PackedPrefix {
 pub struct PrefixOverflow {
     pub base: u64
     pub capacity: u64
-    pub cursor: u64
+    pub used: u64
+    pub free: Vec<PoolSpan>
     pub entries: Vec<PackedPrefix>
     pub restored: bool
     // Zero for the rewind state. Otherwise the shared full-size area
@@ -31,7 +39,9 @@ pub struct PrefixOverflow {
 pub fn create_overflow(bytes: u64, scratch: u64, scratch_bytes: u64) -> PrefixOverflow needs { BlCuda } {
     let base = if bytes == 0 { 0u64 } else { BlCuda.alloc(bytes) }
     assert bytes == 0 || base != 0
-    PrefixOverflow { base: base, capacity: bytes, cursor: 0, entries: [], restored: false, workspace: 0,
+    let free: Vec<PoolSpan> = []
+    if bytes > 0 { free.push(PoolSpan { offset: 0, bytes: bytes }) }
+    PrefixOverflow { base: base, capacity: bytes, used: 0, free: free, entries: [], restored: false, workspace: 0,
                      scratch: scratch, scratch_bytes: scratch_bytes }
 }
 
@@ -133,22 +143,91 @@ priv fn transfer_prefix(start: u64, bytes: u64, c: PrefixCache, st: KvState,
     assert ptr == start + bytes
 }
 
-// Keep similarly sized prompts in the same space on successive laps.
-// With a byte-packed ring, a single extra token can erase the next record.
+// Promotions can happen in any order. Return their space to the pool
+// immediately. Prefer the tightest fit, then use multiple free spans
+// before replacing the least recently used record. One MiB granularity
+// keeps a few extra tokens from splitting every run into small pieces.
 pub fn reserved_size(bytes: u64) -> u64 {
     ((bytes + 1048575) / 1048576) * 1048576
 }
 
-// Save the victim before replacing its device state. Only if the write
-// would overlap the winning record, borrow idle prefill scratch to move
-// it out of the way. Every transfer uses the same ordered CUDA stream.
+priv fn release_record(mut pool: PrefixOverflow, entry: PackedPrefix) {
+    for run in entry.spans {
+        assert run.bytes > 0 && run.bytes <= pool.used
+        pool.used -= run.bytes
+        let left = run.offset
+        let end = left + run.bytes
+        let i = pool.free.len()
+        while i > 0 {
+            i -= 1
+            let off = pool.free[i].offset
+            let stop = off + pool.free[i].bytes
+            assert stop <= left || off >= end
+            if stop == left || off == end {
+                if stop == left { left = off } else { end = stop }
+                let _ = pool.free.swap_remove(i) catch { _ => { assert false; return } }
+            }
+        }
+        pool.free.push(PoolSpan { offset: left, bytes: end - left })
+    }
+}
+
+priv fn reserve_record(mut pool: PrefixOverflow, bytes: u64) -> Vec<PoolSpan> {
+    assert bytes > 0 && bytes <= pool.capacity
+    let need = reserved_size(bytes)
+    if need > pool.capacity { need = pool.capacity }
+    // Reclaim only as much as we actually need. Recency is set on
+    // use in the active banks, independent of physical placement.
+    while need > pool.capacity - pool.used {
+        assert !pool.entries.is_empty()
+        let victim = 0u64
+        for i in 1..pool.entries.len() {
+            if pool.entries[i].last_use < pool.entries[victim].last_use { victim = i }
+        }
+        let old = pool.entries.swap_remove(victim) catch { _ => { assert false; return [] } }
+        release_record(mut pool, old)
+    }
+    let spans: Vec<PoolSpan> = []
+    while need > 0 {
+        assert !pool.free.is_empty()
+        let best = 0u64
+        for i in 1..pool.free.len() {
+            let a = pool.free[best].bytes
+            let b = pool.free[i].bytes
+            if (a < need && b > a) || (a >= need && b >= need && b < a) { best = i }
+        }
+        let bytes_here = if pool.free[best].bytes < need { pool.free[best].bytes } else { need }
+        spans.push(PoolSpan { offset: pool.free[best].offset, bytes: bytes_here })
+        if bytes_here == pool.free[best].bytes {
+            let _ = pool.free.swap_remove(best) catch { _ => { assert false; return [] } }
+        } else {
+            pool.free[best].offset += bytes_here
+            pool.free[best].bytes -= bytes_here
+        }
+        need -= bytes_here
+        pool.used += bytes_here
+    }
+    spans
+}
+
+priv fn copy_record(base: u64, spans: Vec<PoolSpan>, bytes: u64,
+                    scratch: u64, load: bool) needs { BlCuda } {
+    let left = bytes
+    for span in spans {
+        let count = if span.bytes < left { span.bytes } else { left }
+        let slot = base + span.offset
+        transfer(mut slot, scratch + (bytes - left), count, load)
+        left -= count
+    }
+    assert left == 0
+}
+
 priv fn store_prefix(mut pool: PrefixOverflow, c: PrefixCache, st: KvState,
-                     protect: u64, size: u64) -> u64 needs { BlCuda, BlFabric } {
-    let src = pool.base + protect
-    if pool.capacity == 0 || c.tokens.is_empty() { return src }
+                     protected: u64) needs { BlCuda, BlFabric } {
+    if pool.capacity == 0 || c.tokens.is_empty() { return }
     let n = c.tokens.len()
     let main = packed_size(c, st, n)
-    if main > pool.capacity { return src }
+    if main > pool.capacity { return }
     let last = c.ckpt_pos.len() - 1
     assert c.ckpt_pos[last].to_u64() == n
     let slot = c.ckpt_slot[last].to_u64()
@@ -180,42 +259,38 @@ priv fn store_prefix(mut pool: PrefixOverflow, c: PrefixCache, st: KvState,
         }
         if branch > 0 { bytes += checkpoint_bytes(c) }
     }
-    if bytes > pool.capacity - pool.cursor { pool.cursor = 0 }
-    let end = pool.cursor + bytes
-    if size > 0 && protect < end && pool.cursor < protect + size {
-        assert pool.scratch != 0 && size <= pool.scratch_bytes
-        assert BlCuda.copy_d2d(pool.scratch, src, size) == 0
-        src = pool.scratch
+    let spans = reserve_record(mut pool, bytes)
+    let start = pool.base + spans[0].offset
+    if spans.len() > 1 {
+        // Live promotion data occupies the start of scratch until
+        // overflow_take finishes restoring it on the same stream.
+        assert pool.scratch != 0 && protected + bytes <= pool.scratch_bytes
+        start = pool.scratch + protected
     }
-    let i = pool.entries.len()
-    while i > 0 {
-        i -= 1
-        let offset = pool.entries[i].offset
-        if offset < end && pool.cursor < offset + pool.entries[i].bytes {
-            let _ = pool.entries.swap_remove(i) catch { _ => { assert false; return 0 } }
-        }
-    }
-    let start = pool.base + pool.cursor
     transfer_prefix(start, main, c, st, slot, n, false)
     if branch > 0 { transfer_checkpoint(start + main, c, branch_slot, false) }
+    if spans.len() > 1 { copy_record(pool.base, spans, bytes, start, false) }
     pool.entries.push(PackedPrefix {
-        offset: pool.cursor, bytes: bytes, seed: c.seed_by_slot[slot],
+        spans: spans, last_use: c.last_use, bytes: bytes, seed: c.seed_by_slot[slot],
         branch: branch, branch_seed: c.seed_by_slot[branch_slot], tokens: c.tokens.clone(),
         retry_draft: c.retry_draft.clone(),
     })
-    let next = pool.cursor + reserved_size(bytes)
-    pool.cursor = if next < pool.capacity { next } else { pool.capacity }
-    src
 }
 
 pub fn overflow_save(mut pool: PrefixOverflow, c: PrefixCache, st: KvState) needs { BlCuda, BlFabric } {
-    let _ = store_prefix(mut pool, c, st, 0, 0)
+    store_prefix(mut pool, c, st, 0)
 }
 
 pub fn overflow_take(mut pool: PrefixOverflow, index: u64, mut c: PrefixCache, st: KvState)
     needs { BlCuda, BlFabric } {
     let entry = pool.entries.swap_remove(index) catch { _ => { assert false; return } }
-    let src = store_prefix(mut pool, c, st, entry.offset, entry.bytes)
+    // Preserve the winner before making its space available to the
+    // outgoing history. The prefill arena is idle during the exchange.
+    assert pool.scratch != 0 && entry.bytes <= pool.scratch_bytes
+    let src = pool.scratch
+    copy_record(pool.base, entry.spans, entry.bytes, src, true)
+    release_record(mut pool, entry)
+    store_prefix(mut pool, c, st, reserved_size(entry.bytes))
     let n = entry.tokens.len()
     let main = packed_size(c, st, n)
     prefix_cache_clear(mut c)
