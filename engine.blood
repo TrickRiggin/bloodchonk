@@ -182,22 +182,46 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
     // so cap logits/mid_o/mid_l to min(max_m, VERIFY_MAX).
     let dec_mu: u64 = if max_m > VERIFY_MAX { VERIFY_MAX.to_u64() } else { mu }
 
+    // Index scores die at top-k selection. The GDP scan and the feed-forward
+    // layers use the same stream later or in a different mixer. Keep those
+    // buffers disjoint from one another (the GDP scan also uses moe_act).
+    let halves = mu * 2
+    let qkv_off = halves * MOE_TOPK.to_u64() * moe_i_l
+    let db_off = qkv_off + halves * qkvg_l
+    let out_off = db_off + halves * gdp_h_l * 4
+    let norm_off = out_off + halves * gdp_h_l * 64
+    let dense_off = norm_off + halves * gdp_h_l * 64
+    let shared_off = dense_off + halves * dense_i_l
+    let layers = shared_off + halves * moe_i_l
+    let scores = score_rows * max_ctx.to_u64() * 4
+    let scratch = alloc_track(if scores > layers { scores } else { layers }, mut allocs)
+
+    // A draft step begins after the previous target block has finished.
+    // Reuse the three wide residuals for the concatenation and draft
+    // residual. The prior draft hidden row is consumed before concatenation.
+    // final_h must stay separate throughout priming, repair and rollback.
+    let panel = halves * hu
+    let streams = alloc_track(3 * panel, mut allocs)
+    let x_in = alloc_track(panel, mut allocs)
+    let sc_in = alloc_track(panel, mut allocs)
+    let shared_out = alloc_track(panel, mut allocs)
+
     WorkBufs {
         max_m: max_m, max_ctx: max_ctx, tp_size: tp_size,
         gdp_conv_snap: [], gdp_ssm_snap: [],
         d_cuts:     alloc_track(mu * 24, mut allocs),
         d_tokens:   alloc_track(mu * 8, mut allocs),
-        streams:    alloc_track(mu * 3 * hu * 2, mut allocs),
-        x_in:       alloc_track(mu * hu * 2, mut allocs),
-        sc_in:      alloc_track(mu * hu * 2, mut allocs),
+        streams:    streams,
+        x_in:       x_in,
+        sc_in:      sc_in,
         update:     alloc_track(mu * hu * 2, mut allocs),
-        shared_out: alloc_track(mu * hu * 2, mut allocs),
+        shared_out: shared_out,
         final_h:    alloc_track(mu * hu * 2, mut allocs),
 
-        gdp_qkv:    alloc_track(mu * qkvg_l * 2, mut allocs),
-        gdp_db:     alloc_track(mu * gdp_h_l * 4 * 2, mut allocs),
-        gdp_out:    alloc_track(mu * gdp_h_l * 64 * 2, mut allocs),
-        gdp_normed: alloc_track(mu * gdp_h_l * 64 * 2, mut allocs),
+        gdp_qkv:    scratch + qkv_off,
+        gdp_db:     scratch + db_off,
+        gdp_out:    scratch + out_off,
+        gdp_normed: scratch + norm_off,
 
         dsa_qkv:    alloc_track(mu * (dsa_q_l + 512) * 2, mut allocs),
         dsa_out:    alloc_track(mu * dsa_q_l * 2, mut allocs),
@@ -206,29 +230,29 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
         idx_kw:     alloc_track(mu * 136 * 2, mut allocs),
         idx_q_fp8:  alloc_track(mu * 1024, mut allocs),
         idx_weff:   alloc_track(mu * 8 * 4, mut allocs),
-        idx_scores: alloc_track(score_rows * max_ctx.to_u64() * 4, mut allocs),
+        idx_scores: scratch,
         topk_idx:   alloc_track(mu * 2048 * 4, mut allocs),
         valid_cnt:  alloc_track(mu * 4, mut allocs),
         mid_o:      alloc_track(dec_mu * dsa_h_l * 8 * 256 * 4, mut allocs),
         mid_l:      alloc_track(dec_mu * dsa_h_l * 8 * 4, mut allocs),
 
-        dense_h:    alloc_track(mu * dense_i_l * 2, mut allocs),
-        sh_h:       alloc_track(mu * moe_i_l * 2, mut allocs),
+        dense_h:    scratch + dense_off,
+        sh_h:       scratch + shared_off,
         router_lg:  alloc_track(mu * 512 * 4, mut allocs),
         exp_ids:    alloc_track(mu * 10 * 4, mut allocs),
         exp_wts:    alloc_track(mu * 10 * 4, mut allocs),
         lat_in:     alloc_track(mu * 1536 * 2, mut allocs),
         lat_out:    alloc_track(mu * 1536 * 2, mut allocs),
-        moe_act:    alloc_track(mu * 10 * moe_i_l * 2, mut allocs),
+        moe_act:    scratch,
 
         logits:     alloc_track(dec_mu * vocab_l * 4, mut allocs),
         logit_scratch: alloc_track(BlCuda.logit_scratch_bytes(dec_mu.to_i32()), mut allocs),
-        mtp_emb:    alloc_track(mu * hu * 2, mut allocs),
-        mtp_ne:     alloc_track(mu * hu * 2, mut allocs),
-        mtp_nh:     alloc_track(mu * hu * 2, mut allocs),
-        mtp_cat:    alloc_track(mu * 2 * hu * 2, mut allocs),
-        mtp_res:    alloc_track(mu * hu * 2, mut allocs),
-        mtp_h:      alloc_track(mu * hu * 2, mut allocs),
+        mtp_emb:    x_in,
+        mtp_ne:     sc_in,
+        mtp_nh:     shared_out,
+        mtp_cat:    streams,
+        mtp_res:    streams + panel * 2,
+        mtp_h:      streams,
         allocs:     allocs,
     }
 }
@@ -255,7 +279,7 @@ pub fn free_work_bufs(b: WorkBufs) needs { BlCuda } {
 
 // ============================================================================
 // Exact Hybrid Prefix Cache (40x GDP conv+ssm checkpoints + append-only 12x DSA & 1x MTP KV reuse)
-// 14.8 MB per checkpoint (64 checkpoints = 948 MB/Spark out of ~57 GiB free VRAM).
+// A TP4 checkpoint uses 14,808,064 bytes per Spark including its hidden row.
 // 100% deterministic across all 4 TP ranks -> zero extra RDMA messages, bit-exact greedy parity!
 // ============================================================================
 
