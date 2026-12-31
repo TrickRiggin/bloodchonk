@@ -27,6 +27,7 @@ pub struct WorkBufs {
     pub max_m: i32
     pub max_ctx: i32
     pub tp_size: i32
+    pub d_cuts: u64         // [M, 3] end, conv and SSM slot addresses
     pub d_tokens: u64       // [M] I64
     pub streams: u64        // [M, 3, H] BF16
     pub x_in: u64           // [M, H] BF16
@@ -184,6 +185,7 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
     WorkBufs {
         max_m: max_m, max_ctx: max_ctx, tp_size: tp_size,
         gdp_conv_snap: [], gdp_ssm_snap: [],
+        d_cuts:     alloc_track(mu * 24, mut allocs),
         d_tokens:   alloc_track(mu * 8, mut allocs),
         streams:    alloc_track(mu * 3 * hu * 2, mut allocs),
         x_in:       alloc_track(mu * hu * 2, mut allocs),
@@ -356,16 +358,23 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
         // when a long document exceeds the checkpoint pool.
         let best_ev: u64 = 1
         let best_gap: i32 = 0
-        let best_boundary = true
+        let best_class = 0i32
         let j: u64 = 1
         while j + 1 < n_cur {
             let at = c.ckpt_pos[j]
-            let boundary = at == c.system_end || at == c.user_start || pos - at <= 128
+            // Retain a sample at or before each edge, including unaligned
+            // tails. Spread remaining slots through the older document.
+            let age = pos - at
+            let priority = if at == c.system_end || at == c.user_start { 4i32 }
+                           else if age <= 128 { 3i32 }
+                           else if age < PREFILL_BASE + PREFIX_STRIDE { 2i32 }
+                           else if age < 4096 + 256 && at % 256 == 0 { 1i32 }
+                           else { 0i32 }
             let gap = c.ckpt_pos[j + 1] - c.ckpt_pos[j - 1]
-            if j == 1 || (best_boundary && !boundary) || (boundary == best_boundary && gap < best_gap) {
+            if j == 1 || priority < best_class || (priority == best_class && gap < best_gap) {
                 best_gap = gap
                 best_ev = j
-                best_boundary = boundary
+                best_class = priority
             }
             j += 1
         }
@@ -417,16 +426,21 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, user_end: i
         if boundary && (pos % PREFILL_BASE > 9 || pos % PREFILL_BASE == 0) {
             if chunk[i - 1] == SYS_END { c.system_end = pos }
             if i.to_i32() == last_user { c.user_start = pos }
-            let slot = prefix_reserve(mut c, pos, -1)
-            if slot >= 0 {
-                let su = slot.to_u64()
-                cuts.push(PrefixCut {
-                    end_row: i.to_i32(),
-                    conv: c.ckpt_conv + su * N_GDP.to_u64() * c.conv_bytes_layer,
-                    ssm: c.ckpt_ssm + su * N_GDP.to_u64() * c.ssm_bytes_layer,
-                    hidden: c.ckpt_last_h + su * H.to_u64() * 2,
-                })
-            }
+            let _ = prefix_reserve(mut c, pos, -1)
+        }
+    }
+    // Reserve first. A later position can evict an earlier one even
+    // inside a single chunk. Submit only the unique, surviving slots.
+    for j in 0..c.ckpt_pos.len() {
+        let pos = c.ckpt_pos[j]
+        if pos > pos0 {
+            let su = c.ckpt_slot[j].to_u64()
+            cuts.push(PrefixCut {
+                end_row: pos - pos0,
+                conv: c.ckpt_conv + su * N_GDP.to_u64() * c.conv_bytes_layer,
+                ssm: c.ckpt_ssm + su * N_GDP.to_u64() * c.ssm_bytes_layer,
+                hidden: c.ckpt_last_h + su * H.to_u64() * 2,
+            })
         }
     }
     cuts
@@ -696,6 +710,16 @@ pub fn forward_chunk(
     let dsa_q_l = dsa_h_l * 256
     let dsa_qkv_l = dsa_q_l + 512
 
+    if cuts.len() > 0 && m >= 8 {
+        let info: Vec<i64> = []
+        for cut in cuts {
+            assert cut.end_row > 0 && cut.end_row < m
+            info.push(cut.end_row.to_i64())
+            info.push(cut.conv.to_i64())
+            info.push(cut.ssm.to_i64())
+        }
+        assert BlCuda.upload_i64(buf.d_cuts, info, info.len().to_i64()) == 0
+    }
     assert BlCuda.upload_i64(buf.d_tokens, tokens, m.to_i64()) == 0
     assert BlCuda.embed_wide_init(buf.d_tokens, m, H, w.embed, buf.streams) == 0
 
@@ -799,9 +823,14 @@ pub fn forward_chunk(
                 assert BlCuda.gdp_conv1d_silu_snap(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], buf.gdp_conv_snap[gi], m, conv_dim_l, qkvg_l) == 0
                 assert BlCuda.gdp_delta_rule_snap(buf.gdp_qkv, buf.gdp_db, blk.gdp_a_log, blk.gdp_dt_bias,
                                                    st.gdp_ssm[gi], buf.gdp_ssm_snap[gi], buf.gdp_out, m, gdp_h_l, qkvg_l, gdp_h_l * 4, DECAY_LOWER_BOUND) == 0
+            } else if m >= 8 {
+                // The recurrent kernel emits every surviving snapshot in
+                // order. Expert scratch is idle until this scan finishes.
+                let avail = buf.max_m.to_u64() * MOE_TOPK.to_u64() * moe_i_l.to_u64() * 2
+                assert BlCuda.gdp_prefill_cuts(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], buf.gdp_db,
+                    blk.gdp_a_log, blk.gdp_dt_bias, st.gdp_ssm[gi], buf.gdp_out, buf.moe_act, avail,
+                    m, gdp_h_l, qkvg_l, DECAY_LOWER_BOUND, buf.d_cuts, cuts.len().to_i32(), gi.to_i32()) == 0
             } else {
-                // Only the two recurrent operations need to stop at an
-                // interior checkpoint. Dense / expert tiles stay full-sized.
                 let off: u64 = 0
                 for j in 0..(cuts.len() + 1) {
                     let end = if j < cuts.len() { cuts[j].end_row.to_u64() } else { m.to_u64() }
@@ -809,18 +838,9 @@ pub fn forward_chunk(
                     let qkv = buf.gdp_qkv + off * qkvg_l.to_u64() * 2
                     let db = buf.gdp_db + off * gdp_h_l.to_u64() * 8
                     let out = buf.gdp_out + off * gdp_out_l.to_u64() * 2
-                    if rows >= 8 {
-                        // This stream finishes the recurrence before the FFN
-                        // writes any expert activations, so share that scratch.
-                        let avail = buf.max_m.to_u64() * MOE_TOPK.to_u64() * moe_i_l.to_u64() * 2
-                        assert BlCuda.gdp_prefill(qkv, blk.gdp_conv1d, st.gdp_conv[gi], db,
-                            blk.gdp_a_log, blk.gdp_dt_bias, st.gdp_ssm[gi], out, buf.moe_act, avail,
-                            rows, gdp_h_l, qkvg_l, DECAY_LOWER_BOUND) == 0
-                    } else {
-                        assert BlCuda.gdp_conv1d_silu(qkv, blk.gdp_conv1d, st.gdp_conv[gi], rows, conv_dim_l, qkvg_l) == 0
-                        assert BlCuda.gdp_delta_rule(qkv, db, blk.gdp_a_log, blk.gdp_dt_bias,
-                                                    st.gdp_ssm[gi], out, rows, gdp_h_l, qkvg_l, gdp_h_l * 4, DECAY_LOWER_BOUND) == 0
-                    }
+                    assert BlCuda.gdp_conv1d_silu(qkv, blk.gdp_conv1d, st.gdp_conv[gi], rows, conv_dim_l, qkvg_l) == 0
+                    assert BlCuda.gdp_delta_rule(qkv, db, blk.gdp_a_log, blk.gdp_dt_bias,
+                                                st.gdp_ssm[gi], out, rows, gdp_h_l, qkvg_l, gdp_h_l * 4, DECAY_LOWER_BOUND) == 0
                     if j < cuts.len() {
                         let cb = conv_dim_l.to_u64() * 6
                         let sb = gdp_h_l.to_u64() * 64 * 128 * 4

@@ -1,3 +1,4 @@
+#include <type_traits>
 // BloodChonk — Mistral 5 Gated Delta Product (GDP, num_householder=3) sm_121a CUDA kernels.
 // Exact equations verified against vLLM gdp.py, gdp_log_decay.py, fused_recurrent.py, layernorm.py.
 
@@ -359,12 +360,12 @@ __global__ void bc_gdp_prepare_kernel(
     const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ weights,
     const __nv_bfloat16* __restrict__ state, const __nv_bfloat16* __restrict__ db,
     const float* __restrict__ a_log, const float* __restrict__ bias,
-    BcDeltaInput* __restrict__ dst, int heads, int stride, float floor
+    BcDeltaInput* __restrict__ dst, int heads, int stride, float floor, int begin
 ) {
-    const int t = blockIdx.x, h = blockIdx.y;
+    const int t = begin + blockIdx.x, h = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int dim = heads * 704;
-    BcDeltaInput* out = dst + (int64_t)t * heads + h;
+    BcDeltaInput* out = dst + (int64_t)blockIdx.x * heads + h;
     if (tid == 176) {
         const __nv_bfloat16* row = db + (int64_t)t * heads * 4;
         const __nv_bfloat16* beta = row + heads + 3 * h;
@@ -420,14 +421,40 @@ __global__ void bc_gdp_roll_kernel(const __nv_bfloat16* __restrict__ qkv,
     if (c < dim) state[row * dim + c] = __float2bfloat16_rn(__bfloat162float(qkv[row * stride + c]));
 }
 
+// One sorted entry per retained interior checkpoint. The two pointers
+// address layer zero of their slot. The same list serves all GDP layers.
+struct BcGdpCut {
+    int64_t end;
+    __nv_bfloat16* conv;
+    float* ssm;
+};
+static_assert(sizeof(BcGdpCut) == 3 * sizeof(int64_t));
+
+// Copy the last three *raw* convolution inputs before rolling the active
+// history. A checkpoint at input 1 or 2 needs rows from the prior chunk.
+__global__ void bc_capture_convs(const __nv_bfloat16* qkv, const __nv_bfloat16* history,
+                                 const BcGdpCut* cuts, int layer, int dim, int stride) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 3 * dim) return;
+    const BcGdpCut& cut = cuts[blockIdx.y];
+    int t = (int)cut.end - 3 + i / dim;
+    auto* row = t < 0 ? history + (t + 3) * dim : qkv + (int64_t)t * stride;
+    cut.conv[layer * 3 * dim + i] = __float2bfloat16_rn(__bfloat162float(row[i % dim]));
+}
+
+template<bool CAPTURE>
 __global__ void bc_gdp_scan_kernel(
     const BcDeltaInput* __restrict__ in, float* __restrict__ ssm,
-    __nv_bfloat16* __restrict__ out, int m, int heads
+    __nv_bfloat16* __restrict__ out, int m, int heads,
+    const BcGdpCut* __restrict__ cuts, int count, int layer, int begin
 ) {
     const int h = blockIdx.x;
     const int lane = threadIdx.x & 31, row = blockIdx.y * 4 + (threadIdx.x >> 5);
     auto* state = reinterpret_cast<float4*>(ssm + (h * 64 + row) * 128);
     float4 s = state[lane];
+    int next = 0;
+    if (CAPTURE) while (next < count && cuts[next].end <= begin) ++next;
+    int boundary = CAPTURE && next < count ? (int)cuts[next].end - begin : m + 1;
     for (int t = 0; t < m; ++t) {
         const BcDeltaInput& d = in[(int64_t)t * heads + h];
         const float4 gate = d.gates;
@@ -444,15 +471,23 @@ __global__ void bc_gdp_scan_kernel(
         float4 q = reinterpret_cast<const float4*>(d.q)[lane];
         float y = bc_warp_sum(fmaf(s.x, q.x, fmaf(s.y, q.y, fmaf(s.z, q.z, s.w * q.w))));
         if (!lane) out[((int64_t)t * heads + h) * 64 + row] = __float2bfloat16_rn(y);
+        if (CAPTURE && t + 1 == boundary) {
+            int offset = ((layer * heads + h) * 64 + row) * 32;
+            reinterpret_cast<float4*>(cuts[next].ssm)[offset + lane] = s;
+            ++next;
+            boundary = next < count ? (int)cuts[next].end - begin : m + 1;
+        }
     }
     state[lane] = s;
 }
 
-extern "C" int32_t bc_gdp_prefill(
+extern "C" int32_t bc_gdp_prefill_cuts(
     uint64_t qkv, uint64_t conv_w, uint64_t conv_state, uint64_t db,
     uint64_t a_log, uint64_t bias, uint64_t ssm, uint64_t out, uint64_t scratch,
-    uint64_t bytes, int m, int heads, int stride, float lower
+    uint64_t bytes, int m, int heads, int stride, float lower,
+    uint64_t checkpoints, int count, int layer
 ) {
+    if (count < 0 || count >= m || (count && (!checkpoints || layer < 0))) return -1;
     if (m < 3 || heads < 1 || stride < heads * 704 || stride % 4 ||
         (size_t)m * heads * sizeof(BcDeltaInput) > bytes) return -1;
     auto st = bc_get_stream();
@@ -460,14 +495,39 @@ extern "C" int32_t bc_gdp_prefill(
     auto* input = (const __nv_bfloat16*)qkv;
     auto* history = (__nv_bfloat16*)conv_state;
     auto* tmp = (BcDeltaInput*)scratch;
-    bc_gdp_prepare_kernel<<<dim3(m, heads), 192, 0, st>>>(
-        input, (const __nv_bfloat16*)conv_w, history, (const __nv_bfloat16*)db,
-        (const float*)a_log, (const float*)bias, tmp, heads, stride, lower);
+    const auto* cuts = (const BcGdpCut*)checkpoints;
+    if (count) {
+        bc_capture_convs<<<dim3((3 * dim + 255) / 256, count), 256, 0, st>>>(
+            input, history, cuts, layer, dim, stride);
+    }
+    // Bound the working set of prepared rows independently of the
+    // positions selected by the prefix cache.
+    constexpr int TILE = 192;
+    for (int begin = 0; begin < m; begin += TILE) {
+        int rows = m - begin < TILE ? m - begin : TILE;
+        bc_gdp_prepare_kernel<<<dim3(rows, heads), 192, 0, st>>>(
+            input, (const __nv_bfloat16*)conv_w, history, (const __nv_bfloat16*)db,
+            (const float*)a_log, (const float*)bias, tmp, heads, stride, lower, begin);
+        auto scan = [&](auto capture) {
+            bc_gdp_scan_kernel<decltype(capture)::value><<<dim3(heads, 16), 128, 0, st>>>(
+                tmp, (float*)ssm, (__nv_bfloat16*)out + (int64_t)begin * heads * 64,
+                rows, heads, cuts, count, layer, begin);
+        };
+        if (count) scan(std::true_type{});
+        else scan(std::false_type{});
+    }
     bc_gdp_roll_kernel<<<dim3((dim + 255) / 256, 3), 256, 0, st>>>(
         input + (int64_t)(m - 3) * stride, history, dim, stride);
-    bc_gdp_scan_kernel<<<dim3(heads, 16), 128, 0, st>>>(
-        tmp, (float*)ssm, (__nv_bfloat16*)out, m, heads);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int32_t bc_gdp_prefill(
+    uint64_t qkv, uint64_t conv_w, uint64_t conv_state, uint64_t db,
+    uint64_t a_log, uint64_t bias, uint64_t ssm, uint64_t out, uint64_t scratch,
+    uint64_t bytes, int m, int heads, int stride, float lower
+) {
+    return bc_gdp_prefill_cuts(qkv, conv_w, conv_state, db, a_log, bias, ssm, out,
+                               scratch, bytes, m, heads, stride, lower, 0, 0, 0);
 }
 
 extern "C" {

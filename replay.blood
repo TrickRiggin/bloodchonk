@@ -289,7 +289,7 @@ pub fn state_cases(
     // Actual template ending with [INST_END]. Append to the same user
     // message, edit successively earlier tokens, then replace that user
     // message and return to an earlier point on the original branch.
-    let edit_hits: Vec<i32> = [0, 4095, 4128, 4088, 4064, 4032, 3968, 878, 878, 1792,
+    let edit_hits: Vec<i32> = [0, 4095, 4128, 4088, 4064, 4032, 3968, 878, 878, 1920,
                                0, 4093, 4085, 4069, 4101]
     let first_edit = lens.len()
     if b_pf.max_ctx >= 4128 {

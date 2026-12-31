@@ -53,7 +53,7 @@ pub const PREFILL_CHUNK: i32 = 4096
 // Preserve the original GEMV/MMA decision on a final short chunk.
 pub const PREFILL_BASE: i32 = 1024
 // Additional recovery points inside a prefill chunk for suffix edits.
-pub const PREFIX_STRIDE: i32 = 256
+pub const PREFIX_STRIDE: i32 = 64
 // Neural drafting is sequential. A literal match can fill several
 // independent eight-row register tiles without running more draft steps.
 pub const NEURAL_MAX: i32 = 8
@@ -64,7 +64,7 @@ pub const DRAFT_CONTINUE: f32 = 0.5f32
 pub const LOOKUP_TOKENS: u64 = 12
 // Independent KV histories for interleaved clients. Each has its own GDP checkpoints.
 pub const PREFIX_BANKS: i32 = 8
-pub const PREFIX_MAX_CKPTS: i32 = 64
+pub const PREFIX_MAX_CKPTS: i32 = 96
 
 // Token IDs (Tekken v15)
 pub const BOS_TOKEN: i64 = 1

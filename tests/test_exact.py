@@ -308,10 +308,11 @@ def indexer(c, full):
 
 def recurrence(c, full):
     lib.bc_gdp_prefill.argtypes = [C.c_uint64] * 10 + [C.c_int32] * 3 + [C.c_float]
+    lib.bc_gdp_prefill_cuts.argtypes = lib.bc_gdp_prefill.argtypes + [C.c_uint64, C.c_int32, C.c_int32]
     lib.bc_copy_d2d.argtypes = [C.c_uint64] * 3
     for m, heads, weird in ([(m, 2, False) for m in MATRIX if m >= 3] +
                             [(m, 3, True) for m in (3, 32, 257)] +
-                            ([(m, 10, False) for m in (8, 16, 32, 64, 128, 256, 1024)] if full else [])):
+                            ([(m, 10, False) for m in (8, 16, 32, 64, 128, 256, 1024, 4096)] if full else [])):
         dim, stride = heads * 704, heads * 768
         qkv = bfloat((m, stride))
         weights = bfloat((dim, 4))
@@ -346,6 +347,41 @@ def recurrence(c, full):
         c.compare(f"gdp m={m} h={heads} special={weird}", run,
                   [(dh, conv.shape, conv.dtype), (ds, ssm.shape, ssm.dtype), (dy, out.shape, out.dtype)],
                   25 if heads == 10 else 0)
+        # A checkpoint must reproduce all state even at rows 1 and 2,
+        # before there are three new inputs to the convolution. Use a
+        # nonzero layer and reverse the physical slot order.
+        ends = sorted({i for i in [1, 2, 3, m-8, m-1, *range(256, m, 256)] if 0 < i < m})
+        layer = 1
+        n = len(ends)
+        snaps = []
+        for buf in (conv, ssm):
+            shape = (n, 2, *buf.shape)
+            snaps.append((c.put(np.zeros(shape, buf.dtype)), shape, buf.dtype))
+        dests = [(end, snaps[0][0] + 2*(n-1-i)*conv.nbytes, snaps[1][0] + 2*(n-1-i)*ssm.nbytes)
+                 for i, end in enumerate(ends)]
+        meta = c.put(np.array(dests, dtype=np.uint64))
+
+        def capture(impl):
+            for dst, src, size_bytes in ((dq, q, qkv.nbytes), (dh, h, conv.nbytes), (ds, s, ssm.nbytes)):
+                c.call(impl, "bc_copy_d2d", dst, src, size_bytes)
+            if impl is lib:
+                c.call(impl, "bc_gdp_prefill_cuts", dq, w, dh, d, da, b, ds, dy, tmp, size,
+                       m, heads, stride, -20.0, meta, n, layer)
+                return
+            start = 0
+            for end, hp, sp in dests + [(m, 0, 0)]:
+                q0 = dq + 2 * start * stride
+                c.call(impl, "bc_gdp_conv1d_silu", q0, w, dh, end-start, dim, stride)
+                c.call(impl, "bc_gdp_delta_rule", q0, d + start*heads*8, da, b, ds,
+                       dy + start*heads*128, end-start, heads, stride, heads*4, -20.0)
+                if hp:
+                    c.call(impl, "bc_copy_d2d", hp + layer*conv.nbytes, dh, conv.nbytes)
+                    c.call(impl, "bc_copy_d2d", sp + layer*ssm.nbytes, ds, ssm.nbytes)
+                start = end
+
+        c.compare(f"gdp-cuts m={m} h={heads} special={weird}", capture,
+                  [(dh, conv.shape, conv.dtype), (ds, ssm.shape, ssm.dtype), (dy, out.shape, out.dtype),
+                   *snaps], 5 if heads == 10 else 0)
         c.release()
 
 
