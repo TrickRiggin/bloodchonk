@@ -20,7 +20,7 @@
 
 static constexpr int BC_WORLD = 4;
 static constexpr int BC_NUM_BUFS = 2; // Double-buffered RDMA arena: prevents back-to-back collective overwrite race!
-static constexpr size_t BC_SLOT_BYTES = 64ULL * 1024ULL * 1024ULL; // 4096 rows of H + latent per rank
+static constexpr size_t BC_SLOT_BYTES = 256ULL * 1024ULL * 1024ULL; // 16384 rows of H + latent per rank
 static constexpr size_t BC_ARENA_BYTES = (BC_WORLD + 1) * BC_SLOT_BYTES; // four input slots and one packed result
 static constexpr int BC_RECV_DEPTH = 64;
 static constexpr int BC_SEND_DEPTH = 64;

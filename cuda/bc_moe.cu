@@ -12,7 +12,7 @@
 extern "C" cudaStream_t bc_get_stream();
 
 static constexpr int BC_MOE_MAX_EXPERTS = 512;
-static constexpr int BC_MOE_MAX_M = 4096;
+static constexpr int BC_MOE_MAX_M = 16384;
 static constexpr int BC_MOE_MAX_PAIRS = BC_MOE_MAX_M * 10;
 static constexpr int BC_EXPERT_TILE = 32;
 static constexpr int BM = BC_EXPERT_TILE, BN = 64, BK = 128, WM = 16, WN = 16;
@@ -56,8 +56,11 @@ __global__ void bc_moe_group_experts_kernel(
     int32_t* __restrict__ num_uniq_out
 ) {
     // One lane per expert. Both prefix sums fit in a single 32-bit scan:
-    // low half counts routed pairs, high half counts non-empty experts.
-    static_assert(BC_MOE_MAX_PAIRS < 65536);
+    // low 18 bits count routed pairs, higher bits count grouped tiles.
+    constexpr int shift = 18;
+    constexpr int step = 1 << shift;
+    static_assert(BC_MOE_TILES < (1 << (31 - shift)));
+    static_assert(BC_MOE_MAX_PAIRS < step);
     __shared__ int32_t cursor[BC_MOE_MAX_EXPERTS];
     __shared__ int32_t totals[BC_MOE_MAX_EXPERTS / 32];
     int e = threadIdx.x;
@@ -73,7 +76,7 @@ __global__ void bc_moe_group_experts_kernel(
     // Give each group of 32 rows its own CTA range. Hot experts can
     // occupy multiple SMs and consecutive groups share weights via L2.
     int tiles = (count + BC_EXPERT_TILE - 1) / BC_EXPERT_TILE;
-    int own = count + tiles * 65536;
+    int own = count + tiles * step;
     int prefix = own;
     #pragma unroll
     for (int i = 1; i < 32; i <<= 1) {
@@ -91,17 +94,17 @@ __global__ void bc_moe_group_experts_kernel(
         }
         if (lane < BC_MOE_MAX_EXPERTS / 32) totals[lane] = v;
         if (lane == BC_MOE_MAX_EXPERTS / 32 - 1) {
-            *num_uniq_out = v >> 16;
-            exp_off[v >> 16] = v & 65535;
+            *num_uniq_out = v >> shift;
+            exp_off[v >> shift] = v & (step - 1);
         }
     }
     __syncthreads();
     if (count) {
         int off = prefix - own + (warp ? totals[warp - 1] : 0);
-        cursor[e] = off & 65535;
+        cursor[e] = off & (step - 1);
         for (int j = 0; j < tiles; ++j) {
-            uniq_exp[(off >> 16) + j] = e;
-            exp_off[(off >> 16) + j] = (off & 65535) + j * BC_EXPERT_TILE;
+            uniq_exp[(off >> shift) + j] = e;
+            exp_off[(off >> shift) + j] = (off & (step - 1)) + j * BC_EXPERT_TILE;
         }
     }
     __syncthreads();

@@ -66,9 +66,9 @@ def run(rank, master, port):
     st = lib.bc_stream_handle()
     ok(lib.bc_fabric_init, rank, 4, master.encode(), port)
     cases = [(n, 0, False) for n in (1, 17, 4097, 5632, 524287, 524288, 524289,
-                                    720896, 5632*1024, 5632*2048, 5632*4096)]
-    cases += [(n, 0, True) for n in (5632, 5632*1024, 5632*4096)]
-    cases += [(5632*m, 1536*m, False) for m in (1, 7, 64, 128, 512, 2048, 4096)]
+                                    720896, 5632*1024, 5632*2048, 5632*4096, 5632*16384)]
+    cases += [(n, 0, True) for n in (5632, 5632*1024, 5632*4096, 5632*16384)]
+    cases += [(5632*m, 1536*m, False) for m in (1, 7, 64, 128, 512, 2048, 4096, 16384)]
     cases += [(17, 31, False), (524289, 257, False), (524288, 128, False)]
     errors = []
     for case, (na, nb, overlap) in enumerate(cases):
@@ -99,7 +99,7 @@ def run(rank, master, port):
             ok(lib.bc_free, ptr)
     # Each rank owns only its query slice. Verify the exchange on uneven
     # partitions, ranks with no rows, and a partly filled attention window.
-    widths = [2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 31, 32, 33, 64, 257, 1024, 4096]
+    widths = [2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 31, 32, 33, 64, 257, 1024, 4096, 8191, 16384]
     topk = 2048
     for m in widths:
         begin, end = m * rank // 4, m * (rank + 1) // 4
@@ -123,7 +123,7 @@ def run(rank, master, port):
             ok(lib.bc_free, ptr)
     # Every quarter has different bytes. Verify the two output strides
     # and all row boundaries, including rapid reuse of both exchange slots.
-    for m, by_rows in [(m, 0) for m in widths] + [(m, 1) for m in (4, 252, 512, 2052, 4096)]:
+    for m, by_rows in [(m, 0) for m in widths] + [(m, 1) for m in (4, 252, 512, 2052, 4096, 16384)]:
         rows = []
         inputs = []
         dest = []
@@ -154,7 +154,7 @@ def run(rank, master, port):
     # Keep only this rank's rows. Read back the quarter immediately, then
     # reassemble it directly in the fifth slot and verify every byte.
     data = [pattern(442+k, rank) for k in range(2)]
-    row_cases = [(m, pair) for m in (4, 12, 252, 512, 516, 776, 1024, 2048, 2052, 4096)
+    row_cases = [(m, pair) for m in (4, 12, 252, 512, 516, 776, 1024, 2048, 2052, 4096, 16384)
                  for pair in (False, True)]
     assert not lib.bc_fabric_rows_slot(513)
     for m, pair in row_cases:

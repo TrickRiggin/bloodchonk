@@ -178,7 +178,7 @@ def dense(c, full):
     shapes += [(17, n, k) for n, k in zip(TAILS, reversed(TAILS))]
     shapes += [(m, 128, 256) for m in (9, 13, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128,
                                          129, 191, 192, 193, 255, 256, 511, 1023, 1024, 1025,
-                                         2049, 4095, 4096)]
+                                         2049, 4095, 4096, 8191, 8192, 16383, 16384)]
     if full:
         shapes += [(m, n, k) for m in (4, 32, 1024) for n, k in
                    [(7680, 5632), (5632, 640), (1536, 5632), (5632, 1792), (136, 5632)]]
@@ -224,7 +224,7 @@ def experts(c, full, verify=False):
 
         w1, s1 = weights(n, k)
         w2, s2 = weights(k, n)
-        rows = (1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096) if large else MATRIX
+        rows = (1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 6554, 8192, 16384) if large else MATRIX
         if verify:
             rows = ((9, 16, 24, 31, 32, 33, 48, 63, 64) if large
                     else (9, 12, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 49, 55, 63, 64))
@@ -328,7 +328,7 @@ def recurrence(c, full):
     lib.bc_copy_d2d.argtypes = [C.c_uint64] * 3
     for m, heads, weird in ([(m, 2, False) for m in MATRIX if m >= 3] +
                             [(m, 3, True) for m in (3, 32, 257)] +
-                            ([(m, 10, False) for m in (8, 16, 32, 64, 128, 256, 1024, 4096)] if full else [])):
+                            ([(m, 10, False) for m in (8, 16, 32, 64, 128, 256, 1024, 4096, 16384)] if full else [])):
         dim, stride = heads * 704, heads * 768
         qkv = bfloat((m, stride))
         weights = bfloat((dim, 4))
