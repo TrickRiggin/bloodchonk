@@ -183,6 +183,11 @@ def dense(c, full):
     shapes += [(m, 5632, 256) for m in (255, 256, 257, 383, 384, 385)]
     if full:
         shapes += [(257, 5632, 5632), (2051, 5632, 2048), (16384, 5632, 640)]
+        # Large tiles use dynamic shared memory. Check both sides of the
+        # cutoff, partial row strips, packed ring output and fused activation.
+        shapes += [(m, 1536, 1536) for m in (4095, 4096, 4097)]
+        shapes += [(4097, 5632, 1792), (6145, 5632, 2048), (8192, 1792, 5632),
+                   (12291, 7680, 5632), (16384, 5632, 1792)]
         shapes += [(m, n, k) for m in (4, 32, 1024) for n, k in
                    [(7680, 5632), (5632, 640), (1536, 5632), (5632, 1792), (136, 5632)]]
     for m, n, k in shapes:
@@ -197,8 +202,12 @@ def dense(c, full):
                 w = bfloat((n, k))
                 sc = 0
             dx, dw = c.put(x), c.put(w)
-            for fn in (["bc_linear"] if (n*k > 1000000 or k == 5632)
-                       else ["bc_linear", "bc_linear_f32", "bc_linear_clamped_relu2"]):
+            functions = ["bc_linear"]
+            if n*k <= 1000000 and k != 5632:
+                functions += ["bc_linear_f32", "bc_linear_clamped_relu2"]
+            elif fp8 and (m, n, k) in ((4097, 1536, 1536), (8192, 1792, 5632)):
+                functions.append("bc_linear_clamped_relu2")
+            for fn in functions:
                 out = np.zeros((m, n), np.float32 if "f32" in fn else np.uint16)
                 dy = c.put(out)
                 args = [dx, dw, sc, dy, m, n, k] + ([16.] if "relu" in fn else [])

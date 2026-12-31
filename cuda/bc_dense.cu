@@ -459,8 +459,13 @@ __global__ void bc_prefill_mma_kernel(
 ) {
     constexpr int NT = (BM / WM) * (BN / WN) * 32;
     static_assert(BM * BK % (8 * NT) == 0 && BN * BK % (16 * NT) == 0);
-    __shared__ __align__(16) __nv_bfloat16 a[2][BM][BK];
-    __shared__ __align__(16) __nv_bfloat16 b[2][BN][BK];
+    constexpr int elems = 2 * (BM + BN) * BK;
+    constexpr bool large = elems * sizeof(__nv_bfloat16) > 49152;
+    __shared__ __align__(16) __nv_bfloat16 fixed[large ? 1 : elems];
+    extern __shared__ __align__(16) __nv_bfloat16 dynamic_tiles[];
+    auto* sm = large ? dynamic_tiles : fixed;
+    auto a = reinterpret_cast<__nv_bfloat16 (*)[BM][BK]>(sm);
+    auto b = reinterpret_cast<__nv_bfloat16 (*)[BN][BK]>(sm + 2 * BM * BK);
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     // Nearby CTAs reuse both A and B when the row axis is split
     // into L2-sized strips. The last strip may be partially populated.
@@ -518,10 +523,10 @@ __global__ void bc_prefill_mma_kernel(
         }
     }
     // The mapped ring buffer is slow with scattered 16-byte stores.
-    // The last MMA is finished. Reuse its first A tile to transpose the
-    // output fragments into contiguous 128-byte stores, one per row.
+    // Reuse the activation tiles after the last MMA to emit contiguous
+    // stores. The 128-column case needs both halves of the double buffer.
     if constexpr (PACKED) {
-        static_assert(BM == 128 && BN == 64 && BK == BN && !F32 && !ACT);
+        static_assert(BN % 64 == 0 && BN <= 2 * BK && !F32 && !ACT);
         __syncthreads();
     }
     #pragma unroll
@@ -543,7 +548,7 @@ __global__ void bc_prefill_mma_kernel(
                 int64_t pos = (int64_t)row * n + col;
                 if constexpr (PACKED) {
                     int offset = (col - c0) ^ ((row & 7) * 8);
-                    *reinterpret_cast<__nv_bfloat162*>(&a[0][row - r0][offset]) =
+                    *reinterpret_cast<__nv_bfloat162*>(sm + (row - r0) * BN + offset) =
                         __float22bfloat162_rn(make_float2(u, v));
                 } else if constexpr (F32)
                     *reinterpret_cast<float2*>((float*)y + pos) = make_float2(u, v);
@@ -561,7 +566,7 @@ __global__ void bc_prefill_mma_kernel(
             int r = i / (BN / 8), c = (i % (BN / 8)) * 8;
             int row = r0 + r;
             if (row < m) {
-                uint4 vec = *reinterpret_cast<const uint4*>(&a[0][r][c ^ ((r & 7) * 8)]);
+                uint4 vec = *reinterpret_cast<const uint4*>(sm + r * BN + (c ^ ((r & 7) * 8)));
                 *reinterpret_cast<uint4*>((__nv_bfloat16*)y + (int64_t)row * n + c0 + c) = vec;
             }
         }
@@ -623,6 +628,25 @@ __global__ void bc_skinny_bf16_kernel(
     if (r + 8 < m) y[(r + 8) * (n / 2) + col] = __floats2bfloat162_rn(z2, z3);
 }
 
+// GB10 permits a 96 KiB block with an explicit opt-in. Cover twice as
+// many rows and columns per block while preserving k16 accumulation order.
+template<bool ACT, bool PACKED>
+static int32_t large_linear(const __nv_bfloat16* x, const void* w, const float* scales, void* y,
+                            int m, int n, int k, float clamp, float inv, cudaStream_t st) {
+    constexpr int bytes = 2 * (256 + 128) * 64 * sizeof(__nv_bfloat16);
+    constexpr int threads = (256 / 64) * (128 / 32) * 32;
+    static const cudaError_t status = cudaFuncSetAttribute(
+        bc_prefill_mma_kernel<256, 128, 64, 64, 32, true, ACT, false, PACKED>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    if (status != cudaSuccess) return -1;
+    int tiles = (m + 255) / 256;
+    int strip = tiles > 8 ? 8 : tiles;
+    dim3 grid(strip, n / 128, (tiles + strip - 1) / strip);
+    bc_prefill_mma_kernel<256, 128, 64, 64, 32, true, ACT, false, PACKED>
+        <<<grid, threads, bytes, st>>>(x, w, scales, y, m, n, k, clamp, inv);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 template<bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
 static int32_t dispatch_linear(
     const __nv_bfloat16* X, const void* W, const float* W_scale, void* Y,
@@ -667,6 +691,16 @@ static int32_t dispatch_linear(
             bc_prefill_mma_kernel<64, 64, 64, 32, 32, IS_FP8, APPLY_ACT, OUT_F32>
                 <<<dim3((M+63)/64, N/64), 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        }
+        if constexpr (IS_FP8 && !OUT_F32) {
+            if (M >= 4096 && N >= 1536 && K >= 1536 && N % 128 == 0 && K % 64 == 0) {
+                if constexpr (!APPLY_ACT) {
+                    if (N == 5632 && !((uintptr_t)Y & 15u)) {
+                        return large_linear<false, true>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);
+                    }
+                }
+                return large_linear<APPLY_ACT, false>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);
+            }
         }
         if (M >= 193 && N % 64 == 0 && K % 64 == 0) {
             // The wider K tile reuses a 128-row activation strip. Two
