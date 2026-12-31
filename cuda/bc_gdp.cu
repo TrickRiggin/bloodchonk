@@ -449,26 +449,44 @@ __global__ void bc_gdp_scan_kernel(
     const BcGdpCut* __restrict__ cuts, int count, int layer, int begin
 ) {
     const int h = blockIdx.x;
-    const int lane = threadIdx.x & 31, row = blockIdx.y * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, row = blockIdx.y * 8 + (threadIdx.x >> 5);
     auto* state = reinterpret_cast<float4*>(ssm + (h * 64 + row) * 128);
     float4 s = state[lane];
     int next = 0;
     if (CAPTURE) while (next < count && cuts[next].end <= begin) ++next;
     int boundary = CAPTURE && next < count ? (int)cuts[next].end - begin : m + 1;
-    for (int t = 0; t < m; ++t) {
+    // Each step depends on the preceding state. The next input does
+    // not, so fetch it before starting the current warp reductions.
+    struct Parts { float4 gate, query, keys[3]; float value[3]; };
+    auto load = [&](int t) {
         const BcDeltaInput& d = in[(int64_t)t * heads + h];
-        const float4 gate = d.gates;
+        Parts p;
+        p.gate = d.gates;
+        p.query = reinterpret_cast<const float4*>(d.q)[lane];
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            p.keys[j] = reinterpret_cast<const float4*>(d.k[j])[lane];
+            p.value[j] = d.v[j][row];
+        }
+        return p;
+    };
+    Parts ahead = load(0);
+    #pragma unroll 4
+    for (int t = 0; t < m; ++t) {
+        Parts p = ahead;
+        if (t + 1 < m) ahead = load(t + 1);
+        const float4 gate = p.gate;
         s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
         #pragma unroll
         for (int u = 0; u < 3; ++u) {
-            float4 k = reinterpret_cast<const float4*>(d.k[u])[lane];
+            float4 k = p.keys[u];
             float beta = u == 0 ? gate.y : (u == 1 ? gate.z : gate.w);
             float pred = bc_warp_sum(fmaf(s.x, k.x, fmaf(s.y, k.y, fmaf(s.z, k.z, s.w * k.w))));
-            float delta = (d.v[u][row] - pred) * beta;
+            float delta = (p.value[u] - pred) * beta;
             s.x = fmaf(delta, k.x, s.x); s.y = fmaf(delta, k.y, s.y);
             s.z = fmaf(delta, k.z, s.z); s.w = fmaf(delta, k.w, s.w);
         }
-        float4 q = reinterpret_cast<const float4*>(d.q)[lane];
+        float4 q = p.query;
         float y = bc_warp_sum(fmaf(s.x, q.x, fmaf(s.y, q.y, fmaf(s.z, q.z, s.w * q.w))));
         if (!lane) out[((int64_t)t * heads + h) * 64 + row] = __float2bfloat16_rn(y);
         if (CAPTURE && t + 1 == boundary) {
@@ -509,7 +527,7 @@ extern "C" int32_t bc_gdp_prefill_cuts(
             input, (const __nv_bfloat16*)conv_w, history, (const __nv_bfloat16*)db,
             (const float*)a_log, (const float*)bias, tmp, heads, stride, lower, begin);
         auto scan = [&](auto capture) {
-            bc_gdp_scan_kernel<decltype(capture)::value><<<dim3(heads, 16), 128, 0, st>>>(
+            bc_gdp_scan_kernel<decltype(capture)::value><<<dim3(heads, 8), 256, 0, st>>>(
                 tmp, (float*)ssm, (__nv_bfloat16*)out + (int64_t)begin * heads * 64,
                 rows, heads, cuts, count, layer, begin);
         };
