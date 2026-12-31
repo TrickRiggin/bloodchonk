@@ -903,77 +903,85 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
             unsigned used = masks[phase];
             static_assert(TILE_K % V == 0 && 32 % V == 0);
             for (int r = 0; r < tile_n; r += V) {
-                float d0[V], d1[V];
-                bool valid[V];
-                #pragma unroll
-                for (int j = 0; j < V; ++j) {
-                    valid[j] = (used >> (r + j)) & 1;
-                    const uint8_t* row = s_kv[phase][r+j];
-                    uint32_t kp0 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + lane*4) : 0;
-                    uint32_t kp1 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + 128 + lane*4) : 0;
-                    float2 k0a = bc_fp8x2_to_f32x2((uint16_t)kp0);
-                    float2 k0b = bc_fp8x2_to_f32x2((uint16_t)(kp0 >> 16));
-                    float2 k1a = bc_fp8x2_to_f32x2((uint16_t)kp1);
-                    float2 k1b = bc_fp8x2_to_f32x2((uint16_t)(kp1 >> 16));
-                    d0[j] = fmaf(q0[0], k0a.x, fmaf(q0[1], k0a.y, fmaf(q0[2], k0b.x, q0[3] * k0b.y)));
-                    d1[j] = fmaf(q1[0], k1a.x, fmaf(q1[1], k1a.y, fmaf(q1[2], k1b.x, q1[3] * k1b.y)));
-                }
-                float dot0 = bc_packed_sum(d0);
-                float dot1 = bc_packed_sum(d1);
-                int part = r + lane / LANES;
-                bool good = (used >> part) & 1;
-                float2 sk = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+512) : make_float2(0,0);
-                float score = (dot0 * sk.x + dot1 * sk.y) * sm_scale;
-                const float2 sv = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+520) : make_float2(0,0);
-                auto update = [&](bool rescale, float decay, float weight) {
+                // The normal case has a complete set of indices. Use the
+                // ballot from staging to avoid a predicate on every load.
+                // The partially filled or masked group keeps its own path.
+                auto attend = [&](bool full) {
+                    float d0[V], d1[V];
+                    bool valid[V];
                     #pragma unroll
                     for (int j = 0; j < V; ++j) {
-                        if (rescale && !valid[j]) continue;
+                        valid[j] = full || ((used >> (r + j)) & 1);
                         const uint8_t* row = s_kv[phase][r+j];
-                        float alpha = rescale ? __shfl_sync(0xffffffffu, decay, j*LANES) : 1.0f;
-                        float p = __shfl_sync(0xffffffffu, weight, j*LANES);
-                        float p0 = __shfl_sync(0xffffffffu, weight * sv.x, j*LANES);
-                        float p1 = __shfl_sync(0xffffffffu, weight * sv.y, j*LANES);
-                        e_sum = e_sum * alpha + p;
-                        uint32_t vp0 = *reinterpret_cast<const uint32_t*>(row + 256 + lane * 4);
-                        uint32_t vp1 = *reinterpret_cast<const uint32_t*>(row + 384 + lane * 4);
-                        float2 v0a = bc_fp8x2_to_f32x2((uint16_t)(vp0 & 0xFFFFu));
-                        float2 v0b = bc_fp8x2_to_f32x2((uint16_t)(vp0 >> 16));
-                        float2 v1a = bc_fp8x2_to_f32x2((uint16_t)(vp1 & 0xFFFFu));
-                        float2 v1b = bc_fp8x2_to_f32x2((uint16_t)(vp1 >> 16));
-                        acc0[0] = fmaf(p0, v0a.x, acc0[0] * alpha);
-                        acc0[1] = fmaf(p0, v0a.y, acc0[1] * alpha);
-                        acc0[2] = fmaf(p0, v0b.x, acc0[2] * alpha);
-                        acc0[3] = fmaf(p0, v0b.y, acc0[3] * alpha);
-                        acc1[0] = fmaf(p1, v1a.x, acc1[0] * alpha);
-                        acc1[1] = fmaf(p1, v1a.y, acc1[1] * alpha);
-                        acc1[2] = fmaf(p1, v1b.x, acc1[2] * alpha);
-                        acc1[3] = fmaf(p1, v1b.y, acc1[3] * alpha);
+                        uint32_t kp0 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + lane*4) : 0;
+                        uint32_t kp1 = valid[j] ? *reinterpret_cast<const uint32_t*>(row + 128 + lane*4) : 0;
+                        float2 k0a = bc_fp8x2_to_f32x2((uint16_t)kp0);
+                        float2 k0b = bc_fp8x2_to_f32x2((uint16_t)(kp0 >> 16));
+                        float2 k1a = bc_fp8x2_to_f32x2((uint16_t)kp1);
+                        float2 k1b = bc_fp8x2_to_f32x2((uint16_t)(kp1 >> 16));
+                        d0[j] = fmaf(q0[0], k0a.x, fmaf(q0[1], k0a.y, fmaf(q0[2], k0b.x, q0[3] * k0b.y)));
+                        d1[j] = fmaf(q1[0], k1a.x, fmaf(q1[1], k1a.y, fmaf(q1[2], k1b.x, q1[3] * k1b.y)));
+                    }
+                    float dot0 = bc_packed_sum(d0);
+                    float dot1 = bc_packed_sum(d1);
+                    int part = r + lane / LANES;
+                    bool good = full || ((used >> part) & 1);
+                    float2 sk = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+512) : make_float2(0,0);
+                    float score = (dot0 * sk.x + dot1 * sk.y) * sm_scale;
+                    const float2 sv = good ? *reinterpret_cast<const float2*>(s_kv[phase][part]+520) : make_float2(0,0);
+                    auto update = [&](bool rescale, float decay, float weight) {
+                        #pragma unroll
+                        for (int j = 0; j < V; ++j) {
+                            if (rescale && !valid[j]) continue;
+                            const uint8_t* row = s_kv[phase][r+j];
+                            float alpha = rescale ? __shfl_sync(0xffffffffu, decay, j*LANES) : 1.0f;
+                            float p = __shfl_sync(0xffffffffu, weight, j*LANES);
+                            float p0 = __shfl_sync(0xffffffffu, weight * sv.x, j*LANES);
+                            float p1 = __shfl_sync(0xffffffffu, weight * sv.y, j*LANES);
+                            e_sum = e_sum * alpha + p;
+                            uint32_t vp0 = *reinterpret_cast<const uint32_t*>(row + 256 + lane * 4);
+                            uint32_t vp1 = *reinterpret_cast<const uint32_t*>(row + 384 + lane * 4);
+                            float2 v0a = bc_fp8x2_to_f32x2((uint16_t)(vp0 & 0xFFFFu));
+                            float2 v0b = bc_fp8x2_to_f32x2((uint16_t)(vp0 >> 16));
+                            float2 v1a = bc_fp8x2_to_f32x2((uint16_t)(vp1 & 0xFFFFu));
+                            float2 v1b = bc_fp8x2_to_f32x2((uint16_t)(vp1 >> 16));
+                            acc0[0] = fmaf(p0, v0a.x, acc0[0] * alpha);
+                            acc0[1] = fmaf(p0, v0a.y, acc0[1] * alpha);
+                            acc0[2] = fmaf(p0, v0b.x, acc0[2] * alpha);
+                            acc0[3] = fmaf(p0, v0b.y, acc0[3] * alpha);
+                            acc1[0] = fmaf(p1, v1a.x, acc1[0] * alpha);
+                            acc1[1] = fmaf(p1, v1a.y, acc1[1] * alpha);
+                            acc1[2] = fmaf(p1, v1b.x, acc1[2] * alpha);
+                            acc1[3] = fmaf(p1, v1b.y, acc1[3] * alpha);
+                        }
+                    };
+                    // Most tiles follow an earlier, larger score. Then every
+                    // decay is exp(0) == 1, so the ordered FMA updates need
+                    // neither a prefix scan nor any accumulator rescaling.
+                    if (__all_sync(0xffffffffu, good && isfinite(e_max) && score <= e_max)) {
+                        update(false, 1.0f, expf(score - e_max));
+                    } else {
+                        // The eight sparse keys occupy disjoint four-lane groups.
+                        // A prefix maximum gives each group its exact incoming and
+                        // outgoing maximum. Compute exponentials in parallel, retaining
+                        // the original serial FP32 sum and value-update order.
+                        float prefix = good ? fmaxf(e_max, score) : e_max;
+                        #pragma unroll
+                        for (int step = LANES; step < 32; step *= 2) {
+                            float prev = __shfl_up_sync(0xffffffffu, prefix, step);
+                            if (lane >= step) prefix = fmaxf(prefix, prev);
+                        }
+                        float prior = __shfl_up_sync(0xffffffffu, prefix, LANES);
+                        if (lane < LANES) prior = e_max;
+                        float decay = prior == -INFINITY ? 0.0f : expf(prior - prefix);
+                        float weight = expf(score - prefix);
+                        e_max = __shfl_sync(0xffffffffu, prefix, 32-LANES);
+                        update(true, decay, weight);
                     }
                 };
-                // Most tiles follow an earlier, larger score. Then every
-                // decay is exp(0) == 1, so the ordered FMA updates need
-                // neither a prefix scan nor any accumulator rescaling.
-                if (__all_sync(0xffffffffu, good && isfinite(e_max) && score <= e_max)) {
-                    update(false, 1.0f, expf(score - e_max));
-                } else {
-                    // The eight sparse keys occupy disjoint four-lane groups.
-                    // A prefix maximum gives each group its exact incoming and
-                    // outgoing maximum. Compute exponentials in parallel, retaining
-                    // the original serial FP32 sum and value-update order.
-                    float prefix = good ? fmaxf(e_max, score) : e_max;
-                    #pragma unroll
-                    for (int step = LANES; step < 32; step *= 2) {
-                        float prev = __shfl_up_sync(0xffffffffu, prefix, step);
-                        if (lane >= step) prefix = fmaxf(prefix, prev);
-                    }
-                    float prior = __shfl_up_sync(0xffffffffu, prefix, LANES);
-                    if (lane < LANES) prior = e_max;
-                    float decay = prior == -INFINITY ? 0.0f : expf(prior - prefix);
-                    float weight = expf(score - prefix);
-                    e_max = __shfl_sync(0xffffffffu, prefix, 32-LANES);
-                    update(true, decay, weight);
-                }
+                constexpr unsigned all = (1u << V) - 1;
+                if (((used >> r) & all) == all) attend(true);
+                else attend(false);
             }
         }
         phase ^= 1;
@@ -1072,7 +1080,9 @@ int32_t bc_indexer_routes(
     uint64_t workspace, uint64_t available
 ) {
     int n = pos0 + m;
-    if (m >= 128 && n >= 16384 && pos0 >= topk && topk == bc_bounds::topk &&
+    // The extra pass breaks even near 6K keys on GB10. Leave shorter
+    // rows on the direct route, including the initial prefill segment.
+    if (m >= 128 && n >= 6656 && pos0 >= topk && topk == bc_bounds::topk &&
         workspace && !(workspace % alignof(uint4))) {
         bc_bounds::Scratch layout(m, n);
         if (available >= layout.bytes) {

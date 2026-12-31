@@ -156,7 +156,35 @@ For the model's expert matrices, the release uses 32 rows below 1,024 inputs, 64
 | 8,192 | 2,659.37 | **2,632.91** | 2,644.52 |
 | 16,384 | 5,197.28 | **5,125.13** | 5,155.89 |
 
-The release uses the 96 KiB, 32-column-per-warp variant for eligible FP8 projections starting at 4,096 rows. The gain is small, about 1% at 8,192 rows. The earlier layout remains available for smaller shapes.
+The first 96 KiB implementation used the 32-column-per-warp variant for eligible FP8 projections from 4,096 rows. At 8,192 rows this saved about 1%.
+
+### Loading activations and attending to complete groups
+
+The [dense kernels](cuda/bc_dense.cu) now load a 256 × 64 BF16 activation tile with one [Tensor Memory Accelerator transfer](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html). Two barriers alternate between tiles while the block expands FP8 weights. The kernel keeps the same order of K=16 multiply-accumulate instructions. Eligible FP8 projections start at 512, 1,024 or 2,048 rows depending on matrix shape and activation. The [attention kernels](cuda/bc_attn.cu) also check the validity mask once per full group of eight keys, retaining individual checks for partial groups.
+
+The table gives median target forward times in milliseconds for six runs per method and width, with methods rotated within the same model load. This experiment used the earlier full-score index and excludes draft priming, prefix checkpoints and client time. We compared final hidden rows, convolution and recurrent state, attention rows, index keys and greedy token IDs at every length.
+
+| Input rows | Previous transfer (ms) | TMA (ms) | TMA + group checks (ms) |
+| ---: | ---: | ---: | ---: |
+| 384 | 243.569 | 242.219 | 241.772 |
+| 512 | 283.472 | 280.712 | 279.688 |
+| 513 | 319.466 | 305.204 | 305.520 |
+| 1,024 | 435.496 | 429.574 | 425.356 |
+| 1,281 | 546.929 | 531.035 | 530.819 |
+| 1,536 | 598.392 | 583.991 | 582.861 |
+| 2,048 | 740.484 | 721.653 | 718.720 |
+| 2,061 | 820.940 | 778.782 | 777.833 |
+| 2,560 | 902.184 | 887.495 | 882.715 |
+| 3,072 | 1,050.930 | 1,032.321 | 1,022.563 |
+| 4,096 | 1,368.452 | 1,318.174 | 1,320.775 |
+| 4,097 | 1,435.876 | 1,367.106 | 1,365.269 |
+| 6,144 | 2,008.125 | 1,937.782 | 1,930.366 |
+| 6,840 | 2,240.205 | 2,150.728 | 2,142.610 |
+| 8,192 | 2,614.053 | 2,528.893 | 2,512.929 |
+| 12,288 | 3,835.701 | 3,702.572 | 3,680.391 |
+| 16,384 | 5,060.370 | 4,911.460 | 4,887.870 |
+
+At 8,192 rows the two changes together saved about 101 ms per target pass. The masked path stays available when an index is missing or a key is outside the causal window.
 
 ### Matching the work to the input
 
@@ -180,6 +208,35 @@ We ran both paths on the same model activations for a 130,944-token synthetic pr
 Both candidates reproduced all **2,916,089,856 ordered IDs** and the valid counts. In a separate uninstrumented run, the three-product version read the full prompt in **42.074 s** and generated at **53.30 tokens/s** after the first token. All eight long-prompt replays matched the original greedy decoder.
 
 The [interval check](tests/test_index_bounds.cu) passed **31,899,649** causal comparisons, including candidates the algorithm discarded. The smaller sanitizer run exposed a race in the shared radix selector. One lane could publish the next rank before every lane read the current one. A warp barrier now separates those accesses. The corrected build passed the full interval check, **2,743** frozen-library comparisons, five real-weight checks and the four-rank communication suite. Compute Sanitizer reported zero errors or hazards in the smaller run. The full-prompt timing above preceded the explicit barrier.
+
+#### Choosing when to screen
+
+Screening has a fixed cost. The 312 comparisons below used real model inputs and two timings of each method per call. Values sum the per-call means across participating ranks. They measure selection work, excluding the rest of the forward pass. The ratio compares cumulative GPU time at each length.
+
+| Keys | Calls | Full (ms) | Bounded (ms) | Full / bounded |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 24 | 28.075 | 38.261 | 0.734× |
+| 4,608 | 12 | 16.617 | 19.152 | 0.868× |
+| 4,832 | 12 | 24.988 | 31.418 | 0.795× |
+| 5,120 | 12 | 28.153 | 34.186 | 0.824× |
+| 5,127 | 12 | 20.828 | 22.353 | 0.932× |
+| 5,457 | 12 | 17.824 | 17.648 | 1.010× |
+| 5,760 | 12 | 26.151 | 25.357 | 1.031× |
+| 6,144 | 36 | 92.132 | 92.753 | 0.993× |
+| 6,837 | 12 | 28.386 | 24.539 | 1.157× |
+| 7,248 | 12 | 41.207 | 36.685 | 1.123× |
+| 7,269 | 12 | 56.953 | 55.413 | 1.028× |
+| 7,680 | 24 | 80.908 | 67.758 | 1.194× |
+| 8,192 | 24 | 110.996 | 94.794 | 1.171× |
+| 9,216 | 12 | 65.123 | 51.207 | 1.272× |
+| 9,664 | 12 | 55.737 | 42.015 | 1.327× |
+| 10,240 | 12 | 62.612 | 45.561 | 1.374× |
+| 10,903 | 12 | 93.245 | 66.850 | 1.395× |
+| 12,288 | 24 | 208.425 | 134.128 | 1.554× |
+| 14,538 | 12 | 129.435 | 76.368 | 1.695× |
+| 16,384 | 12 | 161.429 | 87.929 | 1.836× |
+
+At 6,144 keys the two paths were essentially tied. The engine switches at 6,656 keys for batches with at least 128 local queries and a complete prior set of 2,048 keys. The [differential suite](tests/test_exact.py) checks the three lengths around the switch and the three query sizes around 128.
 
 ### Expert verification
 

@@ -4,6 +4,8 @@
 #include "bc_common.cuh"
 #include <type_traits>
 #include <float.h>
+#include <cuda.h>
+#include <cudaTypedefs.h>
 
 extern "C" cudaStream_t bc_get_stream();
 
@@ -452,18 +454,59 @@ __device__ __forceinline__ void bc_unpack_weights(
     }
 }
 
-template<int BM, int BN, int BK, int WM, int WN, bool FP8, bool ACT, bool F32, bool PACKED = false>
-__global__ void bc_prefill_mma_kernel(
+// One barrier for each of two activation tiles. The tensor map uses
+// the same 128-byte row permutation as bc_tile_col<64>. The transfer
+// supplies zeroes for the inactive rows at the bottom of the last tile.
+struct ActivationTiles {
+    const CUtensorMap* map;
+    unsigned bar;
+
+    __device__ __forceinline__ void init() const {
+        if (!threadIdx.x) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
+                         "mbarrier.init.shared::cta.b64 [%1], 1;\n"
+                         "fence.proxy.async.shared::cta;" :: "r"(bar), "r"(bar + 8) : "memory");
+        }
+        __syncthreads();
+    }
+
+    __device__ __forceinline__ void post(void* dest, int slot, int col, int row) const {
+        if (!threadIdx.x) {
+            unsigned addr = (unsigned)__cvta_generic_to_shared(dest);
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n"
+                         "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+                         "[%2], [%3, {%4, %5}], [%0];"
+                         :: "r"(bar + 8 * slot), "r"(256 * 64 * 2), "r"(addr), "l"(map),
+                            "r"(col), "r"(row) : "memory");
+        }
+    }
+
+    __device__ __forceinline__ void wait(int slot, int parity) const {
+        asm volatile("{ .reg .pred done;\n"
+                     "WAIT: mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+                     "@!done bra WAIT; }"
+                     :: "r"(bar + 8 * slot), "r"(parity) : "memory");
+    }
+
+    __device__ __forceinline__ void close() const {
+        __syncthreads();
+        if (!threadIdx.x) {
+            asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n"
+                         "mbarrier.inval.shared::cta.b64 [%1];"
+                         :: "r"(bar), "r"(bar + 8) : "memory");
+        }
+    }
+};
+
+template<int BM, int BN, int BK, int WM, int WN, bool FP8, bool ACT, bool F32, bool PACKED, bool TMA>
+__device__ __forceinline__ void bc_prefill_tiles(
     const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, const float* __restrict__ scales,
-    void* __restrict__ y, int m, int n, int k, float cs, float inv_cs
+    void* __restrict__ y, int m, int n, int k, float cs, float inv_cs,
+    __nv_bfloat16* sm, ActivationTiles tiles
 ) {
     constexpr int NT = (BM / WM) * (BN / WN) * 32;
     static_assert(BM * BK % (8 * NT) == 0 && BN * BK % (16 * NT) == 0);
-    constexpr int elems = 2 * (BM + BN) * BK;
-    constexpr bool large = elems * sizeof(__nv_bfloat16) > 49152;
-    __shared__ __align__(16) __nv_bfloat16 fixed[large ? 1 : elems];
-    extern __shared__ __align__(16) __nv_bfloat16 dynamic_tiles[];
-    auto* sm = large ? dynamic_tiles : fixed;
+    static_assert(!TMA || (FP8 && BM == 256 && BK == 64));
     auto a = reinterpret_cast<__nv_bfloat16 (*)[BM][BK]>(sm);
     auto b = reinterpret_cast<__nv_bfloat16 (*)[BN][BK]>(sm + 2 * BM * BK);
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -472,7 +515,7 @@ __global__ void bc_prefill_mma_kernel(
     int r0 = (blockIdx.z * gridDim.x + blockIdx.x) * BM, c0 = blockIdx.y * BN;
     if (r0 >= m) return;
     int wr = (warp / (BN / WN)) * WM, wc = (warp % (BN / WN)) * WN;
-    x += (int64_t)r0 * k;
+    if constexpr (!TMA) x += (int64_t)r0 * k;
     const uint8_t* wbase = (const uint8_t*)w + (int64_t)c0 * k * (FP8 ? 1 : 2);
     float acc[WM / 16][WN / 8][4] = {};
     uint4 raw[BN * BK / 16 / NT];
@@ -484,17 +527,28 @@ __global__ void bc_prefill_mma_kernel(
             raw[i] = *reinterpret_cast<const uint4*>(wbase + row * k + off + col);
         }
     };
+    if constexpr (TMA) {
+        tiles.init();
+        tiles.post(a[0], 0, 0, r0);
+    }
     if constexpr (FP8) load(0);
-    bc_stage_tile<BM, BN, BK, NT, FP8>(x, wbase, a[0], b[0], k, 0, m - r0);
+    if constexpr (!TMA) bc_stage_tile<BM, BN, BK, NT, FP8>(x, wbase, a[0], b[0], k, 0, m - r0);
     if constexpr (FP8) bc_unpack_weights<BN, BK, NT>(raw, b[0]);
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    if constexpr (TMA) tiles.wait(0, 0);
+    else asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     int phase = 0;
+    constexpr int pipeline_steps = TMA ? 2 : 1;
+    #pragma unroll pipeline_steps
     for (int start = 0; start < k; start += BK) {
         bool next = start + BK < k;
         if (next) {
+            if constexpr (TMA) tiles.post(a[phase ^ 1], phase ^ 1, start + BK, r0);
             if constexpr (FP8) load(start + BK);
-            bc_stage_tile<BM, BN, BK, NT, FP8>(x, wbase, a[phase ^ 1], b[phase ^ 1], k, start + BK, m - r0);
+            if constexpr (!TMA) {
+                bc_stage_tile<BM, BN, BK, NT, FP8>(x, wbase, a[phase ^ 1], b[phase ^ 1],
+                                                   k, start + BK, m - r0);
+            }
         }
         #pragma unroll
         for (int kk = 0; kk < BK; kk += 16) {
@@ -518,16 +572,19 @@ __global__ void bc_prefill_mma_kernel(
         phase ^= 1;
         if (next) {
             if constexpr (FP8) bc_unpack_weights<BN, BK, NT>(raw, b[phase]);
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            // Each slot completes once every two iterations.
+            if constexpr (TMA) tiles.wait(phase, ((start + BK) / (2 * BK)) & 1);
+            else asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
         }
     }
+    if constexpr (TMA) tiles.close();
     // The mapped ring buffer is slow with scattered 16-byte stores.
     // Reuse the activation tiles after the last MMA to emit contiguous
     // stores. The 128-column case needs both halves of the double buffer.
     if constexpr (PACKED) {
         static_assert(BN % 64 == 0 && BN <= 2 * BK && !F32 && !ACT);
-        __syncthreads();
+        if constexpr (!TMA) __syncthreads();
     }
     #pragma unroll
     for (int j = 0; j < WN / 8; ++j) {
@@ -571,6 +628,30 @@ __global__ void bc_prefill_mma_kernel(
             }
         }
     }
+}
+
+template<int BM, int BN, int BK, int WM, int WN, bool FP8, bool ACT, bool F32, bool PACKED = false>
+__global__ void bc_prefill_mma_kernel(
+    const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, const float* __restrict__ scales,
+    void* __restrict__ y, int m, int n, int k, float cs, float inv_cs
+) {
+    constexpr int elems = 2 * (BM + BN) * BK;
+    static_assert(elems * sizeof(__nv_bfloat16) <= 49152);
+    __shared__ __align__(16) __nv_bfloat16 sm[elems];
+    bc_prefill_tiles<BM, BN, BK, WM, WN, FP8, ACT, F32, PACKED, false>(
+        x, w, scales, y, m, n, k, cs, inv_cs, sm, {nullptr, 0});
+}
+
+template<bool ACT, bool PACKED>
+__global__ void bc_prefill_tma_kernel(
+    const __grid_constant__ CUtensorMap map, const void* __restrict__ w, const float* __restrict__ scales,
+    void* __restrict__ y, int m, int n, int k, float cs, float inv_cs
+) {
+    extern __shared__ __align__(1024) __nv_bfloat16 sm[];
+    __shared__ __align__(8) unsigned long long barriers[2];
+    ActivationTiles tiles{&map, (unsigned)__cvta_generic_to_shared(barriers)};
+    bc_prefill_tiles<256, 128, 64, 64, 32, true, ACT, false, PACKED, true>(
+        nullptr, w, scales, y, m, n, k, cs, inv_cs, sm, tiles);
 }
 
 // Partial vectors can also misalign every subsequent row. Preserve the
@@ -628,6 +709,27 @@ __global__ void bc_skinny_bf16_kernel(
     if (r + 8 < m) y[(r + 8) * (n / 2) + col] = __floats2bfloat162_rn(z2, z3);
 }
 
+// Obtain the driver entry point through the CUDA runtime, once per
+// process. Each call encodes its actual view of the activation matrix.
+static int bc_activation_map(CUtensorMap* map, const __nv_bfloat16* x, int m, int k) {
+    static const auto encode = []() -> PFN_cuTensorMapEncodeTiled_v12000 {
+        void* address = nullptr;
+        cudaDriverEntryPointQueryResult result{};
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &address, 12000,
+                                            cudaEnableDefault, &result) != cudaSuccess ||
+            result != cudaDriverEntryPointSuccess) return nullptr;
+        return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(address);
+    }();
+    if (!encode) return -1;
+    cuuint64_t shape[]{(unsigned)k, (unsigned)m}, pitch[]{(unsigned)k * 2};
+    cuuint32_t box[]{64, 256}, stride[]{1, 1};
+    CUresult rc = encode(map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<__nv_bfloat16*>(x),
+                         shape, pitch, box, stride, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                         CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    return rc == CUDA_SUCCESS ? 0 : -1;
+}
+
 // GB10 permits a 96 KiB block with an explicit opt-in. Cover twice as
 // many rows and columns per block while preserving k16 accumulation order.
 template<bool ACT, bool PACKED>
@@ -636,14 +738,17 @@ static int32_t large_linear(const __nv_bfloat16* x, const void* w, const float* 
     constexpr int bytes = 2 * (256 + 128) * 64 * sizeof(__nv_bfloat16);
     constexpr int threads = (256 / 64) * (128 / 32) * 32;
     static const cudaError_t status = cudaFuncSetAttribute(
-        bc_prefill_mma_kernel<256, 128, 64, 64, 32, true, ACT, false, PACKED>,
+        bc_prefill_tma_kernel<ACT, PACKED>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     if (status != cudaSuccess) return -1;
+    CUtensorMap map{};
+    if (bc_activation_map(&map, x, m, k)) return -1;
     int tiles = (m + 255) / 256;
-    int strip = tiles > 8 ? 8 : tiles;
+    int width = n == 7680 ? 4 : 2;
+    int strip = tiles > width ? width : tiles;
     dim3 grid(strip, n / 128, (tiles + strip - 1) / strip);
-    bc_prefill_mma_kernel<256, 128, 64, 64, 32, true, ACT, false, PACKED>
-        <<<grid, threads, bytes, st>>>(x, w, scales, y, m, n, k, clamp, inv);
+    bc_prefill_tma_kernel<ACT, PACKED>
+        <<<grid, threads, bytes, st>>>(map, w, scales, y, m, n, k, clamp, inv);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
@@ -693,7 +798,10 @@ static int32_t dispatch_linear(
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
         }
         if constexpr (IS_FP8 && !OUT_F32) {
-            if (M >= 4096 && N >= 1536 && K >= 1536 && N % 128 == 0 && K % 64 == 0) {
+            // Require enough full tiles for the 512-thread blocks.
+            int minimum = APPLY_ACT || K < 1536 ? 2048 : (N >= 2048 && K >= 4096 ? 512 : 1024);
+            if (M >= minimum && N >= 1536 && K >= 640 && N % 128 == 0 && K % 64 == 0 &&
+                !((uintptr_t)X & 15u)) {
                 if constexpr (!APPLY_ACT) {
                     if (N == 5632 && !((uintptr_t)Y & 15u)) {
                         return large_linear<false, true>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);

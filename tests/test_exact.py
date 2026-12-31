@@ -190,9 +190,16 @@ def dense(c, full):
                    (12291, 7680, 5632), (16384, 5632, 1792)]
         shapes += [(m, n, k) for m in (4, 32, 1024) for n, k in
                    [(7680, 5632), (5632, 640), (1536, 5632), (5632, 1792), (136, 5632)]]
+        # Tensor-map dispatch and a final partial tile on each axis.
+        # Odd multiples of 64 also exercise the last barrier phase.
+        shapes += [(m, 2048, 4160) for m in (511, 512, 513)]
+        shapes += [(m, 1536, 1600) for m in (1023, 1024, 1025)]
+        shapes += [(m, 5632, 704) for m in (2047, 2048, 2049)]
+        shapes += [(m, 1792, 1600) for m in (2047, 2048, 2049)]
+        shapes += [(6841, 5632, 1792), (1711, 7680, 5632)]
     for m, n, k in shapes:
         x = bfloat((m, k))
-        if k == 256:
+        if k in (256, 704, 1600, 4160):
             x[0, :8] = HAZARDS
         for fp8 in (False, True):
             if fp8:
@@ -205,7 +212,8 @@ def dense(c, full):
             functions = ["bc_linear"]
             if n*k <= 1000000 and k != 5632:
                 functions += ["bc_linear_f32", "bc_linear_clamped_relu2"]
-            elif fp8 and (m, n, k) in ((4097, 1536, 1536), (8192, 1792, 5632)):
+            elif fp8 and ((m, n, k) in ((4097, 1536, 1536), (8192, 1792, 5632))
+                          or (n, k) == (1792, 1600)):
                 functions.append("bc_linear_clamped_relu2")
             for fn in functions:
                 out = np.zeros((m, n), np.float32 if "f32" in fn else np.uint16)
@@ -351,7 +359,7 @@ def indexer(c, full):
         # the compact row. Include a tie at index 2048 and verify the
         # selected IDs, their order, the scores and every causal count.
         shapes += [(m, length, kind) for m in (127, 128, 129)
-                   for length in (16383, 16384, 16385)
+                   for length in (6655, 6656, 6657, 16383, 16384, 16385)
                    for kind in ("ties", "random", "zeros", "cut")]
         shapes += [(257, 65537, "cut"), (129, 131071, "ties")]
         shapes += [(m, l, t) for m in (2, 3, 7, 8, 9) for l in (16383, 16384, 65537, 131071)
@@ -420,7 +428,7 @@ def indexer(c, full):
                 c.call(impl, "bc_indexer_topk", *args)
 
         c.compare(f"indexer m={m} len={length} {kind}", run, outputs, reps)
-        if m >= 127 and length >= 16383:
+        if m >= 127 and length >= 6655:
             # The engine consumes prepared Q, effective weights, ordered
             # IDs and causal counts. Its scores are private transient data.
             # Keep the full rectangle comparison above for the public API.
@@ -437,7 +445,7 @@ def indexer(c, full):
                     else:
                         c.call(impl, "bc_indexer_topk", *args)
 
-                slow = m < 128 or length < 16384 or skew or available < need
+                slow = m < 128 or length < 6656 or skew or available < need
                 checked = outputs if slow else outputs[:2] + outputs[3:]
                 c.compare(f"routes m={m} len={length} {kind} skew={skew} bytes={available}",
                           routes, checked, reps)
