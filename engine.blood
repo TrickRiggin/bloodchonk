@@ -630,11 +630,29 @@ pub fn allocate_histories(mut banks: Vec<PrefixCache>, mut states: Vec<KvState>,
 pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
                      prompt: Vec<i64>, seq: u64) -> u64 needs { BlCuda, BlFabric } {
     let empty = create_overflow(0, 0, 0)
-    select_prefix(mut banks, states, prompt, seq, mut empty)
+    let unused: Vec<i32> = []
+    select_prefix(mut banks, states, prompt, seq, mut empty, mut unused)
+}
+
+// Only a replacement can borrow draft IDs from a different question.
+// Give the current request its own copy before a fork or truncation.
+// The previous answer is never a source of prompt tokens, KV or seeds.
+priv fn edit_guesses(c: PrefixCache, hit: i32, prompt: Vec<i64>) -> Vec<i32> {
+    let n = prompt.len()
+    if hit > 0 && hit.to_u64() < n && hit.to_u64() < c.tokens.len() {
+        // The last checkpoint may have been ineligible for an extension.
+        // Check the remaining IDs to distinguish edits from simple appends.
+        let j = hit.to_u64()
+        while j < n && j < c.tokens.len() {
+            if prompt[j] != c.tokens[j] { return c.retry_draft.clone() }
+            j += 1
+        }
+    }
+    []
 }
 
 pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: Vec<i64>,
-                     seq: u64, mut pool: PrefixOverflow) -> u64 needs { BlCuda, BlFabric } {
+                     seq: u64, mut pool: PrefixOverflow, mut prior: Vec<i32>) -> u64 needs { BlCuda, BlFabric } {
     assert banks.len() > 1 && banks.len() == states.len()
     let histories = banks.len() - 1
     pool.restored = false
@@ -663,10 +681,13 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         }
         if pool.workspace == dst + 1 { pool.workspace = 0 }
         overflow_take(mut pool, index, mut banks[dst], states[dst])
-        assert prefix_match(banks[dst], prompt) > hit
+        let restored = prefix_match(banks[dst], prompt)
+        assert restored > hit
+        prior = edit_guesses(banks[dst], restored, prompt)
         banks[dst].last_use = seq
         return dst
     }
+    prior = edit_guesses(banks[best], hit, prompt)
     let shorter = hit > 0 && hit.to_u64() < banks[best].tokens.len()
     if shorter && hit.to_u64() == prompt.len() {
         banks[best].last_use = seq

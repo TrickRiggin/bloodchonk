@@ -56,6 +56,17 @@ pub fn replay_one(
     let cur = seed
     let pos = plen
     let stats = new_stats()
+    if label == "changed" {
+        // A prior response may agree at its original offsets or only after
+        // a moved passage. Neither path may emit an unverified token.
+        assert cache.retry_draft.len() >= 48
+        if pass == 2 { stats.prior = [81, 91, 101] }
+        for i in 0..cache.retry_draft.len() {
+            let id = cache.retry_draft[i]
+            stats.prior.push(if i == 23 { (id + 1) % VOCAB } else { id })
+        }
+        cache.retry_draft = []
+    }
     let steps: i32 = 0
     let first_ns = t1
     let ended = seed == EOS_TOKEN.to_i32()
@@ -80,6 +91,18 @@ pub fn replay_one(
     }
     if label == "cross" && pass == 2 && seed == THINK_START && !stats.marker_hit {
         fail LoadError { msg: "marker retry did not reuse the verified hidden state" }
+    }
+    if label == "changed" {
+        if stats.retry_rounds > 0 || stats.prior_rounds == 0 || stats.prior_accepted == 0 {
+            fail LoadError { msg: "no verified draft on edited response" }
+        }
+        let bad = if pass == 2 { 26u64 } else { 23u64 }
+        if cache.retry_draft[23] == stats.prior[bad] {
+            fail LoadError { msg: "planted edit survived verification" }
+        }
+        if w.rank == 0 {
+            std.sys.Stdio.write_out("EDIT_TEST_PASS mode=$pass rounds=${stats.prior_rounds} accepted=${stats.prior_accepted}\n")?
+        }
     }
     let t2 = BlCuda.timer_ns()
     if w.rank == 0 {
@@ -348,7 +371,8 @@ priv fn check_overflow(
         }
         // A one-token edit must miss even when the lengths agree.
         if revisit && id == 2 { pr[20] += 1 }
-        let slot = select_prefix(mut banks, states, pr, step + 1, mut pool)
+        let prior: Vec<i32> = []
+        let slot = select_prefix(mut banks, states, pr, step + 1, mut pool, mut prior)
         let hit = 0i32
         let seed = lockstep_prefill(w, states[slot], mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
         // The third promotion writes past the end of the first tiny record,
@@ -401,7 +425,8 @@ priv fn check_overflow(
         if kind == 3 { pr.truncate(1000) }
         let wanted = if kind == 2 { end.to_i32() } else { branch }
         assert overflow_match(pool, pr, wanted) is .None
-        let slot = select_prefix(mut banks, states, pr, kind + 1, mut pool)
+        let prior: Vec<i32> = []
+        let slot = select_prefix(mut banks, states, pr, kind + 1, mut pool, mut prior)
         assert pool.restored
         let seed = lockstep_prefill(w, states[slot], mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
         assert banks[slot].retry_draft.is_empty() == (kind != 2)
@@ -444,7 +469,8 @@ priv fn check_resident(
             pr[200] = INST_START
             if n == 244 { pr[201] += 1 }
         }
-        let bank = select_prefix(mut banks, states, pr, step + 1, mut pool)
+        let prior: Vec<i32> = []
+        let bank = select_prefix(mut banks, states, pr, step + 1, mut pool, mut prior)
         if step == 10 { assert pool.restored }
         let runner = request_state(mut banks, states, bank, n, mut pool)
         let st = states[runner]
@@ -615,6 +641,11 @@ pub fn state_cases(
                                      d_h, "cross", idx.to_i32() + 2)?
             compare_ids(plain, checked, "rejected draft")?
             if banks[0].retry_draft[idx] == bad { fail LoadError { msg: "stale draft survived rollback" } }
+        }
+        for pass in [1i32, 2] {
+            let edited = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 128, true,
+                                    d_h, "changed", pass)?
+            compare_ids(plain, edited, "rejected edit")?
         }
         cross.push(INST_START)
         cross.push(5021)

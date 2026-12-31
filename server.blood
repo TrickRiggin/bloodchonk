@@ -272,6 +272,11 @@ pub struct DecodeStats {
     pub verify_ns: u64
     pub repair_ns: u64
     pub proposed: u64
+    pub prior: Vec<i32>
+    pub prior_previous: Vec<i32>
+    pub prior_latest: Vec<i32>
+    pub prior_rounds: u64
+    pub prior_accepted: u64
     pub marker_hit: bool
     pub history: DraftHistory
     pub lookups: u64
@@ -280,7 +285,7 @@ pub struct DecodeStats {
 }
 
 pub fn new_stats() -> DecodeStats {
-    DecodeStats { draft_ns: 0, verify_ns: 0, repair_ns: 0, proposed: 0, marker_hit: false,
+    DecodeStats { prior: [], prior_previous: [], prior_latest: [], prior_rounds: 0, prior_accepted: 0, draft_ns: 0, verify_ns: 0, repair_ns: 0, proposed: 0, marker_hit: false,
                   history: empty_history(), lookups: 0, lookup_accepted: 0, retry_rounds: 0 }
 }
 
@@ -293,6 +298,51 @@ priv fn record_verified(mut c: PrefixCache, offset: u64, id: i32) {
         c.retry_draft.truncate(offset)
     }
     c.retry_draft.push(id)
+}
+
+// Search only the previous answer for this branch. Limit matching
+// to the longest span that can change the verification width. Break
+// ties at the most recent match. A repeated phrase in the prompt or
+// current continuation has priority and uses the normal lookup path.
+pub struct EditGuess {
+    pub start: u64
+    pub rows: i32
+}
+
+priv fn edited_suffix(mut stats: DecodeStats, offset: u64, rows: i32) -> EditGuess {
+    let n = stats.prior.len()
+    if offset < 4 || n < 5 || rows < 5 { return EditGuess { start: 0, rows: 0 } }
+    if stats.prior_latest.is_empty() {
+        stats.prior_latest = Vec.filled(VOCAB.to_u64(), 0)
+        for t in 0..(n - 1) {
+            let id = stats.prior[t].to_u64()
+            stats.prior_previous.push(stats.prior_latest[id])
+            stats.prior_latest[id] = (t + 1).to_i32()
+        }
+    }
+    let end = stats.history.ids.len()
+    let id = stats.history.ids[end - 1].to_u64()
+    let j = stats.prior_latest[id].to_u64()
+    let best = 3u64
+    let found = 0u64
+    while j > best {
+        let same = 1u64
+        while same < offset && same < j && same < 32 {
+            if stats.prior[j - 1 - same].to_i64() != stats.history.ids[end - 1 - same] { break }
+            same += 1
+        }
+        if same > best {
+            found = j
+            best = same
+            if best >= 32 || best == offset { break }
+        }
+        j = stats.prior_previous[j - 1].to_u64()
+    }
+    if found == 0 { return EditGuess { start: 0, rows: 0 } }
+    let width = if best >= 32 { 32i32 } else if best >= 12 { 16i32 } else { 8i32 }
+    if width > rows { width = rows }
+    if (width - 1).to_u64() > n - found { width = (n - found).to_i32() + 1 }
+    EditGuess { start: found, rows: width }
 }
 
 // Drafting only proposes IDs. The unmodified target verifies every emitted
@@ -310,7 +360,7 @@ pub fn lockstep_decode_round(
     if pos < 1024 && pos + rows > 1024 { rows = 1024 - pos }
     assert rows >= 1 && rows <= VERIFY_MAX
     if use_mtp && w.mtp.loaded {
-        if stats.history.ids.len() == 0 { stats.history.ids = cache.tokens.clone() }
+        if stats.history.ids.is_empty() { stats.history.ids = cache.tokens.clone() }
         stats.history.ids.push(cur_tok.to_i64())
         assert stats.history.ids.len() == pos.to_u64() + 1
     }
@@ -334,6 +384,7 @@ pub fn lockstep_decode_round(
         let proposed: Vec<i64> = [cur_tok.to_i64()]
         let retry = cache.retry_draft.len() > offset
         let found = if retry { 0u64 } else { lookup_suffix(mut stats.history) }
+        let from_edit = false
         if retry || found > 0 {
             // Only the live row is certain. Append its K/V now and repair
             // any accepted continuation from verified target states below.
@@ -356,19 +407,36 @@ pub fn lockstep_decode_round(
                 if next == EOS_TOKEN { break }
             }
         } else {
+            let guess = edited_suffix(mut stats, offset, rows)
+            let at = guess.start
+            let width = guess.rows
+            let agrees = width > 4
             if rows > NEURAL_MAX { rows = NEURAL_MAX }
             let prev_h = d_h_anchor
             let confidence = 1.0f32
             for i in 0..(rows - 1).to_u64() {
                 let draft = mtp_step_greedy(w, st, b1, [proposed[i]], prev_h, pos + i.to_i32() - 1, true)
                 proposed.push(draft.ids[0].to_i64())
-                // The next draft consumes this hidden row before writing a new one.
                 prev_h = b1.mtp_h
-                // Estimate only whether to pay for another draft. This is
-                // a monotone scheduling heuristic, not an acceptance score.
-                // All ranks see the same gap between the first two logits.
                 confidence *= 1.0f32 - 1.0f32 / (1.0f32 + draft.gaps[0])
-                if confidence < DRAFT_CONTINUE || draft.ids[0] == EOS_TOKEN.to_i32() { break }
+                if draft.ids[0] == EOS_TOKEN.to_i32() { break }
+                // Continue a matching passage only when the neural draft
+                // agrees through its stopping point or the first 3 guesses.
+                // Rejected candidates never skip the target verifier.
+                if agrees && stats.prior[at + i] != draft.ids[0] { agrees = false }
+                if agrees && (confidence < DRAFT_CONTINUE || i == 2) {
+                    if proposed.len() < width.to_u64() {
+                        from_edit = true
+                        stats.prior_rounds += 1
+                        while proposed.len() < width.to_u64() {
+                            let id = stats.prior[at + proposed.len() - 1].to_i64()
+                            proposed.push(id)
+                            if id == EOS_TOKEN { break }
+                        }
+                    }
+                    break
+                }
+                if confidence < DRAFT_CONTINUE { break }
             }
         }
         let tb = BlCuda.timer_ns()
@@ -386,7 +454,8 @@ pub fn lockstep_decode_round(
         }
         if tiled { assert BlCuda.verify_rows(0) == 0 }
         assert BlCuda.copy_d2d(d_h_anchor, verify.final_h + accepted * h_row_bytes, h_row_bytes) == 0
-        if found > 0 { stats.lookup_accepted += accepted }
+        if from_edit { stats.prior_accepted += accepted }
+        else if found > 0 { stats.lookup_accepted += accepted }
         for t in 1..(accepted + 1) { stats.history.ids.push(proposed[t]) }
         for j in 0..(accepted + 1) { record_verified(mut cache, offset + j, ver[j]) }
         stats.proposed += proposed.len() - 1
@@ -544,7 +613,8 @@ pub fn cmd_serve(
                 assert BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) == 0
 
                 let tr0 = BlCuda.timer_ns()
-                let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool)
+                let stats = new_stats()
+                let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool, mut stats.prior)
                 let prefix = if creq.stream { sse_prefix(req_id, creq.model, created) } else { "" }
                 let nodelay = creq.stream && stream_nodelay(client)
                 let initial = ""
@@ -571,7 +641,6 @@ pub fn cmd_serve(
                 let all_reas = ""
                 let in_think = false
                 let pending_utf8: Vec<u8> = []
-                let stats = new_stats()
                 let gen_cnt: i32 = 1
                 let rounds: i32 = 0
                 let pos = plen
@@ -617,7 +686,7 @@ pub fn cmd_serve(
                 }
                 let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
                 std.sys.Net.close_quiet(move client)
-                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()}\n") catch {
+                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()} prior=${stats.prior_rounds}/${stats.prior_accepted}\n") catch {
                     e => { std.sync.Channel.close(jobs); std.tasks.Task.cancel(move io); fail e }
                 }
             }
@@ -641,11 +710,11 @@ pub fn cmd_serve(
             for t in p32 { prompt.push(t.to_i64()) }
 
             req_seq += 1
-            let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool)
+            let stats = new_stats()
+            let bank = select_prefix(mut caches, states, prompt, req_seq, mut pool, mut stats.prior)
             let st = states[request_state(mut caches, states, bank, plen + max_gen - 1, mut pool)]
             let hit_toks: i32 = 0
             let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, do_mtp, d_h_anchor, mut hit_toks)
-            let stats = new_stats()
             let gen_cnt: i32 = 1
             let pos = plen
             let cur_tok = seed
