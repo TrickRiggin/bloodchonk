@@ -226,7 +226,8 @@ def experts(c, full, verify=False):
         w2, s2 = weights(k, n)
         rows = (1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096) if large else MATRIX
         if verify:
-            rows = (9, 16, 24, 31, 32) if large else (9, 12, 15, 16, 17, 23, 24, 25, 31, 32)
+            rows = ((9, 16, 24, 31, 32, 33, 48, 63, 64) if large
+                    else (9, 12, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 49, 55, 63, 64))
         for m in rows:
             x = bfloat((m, k))
             if not large:
@@ -449,7 +450,7 @@ def verification(c, full):
     # A long speculative window must use the one-token decode math, even
     # when its shape alone would previously have selected prefill attention.
     lib.bc_sparse_mqa_fp8_target.argtypes = lib.bc_sparse_mqa_fp8_fwd.argtypes + [C.c_int32]
-    for m in (2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 24, 31, 32):
+    for m in (2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 24, 31, 32, 33, 47, 56, 63, 64):
         for length in (1, 17, 999, 1024, 1032, 2048):
             heads, limit, stride = 8, 2048, 2560
             kv = rng.integers(0, 255, (length, 528), dtype=np.uint8) & 0xfe
@@ -483,10 +484,10 @@ def verify_batches(c, full):
     c.call(lib, "bc_verify_rows", 1)
     try:
         experts(c, full, verify=True)
-        shapes = [(m, n, 256) for m in range(9, 33) for n in (40, 65, 128)]
-        shapes += [(m, 136, 257) for m in (9, 16, 23, 32)]
+        shapes = [(m, n, 256) for m in range(9, 65) for n in (40, 65, 128)]
+        shapes += [(m, 136, 257) for m in (9, 16, 23, 32, 33, 63, 64)]
         if full:
-            shapes += [(m, n, k) for m in (9, 16, 23, 32)
+            shapes += [(m, n, k) for m in (9, 16, 23, 32, 33, 63, 64)
                        for n, k in ((7680, 5632), (5632, 640), (128, 5632))]
         for m, n, k in shapes:
             x = bfloat((m, k))
@@ -533,7 +534,7 @@ def verify_snapshots(c):
     lib.bc_copy_d2d.argtypes = [C.c_uint64] * 3
     lib.bc_gdp_conv1d_silu_snap.argtypes = [C.c_uint64]*4 + [C.c_int32]*3
     lib.bc_gdp_delta_rule_snap.argtypes = [C.c_uint64]*7 + [C.c_int32]*4 + [C.c_float]
-    for m, heads in ((2, 2), (7, 2), (9, 3), (16, 10), (24, 10), (32, 10)):
+    for m, heads in ((2, 2), (7, 2), (9, 3), (16, 10), (24, 10), (32, 10), (41, 10), (63, 10), (64, 10)):
         dim, stride = heads * 704, heads * 768
         qkv, weights = bfloat((m, stride)), bfloat((dim, 4))
         decay, conv = bfloat((m, heads * 4)), bfloat((3, dim))

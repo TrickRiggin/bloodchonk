@@ -57,7 +57,10 @@ pub const PREFIX_STRIDE: i32 = 64
 // Neural drafting is sequential. A literal match can fill several
 // independent eight-row register tiles without running more draft steps.
 pub const NEURAL_MAX: i32 = 8
-pub const VERIFY_MAX: i32 = 32
+// Short literal matches often break at the next changed record. A longer
+// match in the input or an exact retry makes a larger batch worthwhile.
+pub const LOOKUP_ROWS: i32 = 32
+pub const VERIFY_MAX: i32 = 64
 pub const DRAFT_CONTINUE: f32 = 0.5f32
 // A matching suffix of this length can supply speculative input IDs.
 // Shorter matches were less reliable on ordinary prose and code.

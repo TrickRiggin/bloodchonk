@@ -341,6 +341,14 @@ pub fn lookup_suffix(mut h: DraftHistory) -> u64 {
     found
 }
 
+priv fn long_literal(h: DraftHistory, end: u64, prompt: u64) -> bool {
+    if end > prompt || end < LOOKUP_ROWS.to_u64() { return false }
+    for i in LOOKUP_TOKENS..LOOKUP_ROWS.to_u64() {
+        if h.ids[end - 1 - i] != h.ids[h.ids.len() - 1 - i] { return false }
+    }
+    true
+}
+
 pub struct DecodeStats {
     pub draft_ns: u64
     pub verify_ns: u64
@@ -412,7 +420,14 @@ pub fn lockstep_decode_round(
             // Only the live row is certain. Append its K/V now and repair
             // any accepted continuation from verified target states below.
             let _ = mtp_step_greedy(w, st, b1, [cur_tok.to_i64()], d_h_anchor, pos - 1, false)
-            if retry { stats.retry_rounds += 1 } else { stats.lookups += 1 }
+            if retry {
+                stats.retry_rounds += 1
+            } else {
+                stats.lookups += 1
+                if rows > LOOKUP_ROWS && !long_literal(stats.history, found, cache.tokens.len()) {
+                    rows = LOOKUP_ROWS
+                }
+            }
             let available = stats.history.ids.len() - found
             for i in 0..(rows - 1).to_u64() {
                 if retry && offset + i >= cache.retry_draft.len() { break }
