@@ -48,6 +48,7 @@ def run(rank, master, port):
         "fabric_allreduce_bf16": [u, u, u], "fabric_allreduce2_bf16": [u, u, u, u, u],
         "fabric_begin_bf16": [u, u, u], "fabric_finish_bf16": [], "stream_handle": [],
         "sync": [], "fabric_barrier": [],
+        "fabric_gather_indices": [u, u, i, i, i, u],
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
@@ -93,11 +94,35 @@ def run(rank, master, port):
             if out.raw != repeat(gold, n):
                 errors.append((case, k, n))
             ok(lib.bc_free, ptr)
+    # Each rank owns only its query slice. Verify the exchange on uneven
+    # partitions, ranks with no rows, and a partly filled attention window.
+    widths = [2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 31, 32, 33, 64, 257, 1024, 4096]
+    topk = 2048
+    for m in widths:
+        begin, end = m * rank // 4, m * (rank + 1) // 4
+        pos0 = 2045 if m > 32 else 131072 - m
+        row = 4 * topk
+        expected = b"".join(struct.pack("<I", 131 * k + 17) * topk for k in range(m))
+        local = bytearray([255]) * len(expected)
+        local[begin * row:end * row] = expected[begin * row:end * row]
+        counts = b"".join(struct.pack("<I", min(topk, pos0 + k + 1)) for k in range(m))
+        ids, valid = lib.bc_alloc(len(expected)), lib.bc_alloc(len(counts))
+        if not ids or not valid:
+            raise MemoryError(m)
+        ok(lib.bc_upload_u8, ids, bytes(local), len(local))
+        ok(lib.bc_upload_u8, valid, bytes(len(counts)), len(counts))
+        ok(lib.bc_fabric_gather_indices, ids, valid, m, topk, pos0, st)
+        for ptr, gold in ((ids, expected), (valid, counts)):
+            out = C.create_string_buffer(len(gold))
+            ok(lib.bc_download_u8, out, ptr, len(gold))
+            if out.raw != gold:
+                errors.append(("indices" if ptr == ids else "counts", m))
+            ok(lib.bc_free, ptr)
     ok(lib.bc_fabric_barrier)
     ok(lib.bc_fabric_close)
     if errors:
-        raise AssertionError(f"rank {rank} reductions differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions")
+        raise AssertionError(f"rank {rank} collectives differ in {errors}")
+    print(f"PASS rank {rank}, {len(cases)} exact reductions and {len(widths)} index exchanges")
 
 
 if __name__ == "__main__":

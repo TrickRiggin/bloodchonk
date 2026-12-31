@@ -867,7 +867,7 @@ int32_t bc_fabric_gather_indices(uint64_t ids, uint64_t valid, int32_t m, int32_
                                  int32_t pos0, uint64_t stream_handle) {
     if (g_fab.world == 1) return 0;
     if (!g_fab.initialized || g_fab.world != 4 || g_fab.pending_buf >= 0 ||
-        m < 4 || topk <= 0 || topk % 4) return -1;
+        m < 1 || topk <= 0 || topk % 4) return -1;
     const int max_rows = (m + 3) / 4;
     const size_t row_bytes = (size_t)topk * sizeof(int32_t);
     if (max_rows * row_bytes > BC_SLOT_BYTES) return -1;
@@ -878,8 +878,10 @@ int32_t bc_fabric_gather_indices(uint64_t ids, uint64_t valid, int32_t m, int32_
     uint8_t* local = arena + (size_t)r * BC_SLOT_BYTES;
     auto st = (cudaStream_t)stream_handle;
     const int nvec = (end - begin) * (topk / 4);
-    bc_copy_to_slot_kernel<<<(nvec + 255) / 256, 256, 0, st>>>(
-        (uint4*)local, (const uint4*)(ids + begin * row_bytes), nvec);
+    if (nvec) {
+        bc_copy_to_slot_kernel<<<(nvec + 255) / 256, 256, 0, st>>>(
+            (uint4*)local, (const uint4*)(ids + begin * row_bytes), nvec);
+    }
     if (end - begin < max_rows &&
         cudaMemsetAsync(local + (end - begin) * row_bytes, 0, row_bytes, st) != cudaSuccess) return -1;
     if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) return -1;

@@ -666,21 +666,31 @@ pub fn forward_chunk(
             // Each Spark has the same normalized input and index weights.
             // Project and rank a disjoint set of rows when that amortizes the
             // exchange. Keep the full K history on all four Sparks for decode.
-            let split = tp == 4 && m >= 64 && pos0 + m > IDX_TOPK
+            // Above the measured break-even lengths even a verify batch
+            // benefits from dividing the index search among the four ranks.
+            let threshold = if m == 2 { 65536 } else if m == 3 { 32768 } else { 16384 }
+            let long_batch = m >= 2 && pos0 + m >= threshold
+            let split = tp == 4 && ((m >= 64 && pos0 + m > IDX_TOPK) || long_batch)
             let first = if split { m * w.rank / tp } else { 0 }
             let count = if split { m * (w.rank + 1) / tp - first } else { m }
             let off = first.to_u64()
-            if pos0 + first + count > IDX_TOPK {
+            if count > 0 && pos0 + first + count > IDX_TOPK {
                 assert BlCuda.layernorm(buf.x_in + off * H.to_u64() * 2, blk.idx_q_norm_w, blk.idx_q_norm_b, IDX_EPS, count, H, buf.idx_qn) == 0
+                // Splitting a prefill into <=8 rows must not switch to GEMV.
+                let small_partition = m > 8 && count <= 8
+                if small_partition { assert BlCuda.prefill_wide(1) == 0 }
                 assert BlCuda.linear(buf.idx_qn, blk.idx_wq_b, blk.idx_wq_b_sc, buf.idx_q, count, 1024, H) == 0
+                if small_partition { assert BlCuda.prefill_wide(0) == 0 }
             }
             assert BlCuda.linear(buf.x_in, blk.idx_wk_weights, 0, buf.idx_kw, m, 136, H) == 0
             assert BlCuda.indexer_k_write(buf.idx_kw, blk.idx_k_norm_w, blk.idx_k_norm_b, st.idx_k[di], m, pos0, 136, IDX_EPS) == 0
-            assert BlCuda.indexer_topk(buf.idx_q, buf.idx_kw + off * 136 * 2, st.idx_k[di],
-                                       buf.idx_q_fp8, buf.idx_weff, buf.idx_scores,
-                                       buf.topk_idx + off * IDX_TOPK.to_u64() * 4, buf.valid_cnt + off * 4,
-                                       count, pos0 + first, 136, IDX_TOPK,
-                                       buf.logits, (if m <= VERIFY_MAX { m.to_u64() } else { 0u64 }) * (VOCAB / tp).to_u64() * 4) == 0
+            if count > 0 {
+                assert BlCuda.indexer_topk(buf.idx_q, buf.idx_kw + off * 136 * 2, st.idx_k[di],
+                                           buf.idx_q_fp8, buf.idx_weff, buf.idx_scores,
+                                           buf.topk_idx + off * IDX_TOPK.to_u64() * 4, buf.valid_cnt + off * 4,
+                                           count, pos0 + first, 136, IDX_TOPK,
+                                           buf.logits, (if m <= VERIFY_MAX { m.to_u64() } else { 0u64 }) * (VOCAB / tp).to_u64() * 4) == 0
+            }
             if split { assert BlFabric.gather_indices(buf.topk_idx, buf.valid_cnt, m, IDX_TOPK, pos0, stream) == 0 }
             let hint = if pos0 + m < IDX_TOPK { pos0 + m } else { IDX_TOPK }
             assert BlCuda.sparse_mqa_fp8_target(buf.dsa_qkv, st.dsa_kv[di], buf.topk_idx, buf.valid_cnt,
