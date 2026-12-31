@@ -131,7 +131,7 @@ pub fn cmd_replay(
     let st = create_kv_state(max_ctx, world, true)
     let cache = create_prefix_cache(world, PREFIX_MAX_CKPTS)
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
-    let verify = create_verifier(max_ctx, world, true)
+    let verify = create_verifier(b_pf, true)
     let b1 = create_work_bufs(1, max_ctx, world)
     let d_h = BlCuda.alloc(H.to_u64() * 2)
     assert d_h != 0
@@ -525,7 +525,7 @@ pub fn state_cases(
     // The direct/split softmax transition at 1024 is numerically
     // observable. The old four-row verifier diverged at token 50 here.
     if prime {
-        let verify = create_verifier(b_pf.max_ctx, w.tp_size, true)
+        let verify = create_verifier(b_pf, true)
         let cross: Vec<i64> = [BOS_TOKEN, INST_START]
         for k in 2..1020u64 { cross.push((1000 + ((k * 131 + 17) % 20000)).to_i64()) }
         cross.push(INST_END)

@@ -70,6 +70,7 @@ pub struct WorkBufs {
     pub exp_wts: u64        // [M, 10] F32
     pub lat_in: u64         // [M, 1536] BF16
     pub lat_out: u64        // [M, 1536] BF16
+    pub moe_slots: u64      // [M, 10, 1536] FP32, ordered expert contributions
     pub moe_act: u64        // [M, 10, moe_inter_local] BF16
 
     // LM Head + MTP scratch
@@ -195,18 +196,39 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
     let shared_off = dense_off + halves * dense_i_l
     let layers = shared_off + halves * moe_i_l
     let scores = score_rows * max_ctx.to_u64() * 4
-    let scratch_bytes = if scores > layers { scores } else { layers }
+    // Ordered FP32 expert contributions stay live across both halves
+    // of the down projection. Only the score phase can overlap them in
+    // memory. Let each caller own its workspace for the entire operation.
+    let experts = layers + mu * MOE_TOPK.to_u64() * MOE_LATENT.to_u64() * 4
+    let scratch_bytes = if scores > experts { scores } else { experts }
     let scratch = alloc_track(scratch_bytes, mut allocs)
 
     // A draft step begins after the previous target block has finished.
     // Reuse the three wide residuals for the concatenation and draft
     // residual. The prior draft hidden row is consumed before concatenation.
-    // final_h must stay separate throughout priming, repair and rollback.
+    // The prefill hidden rows outlive the target pass. Its MTP priming
+    // stops after writing K/V and gathers the MTP input in gdp_qkv,
+    // beyond these rows. Shorter buffers also run the full draft expert
+    // so keep their final_h separate.
+    assert halves * hu <= qkv_off || max_m != PREFILL_CHUNK
     let panel = halves * hu
     let streams = alloc_track(3 * panel, mut allocs)
     let x_in = alloc_track(panel, mut allocs)
     let sc_in = alloc_track(panel, mut allocs)
-    let shared_out = alloc_track(panel, mut allocs)
+    // Query projection and index scratch expire before the attention
+    // output projection writes update. After the indexer's K projection,
+    // its normalized input can hold the selected columns. The normalized
+    // index queries die before attention writes its output. Neither is
+    // live when the following shared expert writes shared_out.
+    let idx_q_off = halves * (dsa_q_l + 512)
+    let idx_kw_off = idx_q_off + halves * 1024
+    let q8_off = idx_kw_off + halves * 136
+    let weight_off = q8_off + mu * 1024
+    let count_off = weight_off + mu * 8 * 4
+    let attention = count_off + mu * 4
+    let update = alloc_track(if attention > panel { attention } else { panel }, mut allocs)
+    let shared_out = alloc_track(if dsa_q_l > hu { halves * dsa_q_l } else { panel }, mut allocs)
+    assert mu * IDX_TOPK.to_u64() * 4 <= panel
 
     WorkBufs {
         max_m: max_m, max_ctx: max_ctx, tp_size: tp_size,
@@ -216,26 +238,26 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
         streams:    streams,
         x_in:       x_in,
         sc_in:      sc_in,
-        update:     alloc_track(mu * hu * 2, mut allocs),
+        update:     update,
         shared_out: shared_out,
-        final_h:    alloc_track(mu * hu * 2, mut allocs),
+        final_h:    if max_m == PREFILL_CHUNK { scratch } else { alloc_track(panel, mut allocs) },
 
         gdp_qkv:    scratch + qkv_off,
         gdp_db:     scratch + db_off,
         gdp_out:    scratch + out_off,
         gdp_normed: scratch + norm_off,
 
-        dsa_qkv:    alloc_track(mu * (dsa_q_l + 512) * 2, mut allocs),
-        dsa_out:    alloc_track(mu * dsa_q_l * 2, mut allocs),
-        idx_qn:     alloc_track(mu * hu * 2, mut allocs),
-        idx_q:      alloc_track(mu * 1024 * 2, mut allocs),
-        idx_kw:     alloc_track(mu * 136 * 2, mut allocs),
-        idx_q_fp8:  alloc_track(mu * 1024, mut allocs),
-        idx_weff:   alloc_track(mu * 8 * 4, mut allocs),
+        dsa_qkv:    update,
+        dsa_out:    shared_out,
+        idx_qn:     shared_out,
+        idx_q:      update + idx_q_off,
+        idx_kw:     update + idx_kw_off,
+        idx_q_fp8:  update + q8_off,
+        idx_weff:   update + weight_off,
         idx_scores: scratch,
         scratch_bytes: scratch_bytes,
-        topk_idx:   alloc_track(mu * 2048 * 4, mut allocs),
-        valid_cnt:  alloc_track(mu * 4, mut allocs),
+        topk_idx:   x_in,
+        valid_cnt:  update + count_off,
         mid_o:      alloc_track(dec_mu * dsa_h_l * 8 * 256 * 4, mut allocs),
         mid_l:      alloc_track(dec_mu * dsa_h_l * 8 * 4, mut allocs),
 
@@ -247,6 +269,7 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
         lat_in:     alloc_track(mu * 1536 * 2, mut allocs),
         lat_out:    alloc_track(mu * 1536 * 2, mut allocs),
         moe_act:    scratch,
+        moe_slots:  scratch + layers,
 
         logits:     alloc_track(dec_mu * vocab_l * 4, mut allocs),
         logit_scratch: alloc_track(BlCuda.logit_scratch_bytes(dec_mu.to_i32()), mut allocs),
@@ -260,15 +283,21 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
     }
 }
 
-pub fn create_verifier(max_ctx: i32, tp_size: i32, enabled: bool) -> WorkBufs needs { BlCuda } {
+// A single request finishes cache selection and prefill before verifying
+// any draft. The verifier can borrow the prefill score buffer for rollback.
+// The verifier must be freed first and never owns the borrowed allocation.
+pub fn create_verifier(prefill: WorkBufs, enabled: bool) -> WorkBufs needs { BlCuda } {
+    let max_ctx = prefill.max_ctx
+    let tp_size = prefill.tp_size
     if !enabled { return create_work_bufs(1, max_ctx, tp_size) }
     let buf = create_work_bufs(VERIFY_MAX, max_ctx, tp_size)
     let heads = (GDP_HEADS_GLOBAL / tp_size).to_u64()
     let conv_dim = heads * (GDP_QK_DIM + GDP_NUM_H * GDP_QK_DIM + GDP_NUM_H * GDP_V_DIM).to_u64()
     let conv = 3u64 * conv_dim * 2 * VERIFY_MAX.to_u64()
     let ssm = heads * 64 * 128 * 4 * VERIFY_MAX.to_u64()
-    let c = alloc_track(conv * N_GDP.to_u64(), mut buf.allocs)
-    let s = alloc_track(ssm * N_GDP.to_u64(), mut buf.allocs)
+    let bytes = (conv + ssm) * N_GDP.to_u64()
+    let c = if bytes <= prefill.scratch_bytes { prefill.idx_scores } else { alloc_track(bytes, mut buf.allocs) }
+    let s = c + conv * N_GDP.to_u64()
     for i in 0..N_GDP.to_u64() {
         buf.gdp_conv_snap.push(c + i * conv)
         buf.gdp_ssm_snap.push(s + i * ssm)
@@ -1014,7 +1043,7 @@ pub fn forward_chunk(
                                          m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
                 assert BlFabric.reduce_rows(buf.update, H, exchanged, stream) == 0
             } else {
-                assert BlCuda.moe_mxfp4_forward(buf.lat_in, buf.exp_ids, buf.exp_wts,
+                assert BlCuda.moe_mxfp4_forward(buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
                     blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, buf.lat_out,
                     m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
                 assert BlFabric.finish_bf16() == 0
@@ -1041,7 +1070,7 @@ pub fn forward_chunk(
                     assert BlFabric.prepare_rows(dst, exchanged, stream) == 0
                     // Project half the routed columns while the shared
                     // input is gathered. The second half can wait.
-                    assert BlCuda.moe_columns(buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                    assert BlCuda.moe_columns(buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
                         buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT, 0, pivot) == 0
                 }
                 gather_transition(dst, buf.x_in, exchanged, stream)
@@ -1061,7 +1090,7 @@ pub fn forward_chunk(
                 // Hide the larger shared reduction behind the remaining
                 // expert columns, then exchange only the narrow latent.
                 assert BlFabric.begin_projection(shared, buf.shared_out, m, stream) == 0
-                assert BlCuda.moe_columns(buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                assert BlCuda.moe_columns(buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
                     buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT, pivot, MOE_LATENT) == 0
                 assert BlFabric.reduce_rows(buf.shared_out, H, exchanged, stream) == 0
                 assert BlFabric.begin_bf16(buf.lat_out, exchanged.to_i64() * MOE_LATENT.to_i64(), stream) == 0
@@ -1229,7 +1258,7 @@ pub fn mtp_step_greedy(
     assert BlCuda.router_topk(buf.x_in, mtp.gate_w, mtp.router_bias, buf.router_lg,
                                buf.exp_ids, buf.exp_wts, m, H, MOE_EXPERTS, MOE_TOPK, ROUTED_SCALE) == 0
     assert BlCuda.linear(buf.x_in, mtp.down_proj, mtp.down_proj_sc, buf.lat_in, m, MOE_LATENT, H) == 0
-    assert BlCuda.moe_mxfp4_forward(buf.lat_in, buf.exp_ids, buf.exp_wts,
+    assert BlCuda.moe_mxfp4_forward(buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
         mtp.exp_w1_u8, mtp.exp_w1_sf, mtp.exp_w2_u8, mtp.exp_w2_sf, buf.moe_act, buf.lat_out,
         m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
     assert BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),

@@ -465,7 +465,7 @@ pub fn cmd_serve(
     create_histories(mut caches, mut states, histories, PREFIX_MAX_CKPTS, max_ctx, world, use_mtp)
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
     let pool = create_overflow(overflow_mib * 1048576, b_pf.idx_scores, b_pf.scratch_bytes)
-    let verify = create_verifier(max_ctx, world, use_mtp)
+    let verify = create_verifier(b_pf, use_mtp)
     let b1 = create_work_bufs(1, max_ctx, world)
     let d_h_anchor = BlCuda.alloc(H.to_u64() * 2)
     assert d_h_anchor != 0

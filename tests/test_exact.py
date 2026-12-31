@@ -221,6 +221,8 @@ def experts(c, full, verify=False):
     lib.bc_moe_mxfp4_forward.argtypes = [C.c_uint64] * 9 + [C.c_int32] * 4 + [C.c_float]
     lib.bc_moe_begin.argtypes = [C.c_uint64] * 5 + [C.c_int32] * 4 + [C.c_float]
     lib.bc_moe_columns.argtypes = [C.c_uint64] * 5 + [C.c_int32] * 6
+    lib.bc_moe_forward_into.argtypes = [C.c_uint64] + lib.bc_moe_mxfp4_forward.argtypes
+    lib.bc_moe_columns_into.argtypes = [C.c_uint64] + lib.bc_moe_columns.argtypes
     for size in (['test', 'model'] if full else ['test']):
         large = size == 'model'
         ne, n, k = (512, 1792, 1536) if large else (23, 96, 160)
@@ -277,13 +279,17 @@ def experts(c, full, verify=False):
             c.compare(f"{label} m={m} n={n} k={k}", both,
                       [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)], reps)
             if large and not verify and m >= 256:
-                def interleaved(impl, cuts=(0, k // 2, k)):
+                def interleaved(impl, cuts=(0, k // 2, k), slots=0):
                     if impl is not lib:
                         both(impl)
                         return
                     c.call(impl, 'bc_moe_begin', dx, di, w1, s1, da, m, topk, n, k, 16.)
                     for lo, hi in zip(cuts, cuts[1:]):
-                        c.call(impl, 'bc_moe_columns', da, dw, w2, s2, dy, m, topk, n, k, lo, hi)
+                        args = (da, dw, w2, s2, dy, m, topk, n, k, lo, hi)
+                        if slots:
+                            c.call(impl, 'bc_moe_columns_into', slots, *args)
+                        else:
+                            c.call(impl, 'bc_moe_columns', *args)
 
                 buffers = [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)]
                 c.compare(f"columns m={m} n={n} k={k}", interleaved, buffers)
@@ -292,6 +298,30 @@ def experts(c, full, verify=False):
                     # when the corresponding up projection uses 128-row tiles.
                     c.compare(f"columns64 m={m} n={n} k={k}",
                               lambda impl: interleaved(impl, (0, 64, 192, k)), buffers)
+            if m in (4, 9, 16, 64, 256, 1024, 4096, 8193, 16384):
+                # Require the real caller-owned slot extent and intact guards.
+                # Every pair contributes one FP32 row in the original order.
+                size_bytes = m * topk * k * 4
+                guard = np.full(256, 0xA5, np.uint8)
+                arena = c.put(np.full(size_bytes + 2 * guard.size, guard[0], np.uint8))
+                slots = arena + guard.size
+
+                def owned(impl):
+                    if impl is not lib:
+                        both(impl)
+                    elif large and not verify and m >= 256:
+                        interleaved(impl, slots=slots)
+                    else:
+                        c.call(impl, 'bc_moe_forward_into', slots, dx, di, dw, w1, s1,
+                               w2, s2, da, dy, m, topk, n, k, 16.)
+
+                c.compare(f"owned-{label} m={m} n={n} k={k}", owned,
+                          [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)])
+                for address in (arena, slots + size_bytes):
+                    assert np.array_equal(gpu_download(address, guard.shape, guard.dtype), guard)
+                for address in (slots, slots + size_bytes - guard.size):
+                    assert not np.array_equal(gpu_download(address, guard.shape, guard.dtype), guard)
+                assert lib.bc_free(c.allocs.pop()) == 0
             for _ in range(5):
                 assert lib.bc_free(c.allocs.pop()) == 0
         c.release()

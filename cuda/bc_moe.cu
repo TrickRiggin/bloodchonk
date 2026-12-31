@@ -35,7 +35,6 @@ static int ensure_moe_scratch(int32_t m, int32_t n_latent) {
     if (cudaMalloc(&g_moe_sc.d_exp_off,  (BC_MOE_TILES + 1) * sizeof(int32_t)) != cudaSuccess) return -1;
     if (cudaMalloc(&g_moe_sc.d_pair_idx, BC_MOE_MAX_PAIRS * sizeof(int32_t)) != cudaSuccess) return -1;
     if (cudaMalloc(&g_moe_sc.d_num_uniq, sizeof(int32_t)) != cudaSuccess) return -1;
-    if (cudaMalloc(&g_moe_sc.d_pair_lat, (size_t)BC_MOE_MAX_PAIRS * 1536 * sizeof(float)) != cudaSuccess) return -1;
     g_moe_sc.ready = true;
     return 0;
 }
@@ -812,7 +811,7 @@ static int32_t down_accum(bool grouped,
     uint64_t d_w2_u8, uint64_t d_w2_sf_u8,
     uint64_t d_out_lat_bf16,
     int32_t m, int32_t topk, int32_t n_latent, int32_t k_local,
-    int first = 0, int last = 0
+    int first = 0, int last = 0, float* slots = nullptr
 ) {
     cudaStream_t st = bc_get_stream();
     // Ranges share the grouping and row strides from moe_begin. Only
@@ -836,6 +835,13 @@ static int32_t down_accum(bool grouped,
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
     if (ensure_moe_scratch(m, n_latent) != 0) return -1;
+    // The engine reuses the top-k score workspace. Stand-alone callers
+    // retain a private allocation and the original public entry points.
+    if (!slots) {
+        if (!g_moe_sc.d_pair_lat && cudaMalloc(&g_moe_sc.d_pair_lat,
+                (size_t)BC_MOE_MAX_PAIRS * 1536 * sizeof(float)) != cudaSuccess) return -1;
+        slots = g_moe_sc.d_pair_lat;
+    }
     const int shift = expert_tile_shift(m, topk, k_local, n_latent);
     if (!grouped) {
         bc_moe_group_experts_kernel<<<1, BC_MOE_MAX_EXPERTS, 0, st>>>(
@@ -849,20 +855,20 @@ static int32_t down_accum(bool grouped,
             (const __nv_bfloat16*)d_act_bf16,
             g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq,
             (const uint8_t*)d_w2_u8, (const uint8_t*)d_w2_sf_u8,
-            g_moe_sc.d_pair_lat,
+            slots,
             n_latent, k_local);
     } else {
         launch_expert_mma<false>(st, shift, max_u, last - first,
             (const __nv_bfloat16*)d_act_bf16,
             (const uint8_t*)d_w2_u8 + (size_t)first * (k_local / 2),
             (const uint8_t*)d_w2_sf_u8 + (size_t)first * (k_local / 32),
-            (void*)(g_moe_sc.d_pair_lat + first),
+            (void*)(slots + first),
             topk, n_latent, k_local, 0.0f, 0.0f);
     }
     if (last < n_latent) return cudaGetLastError() == cudaSuccess ? 0 : -1;
     dim3 rgrid((n_latent + 255) / 256, m);
     bc_moe_reduce_slots_kernel<<<rgrid, 256, 0, st>>>(
-        g_moe_sc.d_pair_lat, (const float*)d_topk_wts_f32, (__nv_bfloat16*)d_out_lat_bf16,
+        slots, (const float*)d_topk_wts_f32, (__nv_bfloat16*)d_out_lat_bf16,
         m, topk, n_latent);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
@@ -889,9 +895,23 @@ int32_t bc_moe_finish(uint64_t act, uint64_t ids, uint64_t weights, uint64_t w2,
     return down_accum(true, act, ids, weights, w2, sf2, out, m, topk, k, n);
 }
 
+int32_t bc_moe_columns_into(uint64_t slots, uint64_t act, uint64_t weights, uint64_t w2, uint64_t sf2,
+                            uint64_t out, int32_t m, int32_t topk, int32_t n, int32_t k, int first, int last) {
+    return down_accum(true, act, 0, weights, w2, sf2, out, m, topk, k, n, first, last, (float*)slots);
+}
+
+int32_t bc_moe_forward_into(
+    uint64_t slots, uint64_t x, uint64_t ids, uint64_t weights, uint64_t w1, uint64_t sf1,
+    uint64_t w2, uint64_t sf2, uint64_t act, uint64_t out,
+    int32_t m, int32_t topk, int32_t n, int32_t k, float clamp_scale
+) {
+    if (moe_up(true, x, ids, w1, sf1, act, m, topk, n, k, clamp_scale)) return -1;
+    return down_accum(true, act, ids, weights, w2, sf2, out, m, topk, k, n, 0, 0, (float*)slots);
+}
+
 int32_t bc_moe_columns(uint64_t act, uint64_t weights, uint64_t w2, uint64_t sf2,
                      uint64_t out, int32_t m, int32_t topk, int32_t n, int32_t k, int first, int last) {
-    return down_accum(true, act, 0, weights, w2, sf2, out, m, topk, k, n, first, last);
+    return bc_moe_columns_into(0, act, weights, w2, sf2, out, m, topk, n, k, first, last);
 }
 
 int32_t bc_moe_mxfp4_forward(
@@ -899,8 +919,7 @@ int32_t bc_moe_mxfp4_forward(
     uint64_t w2, uint64_t sf2, uint64_t act, uint64_t out,
     int32_t m, int32_t topk, int32_t n, int32_t k, float clamp_scale
 ) {
-    if (moe_up(true, x, ids, w1, sf1, act, m, topk, n, k, clamp_scale)) return -1;
-    return down_accum(true, act, ids, weights, w2, sf2, out, m, topk, k, n);
+    return bc_moe_forward_into(0, x, ids, weights, w1, sf1, w2, sf2, act, out, m, topk, n, k, clamp_scale);
 }
 
 } // extern "C"
