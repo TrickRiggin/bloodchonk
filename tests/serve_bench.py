@@ -54,26 +54,42 @@ def order_sheet(base):
     return {"role": "system", "content": "\n".join(lines)}, codes
 
 
-def service_orders():
-    def ask(number):
-        return {"role": "user", "content": f"Which pickup code goes with service order {number}?"}
+def ask_order(number):
+    return {"role": "user", "content": f"Which pickup code goes with service order {number}?"}
 
+
+def service_orders():
     a, codes_a = order_sheet(10800)
     b, codes_b = order_sheet(23100)
     first, second, other = 10800 + 87*7, 10800 + 33*7, 23100 + 115*7
-    start = [a, ask(first)]
-    follow = start + [{"role": "assistant", "content": codes_a[first]}, ask(second)]
+    start = [a, ask_order(first)]
+    follow = start + [{"role": "assistant", "content": codes_a[first]}, ask_order(second)]
     yield "open", start, 1024, codes_a[first]
     yield "followup", follow, 1024, codes_a[second]
-    yield "other", [b, ask(other)], 1024, codes_b[other]
+    yield "other", [b, ask_order(other)], 1024, codes_b[other]
     yield "return", follow, 1024, codes_a[second]
     yield "retry", follow, 1024, codes_a[second]
     # A previous response cannot answer either of these new questions.
     # Separate a cold switch, an identical retry and a useful shared prefix.
     new_b, new_a = 23100 + 48*7, 10800 + 129*7
-    b_next = [b, ask(other), {"role": "assistant", "content": codes_b[other]}, ask(new_b)]
+    b_next = [b, ask_order(other), {"role": "assistant", "content": codes_b[other]}, ask_order(new_b)]
     yield "switch-followup", b_next, 1024, codes_b[new_b]
-    yield "switch-edit", follow[:-1] + [ask(new_a)], 1024, codes_a[new_a]
+    yield "switch-edit", follow[:-1] + [ask_order(new_a)], 1024, codes_a[new_a]
+
+
+def rotated_orders():
+    """Come back to each sheet after seven intervening conversations."""
+    for follow in (False, True):
+        for i in range(8):
+            base = 32000 + 5000 * i
+            sheet, codes = order_sheet(base)
+            first = base + (17 * i + 29) * 7
+            second = base + (140 - 16 * i) * 7
+            messages = [sheet, ask_order(first)]
+            if follow:
+                messages += [{"role": "assistant", "content": codes[first]}, ask_order(second)]
+            label = "follow" if follow else "open"
+            yield f"{label}-{i+1}", messages, 1024, codes[second if follow else first]
 
 
 def request(url, messages, count, expected=None):
@@ -136,6 +152,8 @@ if __name__ == "__main__":
     suite.add_argument("--decode-only", action="store_true")
     suite.add_argument("--orders", action="store_true",
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
+    suite.add_argument("--rotate-orders", action="store_true",
+                       help="open eight dispatch sheets and come back to each for a new pickup code")
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--reference", type=Path, help="compare all streamed pieces with a previous JSONL run")
     parser.add_argument("--histories", type=int, default=8, help="history count for --isolate-prefill")
@@ -148,7 +166,12 @@ if __name__ == "__main__":
             row = json.loads(line)
             reference[row["case"]] = row
     seen = set()
-    rows = service_orders() if args.orders else (row + (None,) for row in cases(not args.decode_only))
+    if args.rotate_orders:
+        rows = rotated_orders()
+    elif args.orders:
+        rows = service_orders()
+    else:
+        rows = (row + (None,) for row in cases(not args.decode_only))
     for name, messages, count, expected in rows:
         if not args.only or name in args.only:
             if name.startswith("pp") and args.isolate_prefill:
