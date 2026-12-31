@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Serial, repeatable SSE workloads. Record wall clock independently of server timing."""
+import argparse
+import hashlib
+import http.client
+import json
+import time
+import urllib.parse
+from pathlib import Path
+
+
+def cases(long=True):
+    def swap(text, count):
+        return [{"role": "user", "content": text}], count
+
+    yield "warmup", *swap("Explain rainfall in the Pacific Northwest.", 96)
+    for i in range(3):
+        for label, prompt in (
+            ("prose", "Explain how cities keep water flowing during power outages. Give at least five detailed examples with tradeoffs."),
+            ("code", "Write a complete Rust implementation of an LRU cache with generics and unit tests. Explain the complexity."),
+            ("math", "How many subsets of {1,2,...,20} have a sum divisible by 5? Give a rigorous proof with two methods."),
+        ):
+            yield f"{label}-{i+1}", *swap(prompt, 256)
+    if not long:
+        return
+    for n in (128, 512, 1024, 2048, 4096, 8192):
+        text = (" east" if n.bit_length() % 2 else " west") * (n - 3)
+        yield f"pp{n}", *swap(text, 8)
+    a = [{"role": "user", "content": " north" * 8189}]
+    b = [{"role": "user", "content": " south" * 8189}]
+    q = [{"role": "user", "content": " road" * 30}]
+    yield "a", a, 8
+    yield "a+32", a + q, 64
+    yield "repeat", a + q, 64
+    yield "edit", a + [{"role": "user", "content": " bridge" * 30}], 64
+    yield "b", b, 8
+    yield "a-again", a + q, 64
+
+
+def request(url, messages, count):
+    parsed = urllib.parse.urlsplit(url)
+    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = cls(parsed.netloc, timeout=600)
+    data = json.dumps(dict(model="nemochonk-flash-422b", messages=messages, stream=True,
+                           max_tokens=count, temperature=0))
+    t0 = time.perf_counter()
+    conn.request("POST", parsed.path + "/chat/completions", data, {"Content-Type": "application/json"})
+    response = conn.getresponse()
+    if response.status != 200:
+        raise RuntimeError((response.status, response.read()[:512]))
+    first = None
+    finish = None
+    pieces = []
+    done = False
+    for raw in response:
+        if not raw.startswith(b"data: "):
+            continue
+        if raw.strip() == b"data: [DONE]":
+            done = True
+            break
+        event = json.loads(raw[6:])
+        req_id = event["id"]
+        choice = event["choices"][0]
+        if choice.get("finish_reason"):
+            finish = choice["finish_reason"]
+        delta = choice["delta"]
+        for field in ("reasoning_content", "content"):
+            if delta.get(field):
+                if first is None:
+                    first = time.perf_counter()
+                pieces.append([field, delta[field]])
+    end = time.perf_counter()
+    conn.close()
+    if not done or not pieces or finish not in ("stop", "length"):
+        raise RuntimeError("No visible tokens or incomplete SSE stream")
+    return dict(req_id=req_id, finish=finish, max_tokens=count, first_ms=round(1000*(first-t0), 3),
+                total_ms=round(1000*(end-t0), 3), pieces=len(pieces),
+                sha256=hashlib.sha256(json.dumps(pieces, ensure_ascii=False).encode()).hexdigest())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:8888/v1")
+    parser.add_argument("--decode-only", action="store_true")
+    parser.add_argument("--only", nargs="+")
+    parser.add_argument("--reference", type=Path, help="compare all streamed pieces with a previous JSONL run")
+    parser.add_argument("--isolate-prefill", action="store_true",
+                        help="evict all four histories with unique short prompts before each pp case")
+    args = parser.parse_args()
+    reference = {}
+    if args.reference:
+        for line in args.reference.read_text().splitlines():
+            row = json.loads(line)
+            reference[row["case"]] = row
+    seen = set()
+    for name, messages, count in cases(not args.decode_only):
+        if not args.only or name in args.only:
+            if name.startswith("pp") and args.isolate_prefill:
+                for i in range(4):
+                    request(args.url, [{"role": "user", "content": f"{i} {name}"}], 4)
+            result = dict(case=name, **request(args.url, messages, count))
+            print(json.dumps(result), flush=True)
+            seen.add(name)
+            if args.reference:
+                for field in ("max_tokens", "pieces", "sha256"):
+                    if result[field] != reference[name][field]:
+                        raise AssertionError(f"{name} changed {field}")
+    if args.only and set(args.only) != seen:
+        raise ValueError(f"unknown or skipped cases: {set(args.only) - seen}")

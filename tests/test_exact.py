@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Compare raw GPU buffers against a frozen pre-optimization CUDA library.
+
+Run on a Spark with the same weights layout, no model load required. The engine
+uses linear causal caches rather than a wrapping KV ring. Test the selection
+boundary, causal tails, repeated keys, invalid slots and non-monotone gathers.
+"""
+import argparse
+import ctypes as C
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+
+from test_kernels import lib, f32_to_bf16_u16, gpu_download, gpu_upload, GATE_PATH
+
+
+MATRIX = (1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 31, 32, 64, 65, 127, 128, 257, 512, 1024, 1025)
+rng = np.random.default_rng(5551)
+
+
+def bfloat(shape):
+    return f32_to_bf16_u16(rng.standard_normal(shape).astype(np.float32))
+
+
+class Check:
+    def __init__(self, path, timing):
+        self.ref = C.CDLL(str(path.resolve()))
+        self.ref.bc_init.argtypes = [C.c_int32]
+        self.ref.bc_sync.argtypes = []
+        assert self.ref.bc_init(0) == lib.bc_init(0) == 0
+        self.timing = timing
+        self.results = []
+        self.allocs = []
+        self.gated = set()
+
+    def put(self, a):
+        ptr = gpu_upload(a)
+        self.allocs.append(ptr)
+        return ptr
+
+    def release(self):
+        for p in self.allocs:
+            assert lib.bc_free(p) == 0
+        self.allocs.clear()
+
+    def call(self, impl, name, *args):
+        fn = getattr(impl, name)
+        fn.argtypes = getattr(lib, name).argtypes
+        assert fn(*args) == 0, name
+
+    def gate(self, group, dtype, reference, candidate):
+        key = (group, dtype)
+        if key in self.gated:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [Path(tmp) / f"{i}.raw" for i in range(2)]
+            for file, buf in zip(files, (reference, candidate)):
+                file.write_bytes(buf[:65536])
+            subprocess.run([sys.executable, GATE_PATH, "compare", "--ref-bin", str(files[0]),
+                            "--cand-bin", str(files[1]), "--dtype", dtype, "--bit-exact"],
+                           check=True)
+        self.gated.add(key)
+
+    def compare(self, label, run, outputs, reps=0):
+        """outputs is a list of (device address, shape, type) in write order."""
+        result = []
+        timings = []
+        for impl in (self.ref, lib):
+            assert impl.bc_sync() == 0
+            for ptr, shape, dtype in outputs:
+                assert lib.bc_zero(ptr, int(np.prod(shape)) * np.dtype(dtype).itemsize) == 0
+            assert lib.bc_sync() == 0
+            run(impl)
+            assert impl.bc_sync() == 0, label
+            tensors = [gpu_download(*desc) for desc in outputs]
+            result.append(b"".join(x.tobytes() for x in tensors))
+            if self.timing and reps:
+                for _ in range(3):
+                    run(impl)
+                assert impl.bc_sync() == 0
+                t0 = time.perf_counter_ns()
+                for _ in range(reps):
+                    run(impl)
+                assert impl.bc_sync() == 0
+                timings.append(round((time.perf_counter_ns() - t0) * 1e-3 / reps, 2))
+        if result[0] != result[1]:
+            a = np.frombuffer(result[0], np.uint8)
+            b = np.frombuffer(result[1], np.uint8)
+            diffs = np.flatnonzero(a != b)
+            raise AssertionError(f"{label} {len(diffs)} mismatching bytes, first at {diffs[0]}")
+        # The independent negative control flips one bit per operation
+        # and result type. BF16 uses the gate's raw 16-bit comparison.
+        off = 0
+        for _, shape, dtype in outputs:
+            t = np.dtype(dtype)
+            size = int(np.prod(shape)) * t.itemsize
+            gate = {"float32": "f32", "int32": "i32", "uint16": "f16"}.get(t.name)
+            if gate:
+                end = off + min(size, 65536)
+                self.gate(label.split()[0], gate, result[0][off:end], result[1][off:end])
+            off += size
+        self.results.append(label)
+        if timings:
+            print(label, "ref/candidate us", *timings, flush=True)
+
+
+def attention(c, full):
+    for m, length in ([(m, n) for m in (1, 2, 3, 4) for n in
+                       (0, 1, 3, 7, 16, 63, 127, 257, 512, 1023, 1024, 1025, 2047, 2048)] +
+                      [(m, 33) for m in MATRIX if m > 4] +
+                      [(m, n) for m in (5, 9, 17, 32) for n in (0, 1, 7, 15, 16, 17, 32, 63, 2048)] +
+                      ([(m, n) for m in (32, 256, 1024) for n in (512, 2048)] if full else [])):
+        heads, topk = 8, 2048
+        seq = max(1, length)
+        kv = rng.integers(0, 255, (seq, 528), dtype=np.uint8)
+        kv[:, :512] &= 0xfe
+        kv[:, 512:].view(np.float32)[:] = rng.choice([2**-8, 2**-7, 2**-5], (seq, 4))
+        q = bfloat((m, heads*256 + 512))
+        q[0, :8] = [0, 0x8000, 1, 0x8001, 0x7f7f, 0x7f80, 0xff80, 0x7fc1]
+        ids = np.full((m, topk), -1, np.int32)
+        counts = np.array([max(0, length - i) for i in range(m)], dtype=np.int32)
+        for i, n in enumerate(counts):
+            ids[i, :n] = rng.permutation(seq)[:n]
+        if length > 8:
+            ids[0, 2] = -1
+        mid = c.put(np.zeros((min(4, m), heads, 8, 256), np.float32))
+        lse = c.put(np.zeros((min(4, m), heads, 8), np.float32))
+        y = np.zeros((m, heads, 256), np.uint16)
+        args = (c.put(q), c.put(kv), c.put(ids), c.put(counts), mid, lse, c.put(y),
+                m, heads, q.shape[1], topk, length)
+        outputs = [(args[6], y.shape, y.dtype)]
+        if m <= 4 and length > 1024:
+            outputs.extend([(mid, (m, heads, 8, 256), np.float32), (lse, (m, heads, 8), np.float32)])
+        c.compare(f"mqa m={m} len={length}", lambda impl: c.call(impl, "bc_sparse_mqa_fp8_fwd", *args),
+                  outputs, 80 if m in (1, 4) and length in (63, 257, 512, 1024, 2048)
+                  else (10 if m in (32, 256, 1024) and length in (512, 2048) else 0))
+        c.release()
+
+
+TAILS = [1, 3, 15, 31, 33, 63, 127, 129, 255, 513]
+HAZARDS = [0, 0x8000, 1, 0x8001, 0x7f7f, 0x7f80, 0xff80, 0x7fc1]
+
+
+def dense(c, full):
+    shapes = [(m, 40, 5632) for m in (1, 2, 3, 4, 7, 8, 9, 13, 16, 32)]
+    shapes += [(m, TAILS[i % len(TAILS)], 256) for i, m in enumerate(MATRIX)]
+    shapes += [(17, n, k) for n, k in zip(TAILS, reversed(TAILS))]
+    if full:
+        shapes += [(m, n, k) for m in (4, 32, 1024) for n, k in
+                   [(7680, 5632), (5632, 640), (1536, 5632), (5632, 1792), (136, 5632)]]
+    for m, n, k in shapes:
+        x = bfloat((m, k))
+        if k == 256:
+            x[0, :8] = HAZARDS
+        for fp8 in (False, True):
+            if fp8:
+                w = rng.integers(0, 256, (n, k), dtype=np.uint8) & 0xfe
+                sc = c.put(rng.random(n, dtype=np.float32))
+            else:
+                w = bfloat((n, k))
+                sc = 0
+            dx, dw = c.put(x), c.put(w)
+            for fn in (["bc_linear"] if (n*k > 1000000 or k == 5632)
+                       else ["bc_linear", "bc_linear_f32", "bc_linear_clamped_relu2"]):
+                out = np.zeros((m, n), np.float32 if "f32" in fn else np.uint16)
+                dy = c.put(out)
+                args = [dx, dw, sc, dy, m, n, k] + ([16.] if "relu" in fn else [])
+                reps = 120 if n == 40 and m in (1, 4, 8) else (12 if n*k > 1000000 else 0)
+                c.compare(f"{fn} m={m} n={n} k={k} fp8={int(fp8)}",
+                          lambda impl: c.call(impl, fn, *args), [(dy, out.shape, out.dtype)], reps)
+            c.release()
+
+
+def experts(c, full):
+    lib.bc_moe_mxfp4_forward.argtypes = [C.c_uint64] * 9 + [C.c_int32] * 4 + [C.c_float]
+    for size in (['test', 'model'] if full else ['test']):
+        large = size == 'model'
+        ne, n, k = (512, 1792, 1536) if large else (23, 96, 160)
+        topk = 10
+
+        def weights(n, k):
+            w = rng.integers(0, 256, (ne, n, k//2), dtype=np.uint8)
+            sf = rng.integers(118, 124, (ne, n, k//32), dtype=np.uint8)
+            if not large:
+                # Exercise the full UE8M0 range, including slow-path extremes.
+                sf.ravel()[:256] = np.arange(256, dtype=np.uint8)
+            return c.put(w), c.put(sf)
+
+        w1, s1 = weights(n, k)
+        w2, s2 = weights(k, n)
+        for m in ((1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096) if large else MATRIX):
+            x = bfloat((m, k))
+            if not large:
+                x[0, :8] = HAZARDS
+            ids = rng.integers(0, ne, (m, topk), dtype=np.int32)
+            if m > 64:
+                ids[::2, 0] = 0  # Skew, duplicate assignments and long lists.
+            wt = rng.random((m, topk), dtype=np.float32)
+            act = np.zeros((m * topk, n), np.uint16)
+            y = np.zeros((m, k), np.uint16)
+            dx, di, dw, da, dy = map(c.put, (x, ids, wt, act, y))
+
+            def both(impl):
+                if impl is lib:
+                    c.call(impl, 'bc_moe_mxfp4_forward', dx, di, dw, w1, s1, w2, s2,
+                           da, dy, m, topk, n, k, 16.)
+                else:
+                    # The frozen engine prefilled at most 1024 rows per call.
+                    # Evenly sized subtiles avoid a spurious GEMV tail for m=1025.
+                    parts = (m + 1023) // 1024
+                    for j in range(parts):
+                        start, end = m*j//parts, m*(j+1)//parts
+                        rows = end - start
+                        act_ptr = da + start * topk * n * 2
+                        off = start * topk * 4
+                        c.call(impl, 'bc_moe_mxfp4_up', dx + start*k*2, di + off, w1, s1, act_ptr,
+                               rows, topk, n, k, 16.)
+                        c.call(impl, 'bc_moe_mxfp4_down_accum', act_ptr, di + off, dw + off, w2, s2,
+                               dy + start*k*2, rows, topk, k, n)
+            reps = (50 if m <= 8 else 8) if large else 0
+            c.compare(f"experts m={m} n={n} k={k}", both,
+                      [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)], reps)
+            for _ in range(5):
+                assert lib.bc_free(c.allocs.pop()) == 0
+        c.release()
+
+
+def indexer(c, full):
+    lib.bc_indexer_workspace.argtypes = lib.bc_indexer_topk.argtypes + [C.c_uint64]*2
+    # The reference fills scores for the full rectangle including future keys.
+    shapes = [(m, 2049, "random") for m in MATRIX]
+    shapes += [(m, length, kind)
+               for m in (1, 4) for length in (1, 2047, 2048, 2049, 4095, 8193, 32769, 131072)
+               if m <= length for kind in ("ties", "random", "zeros")]
+    if full:
+        shapes += [(m, l, "random") for m, l in [(32, 8192), (1024, 8192), (257, 32768), (128, 131072)]]
+        shapes += [(m, l, t) for m in (2, 3, 7, 8, 9) for l in (16383, 16384, 65537, 131071)
+                   for t in ("ties", "random", "zeros")]
+    for m, length, kind in shapes:
+        q = bfloat((m, 8, 128))
+        kw = bfloat((m, 136))
+        k = rng.integers(0, 255, (length, 132), dtype=np.uint8) & 0xfe
+        k[:, 128:].view(np.float32)[:] = 2**-6
+        if kind == "zeros":
+            k[:, :128] = 0
+        if kind == "ties":
+            k[:] = k[np.arange(length) % 7]
+        outputs = []
+        for shape, dtype in [((m, 1024), np.uint8), ((m, 8), np.float32),
+                             ((m, length), np.float32), ((m, 2048), np.int32), ((m,), np.int32)]:
+            arr = np.zeros(shape, dtype)
+            outputs.append((c.put(arr), shape, arr.dtype))
+        args = (c.put(q), c.put(kw), c.put(k), *(p for p, _, _ in outputs),
+                m, length - m, 136, 2048)
+        reps = 0
+        if kind == "random" and length in (8192, 8193, 16384, 32768, 32769, 65537, 131072):
+            reps = 8 if m > 4 else 60
+        avail = min(m, 8) * 65536 * 4
+        workspace = c.put(np.empty(avail, np.uint8))
+
+        def run(impl):
+            if impl is lib:
+                c.call(impl, "bc_indexer_workspace", *args, workspace, avail)
+            else:
+                c.call(impl, "bc_indexer_topk", *args)
+
+        c.compare(f"indexer m={m} len={length} {kind}", run, outputs, reps)
+        c.release()
+
+
+def recurrence(c, full):
+    lib.bc_gdp_prefill.argtypes = [C.c_uint64] * 10 + [C.c_int32] * 3 + [C.c_float]
+    lib.bc_copy_d2d.argtypes = [C.c_uint64] * 3
+    for m, heads, weird in ([(m, 2, False) for m in MATRIX if m >= 3] +
+                            [(m, 3, True) for m in (3, 32, 257)] +
+                            ([(m, 10, False) for m in (8, 16, 32, 64, 128, 256, 1024)] if full else [])):
+        dim, stride = heads * 704, heads * 768
+        qkv = bfloat((m, stride))
+        weights = bfloat((dim, 4))
+        db = bfloat((m, heads * 4))
+        conv = bfloat((3, dim))
+        ssm = rng.normal(size=(heads, 64, 128)).astype(np.float32)
+        a = rng.normal(size=heads).astype(np.float32)
+        bias = rng.normal(size=heads).astype(np.float32)
+        out = np.zeros((m, heads * 64), np.uint16)
+        if weird:
+            qkv[-1, :8] = HAZARDS
+            qkv[1, 128:136] = HAZARDS
+            db[0, -8:] = HAZARDS
+            conv[0, -8:] = HAZARDS
+        q, w, d, h, s, da, b = map(c.put, (qkv, weights, db, conv, ssm, a, bias))
+        dq, dh, ds, dy = map(c.put, (qkv, conv, ssm, out))
+        size = m * heads * 720 * 4
+        tmp = c.put(np.zeros(size, dtype=np.uint8))
+
+        def run(impl):
+            # Reset all mutable inputs before each run, including timings.
+            for dst, src, src_bytes in ((dq, q, qkv.nbytes), (dh, h, conv.nbytes), (ds, s, ssm.nbytes)):
+                c.call(impl, 'bc_copy_d2d', dst, src, src_bytes)
+            if impl is lib:
+                c.call(impl, 'bc_gdp_prefill', dq, w, dh, d, da, b, ds, dy, tmp, size,
+                       m, heads, stride, -20.0)
+            else:
+                c.call(impl, 'bc_gdp_conv1d_silu', dq, w, dh, m, dim, stride)
+                c.call(impl, 'bc_gdp_delta_rule', dq, d, da, b, ds, dy, m, heads,
+                       stride, heads * 4, -20.0)
+
+        c.compare(f"gdp m={m} h={heads} special={weird}", run,
+                  [(dh, conv.shape, conv.dtype), (ds, ssm.shape, ssm.dtype), (dy, out.shape, out.dtype)],
+                  25 if heads == 10 else 0)
+        c.release()
+
+
+def selection(c, full):
+    lib.bc_stream_handle.restype = C.c_uint64
+    lib.bc_logit_scratch_bytes.restype = C.c_uint64
+    lib.bc_fabric_greedy.argtypes = [C.c_uint64] * 2 + [C.c_int32] * 3 + [C.c_void_p] * 2 + [C.c_uint64]
+    # Include ties within and across warps, negative zero, NaN, Inf and all invalid.
+    for m in (1, 2, 3, 4, 5, 6, 7, 8, 13, 32, 64):
+        for n in [*TAILS, 1024, 8193, 65536]:
+            offset = 65536
+            logits = rng.normal(size=(m, n)).astype(np.float32)
+            if n >= 3:
+                logits[0, [n-2, n-1]] = 10
+                logits[0, 0] = np.nan
+            if m >= 3:
+                logits[1] = np.nan
+                logits[2] = -np.inf
+            if m >= 5:
+                logits[3, -1] = np.inf
+                logits[4] = 0
+            if m >= 7 and n >= 513:
+                logits[5, [2, 51, 512]] = 10
+                logits[6, 511] = -0.0
+            dx = c.put(logits)
+            val, dest = c.put(np.zeros(m, np.float32)), c.put(np.zeros(m, np.int32))
+            c.call(c.ref, 'bc_argmax_local_f32', dx, m, n, offset, val, dest)
+            assert c.ref.bc_sync() == 0
+            expected = gpu_download(dest, (m,), np.int32)
+            ids, gaps = np.empty(m, np.int32), np.empty(m, np.float32)
+            tmp = c.put(np.zeros(lib.bc_logit_scratch_bytes(m), np.uint8))
+            c.call(lib, 'bc_fabric_greedy', dx, tmp, m, n, offset, ids.ctypes.data,
+                   gaps.ctypes.data, lib.bc_stream_handle())
+            np.testing.assert_array_equal(ids, expected)
+            c.gate("greedy", "i32", expected.tobytes(), ids.tobytes())
+            values = np.where(np.isnan(logits), -np.inf, logits)
+            scores = np.partition(values, -2, axis=1)[:, -2:] if n >= 2 else np.column_stack(
+                (np.full(m, -np.inf, np.float32), values))
+            with np.errstate(invalid="ignore"):
+                np.testing.assert_array_equal(gaps, scores[:, 1] - scores[:, 0])
+            c.results.append(f"greedy m={m} vocab={n}")
+            c.release()
+
+
+def verification(c, full):
+    # A long speculative window must use the one-token decode math, even
+    # when its shape alone would previously have selected prefill attention.
+    lib.bc_sparse_mqa_fp8_target.argtypes = lib.bc_sparse_mqa_fp8_fwd.argtypes + [C.c_int32]
+    for m in (2, 3, 4, 5, 6, 7, 8):
+        for length in (1, 17, 999, 1024, 1032, 2048):
+            heads, limit, stride = 8, 2048, 2560
+            kv = rng.integers(0, 255, (length, 528), dtype=np.uint8) & 0xfe
+            kv[:, 512:].view(np.float32)[:] = 0.03125
+            q = c.put(bfloat((m, stride)))
+            keys = c.put(kv)
+            top = c.put(np.tile(np.arange(limit, dtype=np.int32), (m, 1)))
+            valid = c.put(np.maximum(1, np.arange(length-m+1, length+1, dtype=np.int32)))
+            shapes = [((m, heads, 8, 256), np.float32), ((m, heads, 8), np.float32),
+                      ((m, heads, 256), np.uint16)]
+            out = [(c.put(np.zeros(sh, ty)), sh, ty) for sh, ty in shapes]
+            mid, lse, y = [a[0] for a in out]
+
+            def run(impl):
+                if impl is lib:
+                    c.call(impl, "bc_sparse_mqa_fp8_target", q, keys, top, valid, mid, lse, y,
+                           m, heads, stride, limit, length, 1)
+                else:
+                    for i in range(m):
+                        c.call(impl, "bc_sparse_mqa_fp8_fwd", q + 2*i*stride, keys, top + i*limit*4,
+                               valid + i*4, mid + i*heads*8*256*4, lse + i*heads*8*4, y + i*heads*256*2,
+                               1, heads, stride, limit, length)
+            c.compare(f"verify m={m} len={length}", run, out)
+            c.release()
+
+
+def residual(c, full):
+    u, i, f = C.c_uint64, C.c_int32, C.c_float
+    lib.bc_wide_transition.argtypes = [u]*5 + [f] + [u]*6 + [f, i, i]
+    lib.bc_copy_d2d.argtypes = [u]*3
+    h = 5632
+    for m in [1, 3, 8, 32, 128] + ([1024] if full else []):
+        streams = bfloat((m, 3, h))
+        streams[0, 1, :8] = HAZARDS
+        init = c.put(streams)
+        def logits():
+            return c.put(rng.standard_normal(3).astype(np.float32))
+        update, extra = c.put(bfloat((m, h))), c.put(bfloat((m, h)))
+        write, ret = logits(), logits()
+        s = c.put(np.empty_like(streams))
+        read0, norm0, out0 = logits(), c.put(bfloat((h,))), c.put(np.zeros((m, h), np.uint16))
+        read1, norm1, out1 = logits(), c.put(bfloat((h,))), c.put(np.zeros((m, h), np.uint16))
+        for e in (0, extra):
+            for o in (0, out1):
+                def run(impl):
+                    c.call(impl, "bc_copy_d2d", s, init, streams.nbytes)
+                    if impl is lib:
+                        c.call(impl, "bc_wide_transition", s, update, e, write, ret, 0.1,
+                               read0, norm0, out0, read1, norm1, o, 1e-5, m, h)
+                    else:
+                        c.call(impl, "bc_wide_write", s, update, e, write, ret, 0.1, m, h)
+                        c.call(impl, "bc_wide_read_rmsnorm", s, read0, norm0, 1e-5, m, h, out0)
+                        if o:
+                            c.call(impl, "bc_wide_read_rmsnorm", s, read1, norm1, 1e-5, m, h, out1)
+                out = [(s, streams.shape, np.uint16), (out0, (m, h), np.uint16)]
+                if o:
+                    out.append((out1, (m, h), np.uint16))
+                c.compare(f"wide m={m} extra={bool(e)} shortcut={bool(o)}", run, out, 20 if m >= 32 else 120)
+        c.release()
+
+
+def suffixes(c):
+    """A cached partial batch must equal the same rows in a full cold prefill."""
+    lib.bc_prefill_wide.argtypes = [C.c_int32]
+    lib.bc_moe_mxfp4_forward.argtypes = [C.c_uint64] * 9 + [C.c_int32] * 4 + [C.c_float]
+    size, ne, n, k, topk = 17, 23, 96, 160, 10
+    x, w = c.put(bfloat((size, 256))), c.put(bfloat((128, 256)))
+    y = c.put(np.zeros((size, 128), np.uint16))
+    mqa = c.put(np.zeros((size, 8, 256), np.uint16))
+    q = c.put(bfloat((size, 2560)))
+    kv = rng.integers(0, 255, (2048, 528), dtype=np.uint8) & 0xfe
+    kv[:, 512:].view(np.float32)[:] = 0.03125
+    keys = c.put(kv)
+    order = c.put(np.tile(np.arange(2048, dtype=np.int32), (size, 1)))
+    counts = c.put(np.arange(2048-size+1, 2049, dtype=np.int32))
+    latent = c.put(bfloat((size, k)))
+    ids = c.put(rng.integers(0, ne, (size, topk), dtype=np.int32))
+    wt = c.put(rng.random((size, topk), dtype=np.float32))
+    act = c.put(np.zeros((size*topk, n), np.uint16))
+    out = c.put(np.zeros((size, k), np.uint16))
+    w1, w2 = [c.put(rng.integers(0, 256, sh, dtype=np.uint8))
+              for sh in ((ne, n, k//2), (ne, k, n//2))]
+    s1, s2 = [c.put(rng.integers(118, 124, sh, dtype=np.uint8))
+              for sh in ((ne, n, k//32), (ne, k, n//32))]
+    for m in range(1, 9):
+        def run(impl):
+            rows = m if impl is lib else size
+            if impl is lib:
+                c.call(impl, "bc_prefill_wide", 1)
+            try:
+                c.call(impl, "bc_linear", x, w, 0, y, rows, 128, 256)
+                c.call(impl, "bc_sparse_mqa_fp8_fwd", q, keys, order, counts, 0, 0, mqa,
+                       rows, 8, 2560, 2048, 2048)
+                if impl is lib:
+                    c.call(impl, "bc_moe_mxfp4_forward", latent, ids, wt, w1, s1, w2, s2, act,
+                           out, rows, topk, n, k, 16.)
+                else:
+                    c.call(impl, "bc_moe_mxfp4_up", latent, ids, w1, s1, act, rows, topk, n, k, 16.)
+                    c.call(impl, "bc_moe_mxfp4_down_accum", act, ids, wt, w2, s2, out,
+                           rows, topk, k, n)
+            finally:
+                if impl is lib:
+                    c.call(impl, "bc_prefill_wide", 0)
+        c.compare(f"suffix m={m}", run, [(y, (m, 128), np.uint16), (mqa, (m, 8, 256), np.uint16),
+                                         (act, (m*topk, n), np.uint16), (out, (m, k), np.uint16)])
+    c.release()
+
+
+def tails(c):
+    # The reference performs aligned vector loads. Pad its rows to a whole
+    # vector, leaving every valid multiply on the very same reduction lane.
+    for m in (1, 2, 4, 7, 8):
+        for k in TAILS:
+            n = 33
+            for fp8 in (False, True):
+                v = 16 if fp8 else 8
+                width = (k + v - 1) // v * v
+                x = bfloat((m, k))
+                if fp8:
+                    w = rng.integers(0, 256, (n, k), dtype=np.uint8) & 0xfe
+                    scale = c.put(rng.random(n, dtype=np.float32))
+                else:
+                    w = bfloat((n, k))
+                    scale = 0
+                dx, dw = c.put(x), c.put(w)
+                pad = [(0, 0), (0, width-k)]
+                px, pw = c.put(np.pad(x, pad)), c.put(np.pad(w, pad))
+                for fn in ("bc_linear", "bc_linear_f32", "bc_linear_clamped_relu2"):
+                    out = np.zeros((m, n), np.float32 if "f32" in fn else np.uint16)
+                    dy = c.put(out)
+                    def run(impl):
+                        a, b, d = (dx, dw, k) if impl is lib else (px, pw, width)
+                        c.call(impl, fn, a, b, scale, dy, m, n, d, *([16.] if "relu" in fn else []))
+                    c.compare(f"tail-{fn} m={m} k={k} fp8={fp8}", run, [(dy, out.shape, out.dtype)])
+                c.release()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("--time", action="store_true")
+    parser.add_argument("--full", action="store_true", help="also use model-sized projection weights")
+    parser.add_argument("--only", choices=["dense", "experts", "attention", "indexer", "gdp", "greedy", "verify", "wide", "suffix", "tails"])
+    args = parser.parse_args()
+    check = Check(args.reference, args.time)
+    if args.only in (None, "attention"):
+        attention(check, args.full)
+    if args.only in (None, "dense"):
+        dense(check, args.full)
+    if args.only in (None, "experts"):
+        experts(check, args.full)
+    if args.only in (None, "indexer"):
+        indexer(check, args.full)
+    if args.only in (None, "gdp"):
+        recurrence(check, args.full)
+    if args.only in (None, "greedy"):
+        selection(check, args.full)
+    if args.only in (None, "verify"):
+        verification(check, args.full)
+    if args.only in (None, "wide"):
+        residual(check, args.full)
+    if args.only in (None, "suffix"):
+        suffixes(check)
+    if args.only in (None, "tails"):
+        tails(check)
+    print(f"PASS {len(check.results)} exact fixtures")

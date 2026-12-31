@@ -3,7 +3,7 @@ namespace bloodchonk
 // Native Blood 0.0.28 4-Spark Distributed OpenAI HTTP/1.1 + SSE Streaming Server (`bloodchonk serve`).
 // Rank 0 (willow) serves HTTP on host:port, tokenizes via native tekken.blood, broadcasts each
 // request's prompt tokens & settings to Ranks 1..3 over RoCEv2 (BlFabric.bcast_i32), runs lockstep
-// TP4 generation (plain M=1 or built-in MTP-3 speculative decoding!), splits [THINK]/[/THINK] into
+// TP4 generation (plain M=1 or built-in adaptive MTP speculative decoding), splits [THINK]/[/THINK] into
 // delta.reasoning_content vs delta.content, and streams SSE chunks live with zero Python!
 
 priv const CMD_STOP: i32 = 0
@@ -124,8 +124,8 @@ priv fn parse_chat_body(body: std.bytes.Bytes, max_ctx: i32) -> Option<ChatReq> 
     let stream = cur.bool_or("stream", false) catch { _ => false }
     let mt = cur.i64_or("max_tokens", 512) catch { _ => 512 }
     let mct = cur.i64_or("max_completion_tokens", mt) catch { _ => mt }
-    let max_t = mct.to_i32()
-    if max_t <= 0 || max_t > max_ctx { max_t = 512 }
+    if mct <= 0 { return .None }
+    let max_t = if mct > max_ctx.to_i64() { max_ctx } else { mct.to_i32() }
 
     let msgs: Vec<ChatMsg> = []
     let mc_opt = cur.opt_field("messages") catch { _ => .None }
@@ -181,108 +181,156 @@ priv fn make_sse(req_id: str, model: str, delta_json: str, finish: str) -> str {
     "data: {\"id\":$jid,\"object\":\"chat.completion.chunk\",\"created\":1798700000,\"model\":$jmod,\"choices\":[{\"index\":0,\"delta\":$delta_json,\"finish_reason\":$finish}]}\n\n"
 }
 
-// Shared lockstep prefill across all 4 Sparks with M=1024 chunking + Exact Hybrid Prefix Cache!
-priv fn lockstep_prefill(
+// All ranks restore the same prefix and process only the remaining rows.
+pub fn lockstep_prefill(
     w: ModelWeights, st: KvState, mut cache: PrefixCache, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>,
     prompt: Vec<i64>, use_mtp: bool, d_h_anchor: u64, mut out_hit_toks: i32
 ) -> i32 needs { BlCuda, BlFabric } {
     let n = prompt.len().to_i32()
     let seed_tok: i32 = 0
     let h_row_bytes = H.to_u64() * 2
-    let prev_last_h = BlCuda.alloc(h_row_bytes)
-    let start_pos = prefix_cache_restore(mut cache, st, prompt, prev_last_h)
+    let prev_last_h = d_h_anchor
+    let start_pos = prefix_cache_restore(mut cache, st, prompt, prev_last_h, mut seed_tok)
     out_hit_toks = start_pos
+    if start_pos == n {
+        if seed_tok >= 0 { return seed_tok }
+        return greedy_head(w, b1, d_h_anchor, 1)[0]
+    }
     let pos: i32 = start_pos
 
     while pos < n {
         let rem = n - pos
-        let clen: i32 = if rem > PREFILL_CHUNK { PREFILL_CHUNK } else { rem }
-        let chunk: Vec<i64> = []
-        for i in 0..clen.to_u64() { chunk.push(prompt[(pos + i.to_i32()).to_u64()]) }
+        let room = b_pf.max_m - pos % b_pf.max_m
+        let clen: i32 = if rem > room { room } else { rem }
+        let tail = n % PREFILL_BASE
+        if tail > 0 && tail <= 8 && pos < n - tail && pos + clen == n { clen -= tail }
+        let chunk = prompt[pos.to_u64()..(pos + clen).to_u64()].to_vec()
         let is_last = (pos + clen >= n)
-        let out = forward_step_greedy(w, st, b_pf, plan, chunk, pos, false, false)
+        // A 1..8 token suffix of a wide cold chunk needs the same MMA reductions.
+        let wide_tail = clen <= 8 && pos % PREFILL_BASE > 8
+        if wide_tail { assert BlCuda.prefill_wide(1) == 0 }
+        let cuts = internal_cuts(mut cache, chunk, pos)
+        let out = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, is_last, cuts)
 
         let last_h_ptr = b_pf.final_h + (clen - 1).to_u64() * h_row_bytes
         if use_mtp && w.mtp.loaded {
-            if pos == 0 {
-                if clen > 1 {
-                    let mtp_toks: Vec<i64> = []
-                    for i in 1..clen.to_u64() { mtp_toks.push(chunk[i]) }
-                    let _ = mtp_step_greedy(w, st, b_pf, mtp_toks, b_pf.final_h, 0, false)
+            // MTP consumes the shifted pair (hidden[t-1], token[t]).
+            // Keep its original boundary rows as single-row projections.
+            let offset: i32 = 0
+            while offset < clen {
+                let base = pos + offset
+                let avail = PREFILL_BASE - base % PREFILL_BASE
+                let count = if clen - offset < avail { clen - offset } else { avail }
+                let h = b_pf.final_h + offset.to_u64() * h_row_bytes
+                let wide = base % PREFILL_BASE + count > 9
+                if base > 0 {
+                    let prev_h = if offset == 0 { prev_last_h } else { h - h_row_bytes }
+                    if base % PREFILL_BASE > 0 && wide { assert BlCuda.prefill_wide(1) == 0 }
+                    let _ = mtp_step_greedy(w, st, b1, [chunk[offset.to_u64()]], prev_h, base - 1, false)
                 }
-            } else {
-                let _ = mtp_step_greedy(w, st, b1, [chunk[0]], prev_last_h, pos - 1, false)
-                if clen > 1 {
-                    let mtp_toks: Vec<i64> = []
-                    for i in 1..clen.to_u64() { mtp_toks.push(chunk[i]) }
-                    let _ = mtp_step_greedy(w, st, b_pf, mtp_toks, b_pf.final_h, pos, false)
+                if count > 1 {
+                    let ids = chunk[(offset + 1).to_u64()..(offset + count).to_u64()].to_vec()
+                    if wide { assert BlCuda.prefill_wide(1) == 0 }
+                    let _ = mtp_step_greedy(w, st, b_pf, ids, h, base, false)
                 }
+                assert BlCuda.prefill_wide(0) == 0
+                offset += count
             }
-            let _ = BlCuda.copy_d2d(prev_last_h, last_h_ptr, h_row_bytes)
         }
+        assert BlCuda.copy_d2d(prev_last_h, last_h_ptr, h_row_bytes) == 0
 
         for t in chunk { cache.tokens.push(t) }
         pos += clen
-        prefix_cache_save(mut cache, st, last_h_ptr, pos)
+        prefix_cache_save(mut cache, st, last_h_ptr, pos, if is_last { out[0] } else { -1 })
 
         if is_last {
             seed_tok = out[0]
-            let _ = BlCuda.copy_d2d(d_h_anchor, last_h_ptr, h_row_bytes)
         }
     }
-    let _ = BlCuda.free(prev_last_h)
     seed_tok
 }
 
-// One lockstep decode round across all 4 Sparks (either MTP-3 verify [1..4 toks] or plain M=1 [1 tok]).
-priv fn lockstep_decode_round(
-    w: ModelWeights, st: KvState, b1: WorkBufs, b4: WorkBufs, plan: Vec<BlockSpec>,
-    use_mtp: bool, rem_toks: i32, d_h_anchor: u64, d_mtp_in: u64,
+pub struct DecodeStats {
+    pub draft_ns: u64
+    pub verify_ns: u64
+    pub repair_ns: u64
+    pub proposed: u64
+    pub marker_hit: bool
+}
+
+pub fn new_stats() -> DecodeStats {
+    DecodeStats { draft_ns: 0, verify_ns: 0, repair_ns: 0, proposed: 0, marker_hit: false }
+}
+
+// Drafting only proposes IDs. The unmodified target verifies every emitted
+// token and all ranks roll back to the same last accepted recurrent state.
+pub fn lockstep_decode_round(
+    w: ModelWeights, st: KvState, b1: WorkBufs, verify: WorkBufs, plan: Vec<BlockSpec>,
+    use_mtp: bool, rem_toks: i32, d_h_anchor: u64, mut cache: PrefixCache, mut stats: DecodeStats,
     mut pos: i32, mut cur_tok: i32
 ) -> Vec<i32> needs { BlCuda, BlFabric } {
     let h_row_bytes = H.to_u64() * 2
-    if use_mtp && w.mtp.loaded && rem_toks >= 2 {
-        let d1 = mtp_step_greedy(w, st, b1, [cur_tok.to_i64()], d_h_anchor, pos - 1, true)[0]
-        let _ = BlCuda.copy_d2d(d_mtp_in, b1.mtp_h, h_row_bytes)
-        let d2 = mtp_step_greedy(w, st, b1, [d1.to_i64()], d_mtp_in, pos, true)[0]
-        let _ = BlCuda.copy_d2d(d_mtp_in, b1.mtp_h, h_row_bytes)
-        let d3 = mtp_step_greedy(w, st, b1, [d2.to_i64()], d_mtp_in, pos + 1, true)[0]
-
-        let ver = forward_step_greedy(w, st, b4, plan, [cur_tok.to_i64(), d1.to_i64(), d2.to_i64(), d3.to_i64()], pos, true, true)
-        let k_acc: i32 = 0
-        if ver[0] == d1 {
-            k_acc = 1
-            if ver[1] == d2 {
-                k_acc = 2
-                if ver[2] == d3 { k_acc = 3 }
-            }
+    let rows = if rem_toks < verify.max_m { rem_toks } else { verify.max_m }
+    if rows > st.max_ctx - pos { rows = st.max_ctx - pos }
+    // A verification window straddling the direct/split attention boundary
+    // would apply split softmax to rows whose plain decode uses direct.
+    if pos < 1024 && pos + rows > 1024 { rows = 1024 - pos }
+    assert rows >= 1 && rows <= VERIFY_MAX
+    let marker = cur_tok == THINK_START && pos.to_u64() == cache.tokens.len()
+    if marker {
+        // Return the first text immediately, without waiting for an entire
+        // speculative round. A retry need only rescore the saved hidden row.
+        if cache.has_marker {
+            marker_state(mut cache, st, d_h_anchor, true)
+            cur_tok = greedy_head(w, b1, d_h_anchor, 1)[0]
+            stats.marker_hit = true
+            pos += 1
+            return [cur_tok]
         }
-        if k_acc < 3 { rollback_gdp_to_slot(st, k_acc) }
-
-        if k_acc >= 1 {
-            let stoks: Vec<i64> = []
-            if k_acc >= 1 { stoks.push(d1.to_i64()) }
-            if k_acc >= 2 { stoks.push(d2.to_i64()) }
-            if k_acc >= 3 { stoks.push(d3.to_i64()) }
-            let _ = mtp_step_greedy(w, st, b4, stoks, b4.final_h, pos, false)
+        rows = 1
+    }
+    if use_mtp && w.mtp.loaded && rows >= 2 {
+        let ta = BlCuda.timer_ns()
+        let proposed: Vec<i64> = [cur_tok.to_i64()]
+        let prev_h = d_h_anchor
+        let confidence = 1.0f32
+        for i in 0..(rows - 1).to_u64() {
+            let draft = mtp_step_greedy(w, st, b1, [proposed[i]], prev_h, pos + i.to_i32() - 1, true)
+            proposed.push(draft.ids[0].to_i64())
+            // The next draft consumes this hidden row before writing a new one.
+            prev_h = b1.mtp_h
+            // Estimate only whether to pay for another draft. This is
+            // a monotone scheduling heuristic, not an acceptance score.
+            // All ranks see the same gap between the first two logits.
+            confidence *= 1.0f32 - 1.0f32 / (1.0f32 + draft.gaps[0])
+            if confidence < DRAFT_CONTINUE || draft.ids[0] == EOS_TOKEN.to_i32() { break }
         }
-        let _ = BlCuda.copy_d2d(d_h_anchor, b4.final_h + k_acc.to_u64() * h_row_bytes, h_row_bytes)
-
-        let emit: Vec<i32> = []
-        if k_acc >= 1 { emit.push(d1) }
-        if k_acc >= 2 { emit.push(d2) }
-        if k_acc >= 3 { emit.push(d3) }
-        let bonus = ver[k_acc.to_u64()]
-        emit.push(bonus)
-        pos += k_acc + 1
-        cur_tok = bonus
-        return emit
+        let tb = BlCuda.timer_ns()
+        let ver = forward_step_greedy(w, st, verify, plan, proposed, pos, true, true)
+        let tc = BlCuda.timer_ns()
+        let accepted: u64 = 0
+        while accepted + 1 < proposed.len() && ver[accepted].to_i64() == proposed[accepted + 1] {
+            accepted += 1
+        }
+        if accepted + 1 < proposed.len() { rollback_gdp_to_slot(st, accepted.to_i32()) }
+        if accepted > 0 {
+            let _ = mtp_step_greedy(w, st, verify, proposed[1..(accepted + 1)].to_vec(), verify.final_h, pos, false)
+        }
+        assert BlCuda.copy_d2d(d_h_anchor, verify.final_h + accepted * h_row_bytes, h_row_bytes) == 0
+        stats.proposed += proposed.len() - 1
+        stats.draft_ns += tb - ta
+        stats.verify_ns += tc - tb
+        stats.repair_ns += BlCuda.timer_ns() - tc
+        pos += accepted.to_i32() + 1
+        cur_tok = ver[accepted]
+        return ver[0..(accepted + 1)].to_vec()
     } else {
         if use_mtp && w.mtp.loaded {
             let _ = mtp_step_greedy(w, st, b1, [cur_tok.to_i64()], d_h_anchor, pos - 1, false)
         }
         let out = forward_step_greedy(w, st, b1, plan, [cur_tok.to_i64()], pos, true, false)
-        let _ = BlCuda.copy_d2d(d_h_anchor, b1.final_h, h_row_bytes)
+        assert BlCuda.copy_d2d(d_h_anchor, b1.final_h, h_row_bytes) == 0
+        if marker { marker_state(mut cache, st, d_h_anchor, false) }
         pos += 1
         cur_tok = out[0]
         return [cur_tok]
@@ -293,8 +341,8 @@ priv fn emit_tok_rank0(
     tok: TekkenTokenizer, tid: i32, stream_sse: bool, client: std.os.Fd, req_id: str, model_name: str,
     mut in_think: bool, mut pending_utf8: Vec<u8>, mut out_reas: str, mut out_cont: str
 ) needs { std.sys.Net } {
-    if tid == 34 { in_think = true; pending_utf8 = []; return }
-    if tid == 35 { in_think = false; pending_utf8 = []; return }
+    if tid == THINK_START { in_think = true; pending_utf8 = []; return }
+    if tid == THINK_END { in_think = false; pending_utf8 = []; return }
     if tid == EOS_TOKEN.to_i32() { return }
     let piece = decode_token_bytes(tok, tid, false)
     if piece.len() == 0 { return }
@@ -341,22 +389,27 @@ pub fn cmd_serve(
             num_special: 0, vocab_bytes: [], special_strs: [], special_ids: [], id_to_special: [], ht_rank: [],
         }
     }
-    let _ = BlFabric.barrier()
+    assert BlFabric.barrier() == 0
     let t1 = BlCuda.timer_ns()
     let load_s = (t1 - t0).to_f64() / 1000000000.0
 
     let plan = build_block_plan()
-    let st = create_kv_state(max_ctx, world, use_mtp)
-    let cache = create_prefix_cache(world, PREFIX_MAX_CKPTS)
+    let states: Vec<KvState> = []
+    let caches: Vec<PrefixCache> = []
+    for _ in 0..PREFIX_BANKS.to_u64() {
+        states.push(create_kv_state(max_ctx, world, use_mtp))
+        caches.push(create_prefix_cache(world, PREFIX_MAX_CKPTS))
+    }
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
-    let b4 = create_work_bufs(4, max_ctx, world)
+    let verify = create_work_bufs(VERIFY_MAX, max_ctx, world)
     let b1 = create_work_bufs(1, max_ctx, world)
     let d_h_anchor = BlCuda.alloc(H.to_u64() * 2)
-    let d_mtp_in   = BlCuda.alloc(H.to_u64() * 2)
+    assert d_h_anchor != 0
 
+    let req_seq: u64 = 0
     if rank == 0 {
         let vgib = w.total_vram_bytes.to_f64() / (1024.0 * 1024.0 * 1024.0)
-        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp3=$use_mtp ctx=$max_ctx chunk=$PREFILL_CHUNK pfx_ckpts=$PREFIX_MAX_CKPTS ${vgib}GiB/Spark in ${load_s}s)\n")?
+        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp=$use_mtp ctx=$max_ctx chunk=$PREFILL_CHUNK pfx_banks=$PREFIX_BANKS pfx_ckpts=$PREFIX_MAX_CKPTS ${vgib}GiB/Spark in ${load_s}s)\n")?
         std.sys.Stdio.write_out("Listening on http://$http_host:$http_port/v1/chat/completions\n")?
 
         let addr = std.sys.SocketAddr.parse_ip(http_host, http_port) catch {
@@ -365,7 +418,6 @@ pub fn cmd_serve(
         let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
         let listener = std.sys.Net.listen(addr, opts)?
         defer { std.sys.Net.close_quiet(move listener) }
-        let req_seq: u64 = 0
         loop {
             let client = std.sys.Net.accept(listener) catch { _ => continue }
             let hreq_opt = read_http_req(client)
@@ -392,19 +444,24 @@ pub fn cmd_serve(
                                 std.sys.Net.close_quiet(move client); continue
                             }
                             .Some(creq) => {
-                                req_seq += 1
-                                let req_id = "bc-$req_seq"
                                 let prompt = encode_chat_messages(tok, creq.msgs)
                                 let plen = prompt.len().to_i32()
-                                let avail = max_ctx - plen - 8
+                                if plen > max_ctx {
+                                    send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"prompt has $plen tokens, context is $max_ctx\"}}")
+                                    std.sys.Net.close_quiet(move client); continue
+                                }
+                                req_seq += 1
+                                let req_id = "bc-$req_seq"
+                                // Prefill already gives us one next token. Each additional
+                                // token requires one more slot in the configured KV cache.
+                                let avail = max_ctx - plen + 1
                                 let max_gen = if creq.max_tokens < avail { creq.max_tokens } else { avail }
-                                if max_gen < 1 { max_gen = 1 }
 
                                 let hdr: Vec<i32> = [CMD_RUN, plen, max_gen, if use_mtp { 1 } else { 0 }]
-                                let _ = BlFabric.bcast_i32(mut hdr, 4, 0)
+                                assert BlFabric.bcast_i32(mut hdr, 4, 0) == 0
                                 let p32: Vec<i32> = []
                                 for t in prompt { p32.push(t.to_i32()) }
-                                let _ = BlFabric.bcast_i32(mut p32, plen.to_i64(), 0)
+                                assert BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) == 0
 
                                 if creq.stream {
                                     let shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
@@ -413,8 +470,10 @@ pub fn cmd_serve(
                                 }
 
                                 let tr0 = BlCuda.timer_ns()
+                                let bank = prefix_select(mut caches, states, prompt, req_seq)
+                                let st = states[bank]
                                 let hit_toks: i32 = 0
-                                let seed = lockstep_prefill(w, st, mut cache, b1, b_pf, plan, prompt, use_mtp, d_h_anchor, mut hit_toks)
+                                let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, use_mtp, d_h_anchor, mut hit_toks)
                                 let tr_pf = BlCuda.timer_ns()
                                 let pf_ms = (tr_pf - tr0).to_f64() / 1000000.0
                                 let new_pf = plen - hit_toks
@@ -423,6 +482,7 @@ pub fn cmd_serve(
                                 let all_reas = ""
                                 let in_think = false
                                 let pending_utf8: Vec<u8> = []
+                                let stats = new_stats()
                                 let gen_cnt: i32 = 1
                                 let rounds: i32 = 0
                                 let pos = plen
@@ -432,16 +492,7 @@ pub fn cmd_serve(
 
                                 while gen_cnt < max_gen && !hit_eos {
                                     rounds += 1
-                                    let fed0 = cur_tok
-                                    let batch = lockstep_decode_round(w, st, b1, b4, plan, use_mtp, max_gen - gen_cnt, d_h_anchor, d_mtp_in, mut pos, mut cur_tok)
-                                    cache.tokens.push(fed0.to_i64())
-                                    if batch.len() > 1 {
-                                        let bi: u64 = 0
-                                        while bi + 1 < batch.len() {
-                                            cache.tokens.push(batch[bi].to_i64())
-                                            bi += 1
-                                        }
-                                    }
+                                    let batch = lockstep_decode_round(w, st, b1, verify, plan, use_mtp, max_gen - gen_cnt, d_h_anchor, mut caches[bank], mut stats, mut pos, mut cur_tok)
                                     for tid in batch {
                                         if gen_cnt >= max_gen { break }
                                         gen_cnt += 1
@@ -449,18 +500,16 @@ pub fn cmd_serve(
                                         emit_tok_rank0(tok, tid, creq.stream, client, req_id, creq.model, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
                                     }
                                 }
-                                if pos > plen {
-                                    prefix_cache_save(mut cache, st, d_h_anchor, pos)
-                                }
 
                                 let tr1 = BlCuda.timer_ns()
                                 let tot_ms = (tr1 - tr0).to_f64() / 1000000.0
                                 let dec_ms = (tr1 - tr_pf).to_f64() / 1000000.0
                                 let dec_tps = if dec_ms > 0.1 && gen_cnt > 1 { ((gen_cnt - 1).to_f64() * 1000.0) / dec_ms } else { 0.0 }
-                                let mean_acc = if rounds > 0 { gen_cnt.to_f64() / rounds.to_f64() } else { 1.0 }
+                                let mean_acc = if rounds > 0 { (gen_cnt - 1).to_f64() / rounds.to_f64() } else { 0.0 }
 
+                                let finish = if hit_eos { "\"stop\"" } else { "\"length\"" }
                                 if creq.stream {
-                                    let _ = send_str(client, make_sse(req_id, creq.model, "{}", "\"stop\""))
+                                    let _ = send_str(client, make_sse(req_id, creq.model, "{}", finish))
                                     let _ = send_str(client, "data: [DONE]\n\n")
                                 } else {
                                     let jid = std.json.encode(req_id)
@@ -472,12 +521,12 @@ pub fn cmd_serve(
                                     } else {
                                         "{\"role\":\"assistant\",\"content\":$jc}"
                                     }
-                                    let resp = "{\"id\":$jid,\"object\":\"chat.completion\",\"created\":1798700000,\"model\":$jmod,\"choices\":[{\"index\":0,\"message\":$msg_j,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$plen,\"completion_tokens\":$gen_cnt,\"total_tokens\":${plen + gen_cnt}}}"
+                                    let resp = "{\"id\":$jid,\"object\":\"chat.completion\",\"created\":1798700000,\"model\":$jmod,\"choices\":[{\"index\":0,\"message\":$msg_j,\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$plen,\"prompt_tokens_details\":{\"cached_tokens\":$hit_toks},\"completion_tokens\":$gen_cnt,\"total_tokens\":${plen + gen_cnt}}}"
                                     send_json(client, "200 OK", resp)
                                 }
                                 let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
                                 std.sys.Net.close_quiet(move client)
-                                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms\n")?
+                                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms\n")?
                             }
                         }
                     } else {
@@ -491,50 +540,42 @@ pub fn cmd_serve(
         // Worker ranks 1..3: lockstep RoCE loop — zero sockets, zero tokenizer!
         loop {
             let hdr: Vec<i32> = Vec.filled(4, 0)
-            if BlFabric.bcast_i32(mut hdr, 4, 0) != 0 { break }
+            if BlFabric.bcast_i32(mut hdr, 4, 0) != 0 { fail LoadError { msg: "request broadcast failed" } }
             if hdr[0] == CMD_STOP { break }
             let plen = hdr[1]
             let max_gen = hdr[2]
             let do_mtp = (hdr[3] != 0)
             let p32: Vec<i32> = Vec.filled(plen.to_u64(), 0)
-            if BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) != 0 { break }
+            if BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) != 0 { fail LoadError { msg: "prompt broadcast failed" } }
             let prompt: Vec<i64> = []
             for t in p32 { prompt.push(t.to_i64()) }
 
+            req_seq += 1
+            let bank = prefix_select(mut caches, states, prompt, req_seq)
+            let st = states[bank]
             let hit_toks: i32 = 0
-            let seed = lockstep_prefill(w, st, mut cache, b1, b_pf, plan, prompt, do_mtp, d_h_anchor, mut hit_toks)
+            let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, do_mtp, d_h_anchor, mut hit_toks)
+            let stats = new_stats()
             let gen_cnt: i32 = 1
             let pos = plen
             let cur_tok = seed
             let hit_eos = (seed == EOS_TOKEN.to_i32())
             while gen_cnt < max_gen && !hit_eos {
-                let fed0 = cur_tok
-                let batch = lockstep_decode_round(w, st, b1, b4, plan, do_mtp, max_gen - gen_cnt, d_h_anchor, d_mtp_in, mut pos, mut cur_tok)
-                cache.tokens.push(fed0.to_i64())
-                if batch.len() > 1 {
-                    let bi: u64 = 0
-                    while bi + 1 < batch.len() {
-                        cache.tokens.push(batch[bi].to_i64())
-                        bi += 1
-                    }
-                }
+                let batch = lockstep_decode_round(w, st, b1, verify, plan, do_mtp, max_gen - gen_cnt, d_h_anchor, mut caches[bank], mut stats, mut pos, mut cur_tok)
                 for tid in batch {
                     if gen_cnt >= max_gen { break }
                     gen_cnt += 1
                     if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
                 }
             }
-            if pos > plen {
-                prefix_cache_save(mut cache, st, d_h_anchor, pos)
-            }
         }
     }
 
-    let _ = BlCuda.free(d_h_anchor)
-    let _ = BlCuda.free(d_mtp_in)
-    free_prefix_cache(cache)
-    free_work_bufs(b1); free_work_bufs(b4); free_work_bufs(b_pf)
-    free_kv_state(st); free_weights(w)
-    let _ = BlFabric.close()
+    assert BlCuda.free(d_h_anchor) == 0
+    for cache in caches { free_prefix_cache(cache) }
+    free_work_bufs(b1); free_work_bufs(verify); free_work_bufs(b_pf)
+    for st in states { free_kv_state(st) }
+    free_weights(w)
+    assert BlFabric.close() == 0
     0
 }

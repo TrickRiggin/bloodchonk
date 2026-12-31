@@ -346,6 +346,130 @@ __global__ void bc_rmsnorm_gated_kernel(
     if (c1 < head_v_dim) op[c1] = __float2bfloat16_rn(v1 * inv_rms * __bfloat162float(wp[c1]));
 }
 
+// Long prompt path. A recurrent state has 64 value rows, but the same
+// normalized query, three keys, decay and beta apply to all of them.
+// Materialize those inputs once, in parallel across positions. Preserve
+// the BF16 rounding boundary immediately after the causal convolution.
+struct alignas(16) BcDeltaInput {
+    float q[128], k[3][128], v[3][64];
+    float4 gates;
+};
+
+__global__ void bc_gdp_prepare_kernel(
+    const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ weights,
+    const __nv_bfloat16* __restrict__ state, const __nv_bfloat16* __restrict__ db,
+    const float* __restrict__ a_log, const float* __restrict__ bias,
+    BcDeltaInput* __restrict__ dst, int heads, int stride, float floor
+) {
+    const int t = blockIdx.x, h = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int dim = heads * 704;
+    BcDeltaInput* out = dst + (int64_t)t * heads + h;
+    if (tid == 176) {
+        const __nv_bfloat16* row = db + (int64_t)t * heads * 4;
+        const __nv_bfloat16* beta = row + heads + 3 * h;
+        float g = -expf(a_log[h]) * bc_softplus_f32(__bfloat162float(row[h]) + bias[h]);
+        if (g < floor) g = floor;
+        out->gates = make_float4(expf(g), bc_sigmoid_f32(__bfloat162float(beta[0])),
+                                bc_sigmoid_f32(__bfloat162float(beta[1])),
+                                bc_sigmoid_f32(__bfloat162float(beta[2])));
+    }
+    if (tid >= 176) return;
+    const int c = (warp == 0 ? h * 128 + lane * 4 :
+                   warp < 4 ? heads * 128 + h * 384 + (tid - 32) * 4 :
+                              heads * 512 + h * 192 + (tid - 128) * 4);
+
+    uint2 window[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int src = t - 3 + j;
+        const __nv_bfloat16* r = src < 0 ? state + (src + 3) * dim : qkv + (int64_t)src * stride;
+        window[j] = *reinterpret_cast<const uint2*>(r + c);
+    }
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint2 wc = *reinterpret_cast<const uint2*>(weights + (c + j) * 4);
+        const auto* w = reinterpret_cast<const __nv_bfloat16*>(&wc);
+        float s0 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[0])[j]);
+        float s1 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[1])[j]);
+        float s2 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[2])[j]);
+        float x  = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&window[3])[j]);
+        float a = fmaf(s0, __bfloat162float(w[0]), fmaf(s1, __bfloat162float(w[1]),
+                  fmaf(s2, __bfloat162float(w[2]), x * __bfloat162float(w[3]))));
+        v[j] = __bfloat162float(__float2bfloat16_rn(bc_silu_f32(a)));
+    }
+    if (warp < 4) {
+        float sq = bc_warp_sum(v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3]);
+        float scale = rsqrtf(sq + 1e-6f);
+        if (!warp) scale *= 0.08838834764831845f;
+        float* base = !warp ? out->q : out->k[warp-1];
+        reinterpret_cast<float4*>(base)[lane] =
+            make_float4(v[0]*scale, v[1]*scale, v[2]*scale, v[3]*scale);
+    } else {
+        int col = (tid - 128) * 4;
+        *reinterpret_cast<float4*>(out->v[col / 64] + col % 64) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+}
+
+__global__ void bc_gdp_roll_kernel(const __nv_bfloat16* __restrict__ qkv,
+                                    __nv_bfloat16* __restrict__ state,
+                                    int dim, int stride) {
+    int c = threadIdx.x + blockDim.x * blockIdx.x;
+    int row = blockIdx.y;
+    if (c < dim) state[row * dim + c] = __float2bfloat16_rn(__bfloat162float(qkv[row * stride + c]));
+}
+
+__global__ void bc_gdp_scan_kernel(
+    const BcDeltaInput* __restrict__ in, float* __restrict__ ssm,
+    __nv_bfloat16* __restrict__ out, int m, int heads
+) {
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x & 31, row = blockIdx.y * 4 + (threadIdx.x >> 5);
+    auto* state = reinterpret_cast<float4*>(ssm + (h * 64 + row) * 128);
+    float4 s = state[lane];
+    for (int t = 0; t < m; ++t) {
+        const BcDeltaInput& d = in[(int64_t)t * heads + h];
+        const float4 gate = d.gates;
+        s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            float4 k = reinterpret_cast<const float4*>(d.k[u])[lane];
+            float beta = u == 0 ? gate.y : (u == 1 ? gate.z : gate.w);
+            float pred = bc_warp_sum(fmaf(s.x, k.x, fmaf(s.y, k.y, fmaf(s.z, k.z, s.w * k.w))));
+            float delta = (d.v[u][row] - pred) * beta;
+            s.x = fmaf(delta, k.x, s.x); s.y = fmaf(delta, k.y, s.y);
+            s.z = fmaf(delta, k.z, s.z); s.w = fmaf(delta, k.w, s.w);
+        }
+        float4 q = reinterpret_cast<const float4*>(d.q)[lane];
+        float y = bc_warp_sum(fmaf(s.x, q.x, fmaf(s.y, q.y, fmaf(s.z, q.z, s.w * q.w))));
+        if (!lane) out[((int64_t)t * heads + h) * 64 + row] = __float2bfloat16_rn(y);
+    }
+    state[lane] = s;
+}
+
+extern "C" int32_t bc_gdp_prefill(
+    uint64_t qkv, uint64_t conv_w, uint64_t conv_state, uint64_t db,
+    uint64_t a_log, uint64_t bias, uint64_t ssm, uint64_t out, uint64_t scratch,
+    uint64_t bytes, int m, int heads, int stride, float lower
+) {
+    if (m < 3 || heads < 1 || stride < heads * 704 || stride % 4 ||
+        (size_t)m * heads * sizeof(BcDeltaInput) > bytes) return -1;
+    auto st = bc_get_stream();
+    const int dim = heads * 704;
+    auto* input = (const __nv_bfloat16*)qkv;
+    auto* history = (__nv_bfloat16*)conv_state;
+    auto* tmp = (BcDeltaInput*)scratch;
+    bc_gdp_prepare_kernel<<<dim3(m, heads), 192, 0, st>>>(
+        input, (const __nv_bfloat16*)conv_w, history, (const __nv_bfloat16*)db,
+        (const float*)a_log, (const float*)bias, tmp, heads, stride, lower);
+    bc_gdp_roll_kernel<<<dim3((dim + 255) / 256, 3), 256, 0, st>>>(
+        input + (int64_t)(m - 3) * stride, history, dim, stride);
+    bc_gdp_scan_kernel<<<dim3(heads, 16), 128, 0, st>>>(
+        tmp, (float*)ssm, (__nv_bfloat16*)out, m, heads);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 extern "C" {
 
 int32_t bc_gdp_conv1d_silu(

@@ -20,8 +20,8 @@
 
 static constexpr int BC_WORLD = 4;
 static constexpr int BC_NUM_BUFS = 2; // Double-buffered RDMA arena: prevents back-to-back collective overwrite race!
-static constexpr size_t BC_SLOT_BYTES = 16ULL * 1024ULL * 1024ULL; // 16 MB per rank slot
-static constexpr size_t BC_ARENA_BYTES = BC_WORLD * BC_SLOT_BYTES; // 64 MB per buffer (128 MB total)
+static constexpr size_t BC_SLOT_BYTES = 64ULL * 1024ULL * 1024ULL; // 4096 rows of H + latent per rank
+static constexpr size_t BC_ARENA_BYTES = (BC_WORLD + 1) * BC_SLOT_BYTES; // four input slots and one packed result
 static constexpr int BC_RECV_DEPTH = 64;
 static constexpr int BC_SEND_DEPTH = 64;
 static constexpr size_t BC_INLINE_MAX = 256;
@@ -112,6 +112,11 @@ struct FabricState {
     RdmaRail  prev[2];
     RdmaRail  next[2];
     cudaStream_t copy_stream = nullptr;
+    cudaEvent_t stage_ready = nullptr;
+    int pending_buf = -1;
+    int64_t pending_elems = 0;
+    uint64_t pending_dst = 0;
+    cudaStream_t pending_stream = nullptr;
 };
 
 static FabricState g_fab;
@@ -394,17 +399,11 @@ static int wait_recv_cqe(RdmaRail& R, uint32_t expected_seq, const char* tag, si
     }
 }
 
-// 2-hop bidirectional dual-rail AllGather across 4 Sparks on arena buffer `buf_idx` (0 or 1).
-// Precondition: host_arena[buf_base + rank * SLOT + 0 .. nbytes) contains this rank's payload.
-// Postcondition: host_arena[buf_base + r * SLOT + 0 .. nbytes) contains rank r's payload for ALL r in 0..3.
-static int fabric_allgather_arena(size_t nbytes, int buf_idx) {
-    const int r = g_fab.rank;
-    const int prev = g_fab.prev_rank;
-    const int next = g_fab.next_rank;
-    const size_t buf_base = (size_t)buf_idx * BC_ARENA_BYTES;
-    const size_t my_off   = buf_base + (size_t)r * BC_SLOT_BYTES;
-    const size_t prev_off = buf_base + (size_t)prev * BC_SLOT_BYTES;
-    const size_t next_off = buf_base + (size_t)next * BC_SLOT_BYTES;
+// The same two hops support fixed input slots and densely packed results.
+static int fabric_allgather_slots(size_t nbytes, size_t buf_base, size_t stride) {
+    const size_t my_off   = buf_base + (size_t)g_fab.rank * stride;
+    const size_t prev_off = buf_base + (size_t)g_fab.prev_rank * stride;
+    const size_t next_off = buf_base + (size_t)g_fab.next_rank * stride;
 
     // Ensure CPU/GPU writes are globally visible to NIC before doorbell
     __sync_synchronize();
@@ -475,6 +474,10 @@ static int fabric_allgather_arena(size_t nbytes, int buf_idx) {
 
     __sync_synchronize();
     return 0;
+}
+
+static int fabric_allgather_arena(size_t nbytes, int buf_idx) {
+    return fabric_allgather_slots(nbytes, (size_t)buf_idx * BC_ARENA_BYTES, BC_SLOT_BYTES);
 }
 
 // ============================================================================
@@ -636,7 +639,7 @@ int32_t bc_fabric_init(int32_t rank, int32_t world_size, const char* master_ip, 
     }
     ce = cudaHostAlloc(&g_fab.host_arena, BC_NUM_BUFS * BC_ARENA_BYTES, cudaHostAllocMapped);
     if (ce != cudaSuccess) {
-        fprintf(stderr, "[bc_fabric] cudaHostAlloc(128MB) failed: %s\n", cudaGetErrorString(ce));
+        fprintf(stderr, "[bc_fabric] cudaHostAlloc(%zu MiB) failed: %s\n", (BC_NUM_BUFS * BC_ARENA_BYTES) >> 20, cudaGetErrorString(ce));
         return -1;
     }
     memset(g_fab.host_arena, 0, BC_NUM_BUFS * BC_ARENA_BYTES);
@@ -648,6 +651,7 @@ int32_t bc_fabric_init(int32_t rank, int32_t world_size, const char* master_ip, 
     ce = cudaStreamCreateWithFlags(&g_fab.copy_stream, cudaStreamNonBlocking);
     if (ce != cudaSuccess) return -1;
 
+    if (cudaEventCreateWithFlags(&g_fab.stage_ready, cudaEventDisableTiming) != cudaSuccess) return -1;
     const RankTopo& T = SPARK4_TOPO[rank];
     uint32_t psn_base = (uint32_t)(0x1000 + rank * 0x100);
     for (int d = 0; d < 2; ++d) {
@@ -783,8 +787,8 @@ int32_t bc_fabric_init(int32_t rank, int32_t world_size, const char* master_ip, 
     }
 
     g_fab.initialized = true;
-    fprintf(stderr, "[bc_fabric] rank %d/%d READY (dual-rail 200GbE RoCEv2, MTU=%d, arena=64MB)\n",
-            rank, world_size, 128 << (int)g_fab.next[0].mtu);
+    fprintf(stderr, "[bc_fabric] rank %d/%d READY (dual-rail 200GbE RoCEv2, MTU=%d, slot=%zu MiB, total=%zu MiB)\n",
+            rank, world_size, 128 << (int)g_fab.next[0].mtu, BC_SLOT_BYTES >> 20, (BC_NUM_BUFS * BC_ARENA_BYTES) >> 20);
     return 0;
 }
 
@@ -804,6 +808,9 @@ int32_t bc_fabric_close() {
             teardown(g_fab.prev[d]);
             teardown(g_fab.next[d]);
         }
+        if (g_fab.stage_ready) cudaEventDestroy(g_fab.stage_ready);
+        g_fab.stage_ready = nullptr;
+        g_fab.pending_buf = -1;
         if (g_fab.copy_stream) cudaStreamDestroy(g_fab.copy_stream);
         if (g_fab.host_arena)  cudaFreeHost(g_fab.host_arena);
         g_fab.copy_stream = nullptr;
@@ -840,8 +847,123 @@ int32_t bc_fabric_barrier() {
     return fabric_allgather_arena(0, buf_idx);
 }
 
-int32_t bc_fabric_allreduce_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_handle) {
+// The indexer is replicated. During long prefill, assign contiguous query
+// rows to peers and exchange only the selected indices. Reconstruct each
+// row's deterministic causal length locally, including the uneven last row.
+__global__ void bc_collect_indices(
+    const uint8_t* __restrict__ arena, uint4* __restrict__ rows,
+    int32_t* __restrict__ valid, int m, int topk, int pos0, int rank
+) {
+    const int peer = blockIdx.y;
+    const int begin = m * peer / 4, end = m * (peer + 1) / 4;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < end - begin) valid[begin + i] = min(pos0 + begin + i + 1, topk);
+    if (peer == rank || i >= (end - begin) * (topk / 4)) return;
+    const uint4* src = reinterpret_cast<const uint4*>(arena + (size_t)peer * BC_SLOT_BYTES);
+    rows[begin * (topk / 4) + i] = src[i];
+}
+
+int32_t bc_fabric_gather_indices(uint64_t ids, uint64_t valid, int32_t m, int32_t topk,
+                                 int32_t pos0, uint64_t stream_handle) {
+    if (g_fab.world == 1) return 0;
+    if (!g_fab.initialized || g_fab.world != 4 || g_fab.pending_buf >= 0 ||
+        m < 4 || topk <= 0 || topk % 4) return -1;
+    const int max_rows = (m + 3) / 4;
+    const size_t row_bytes = (size_t)topk * sizeof(int32_t);
+    if (max_rows * row_bytes > BC_SLOT_BYTES) return -1;
+    const int r = g_fab.rank;
+    const int begin = m * r / 4, end = m * (r + 1) / 4;
+    const int slot = (int)(g_fab.call_idx++ & 1u);
+    uint8_t* arena = g_fab.dev_arena + (size_t)slot * BC_ARENA_BYTES;
+    uint8_t* local = arena + (size_t)r * BC_SLOT_BYTES;
+    auto st = (cudaStream_t)stream_handle;
+    const int nvec = (end - begin) * (topk / 4);
+    bc_copy_to_slot_kernel<<<(nvec + 255) / 256, 256, 0, st>>>(
+        (uint4*)local, (const uint4*)(ids + begin * row_bytes), nvec);
+    if (end - begin < max_rows &&
+        cudaMemsetAsync(local + (end - begin) * row_bytes, 0, row_bytes, st) != cudaSuccess) return -1;
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) return -1;
+    if (fabric_allgather_arena(max_rows * row_bytes, slot) != 0) return -1;
+    dim3 grid((max_rows * (topk / 4) + 255) / 256, 4);
+    bc_collect_indices<<<grid, 256, 0, st>>>(arena, (uint4*)ids, (int32_t*)valid, m, topk, pos0, r);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// Prefill reduction. Exchange one quarter with each neighbor and route
+// the opposite quarter in two halves. Its owner now has all four original
+// inputs, so the usual rank-ordered FP32 sum produces exactly the same BF16
+// bytes. Only those reduced quarters travel in the final all-gather.
+// Including forwarding, each rank sends 1.75 payloads instead of three.
+static int exchange4(size_t next_off, size_t prev_off, size_t bytes) {
+    uint32_t seq = g_fab.seq++;
+    size_t rail = bytes / 2;
+    for (int i = 0; i < 2; ++i) {
+        if (post_rdma_write_imm(g_fab.next[i], next_off + i * rail, rail, seq) ||
+            post_rdma_write_imm(g_fab.prev[i], prev_off + i * rail, rail, seq)) return -1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (wait_recv_cqe(g_fab.prev[i], seq, "scatter.prev", rail) ||
+            wait_recv_cqe(g_fab.next[i], seq, "scatter.next", rail) ||
+            wait_send_cqe(g_fab.next[i], "scatter.next", rail) ||
+            wait_send_cqe(g_fab.prev[i], "scatter.prev", rail)) return -1;
+    }
+    return 0;
+}
+
+static bool use_scatter(size_t bytes) {
+    // Every rank gets a whole number of 16-byte vectors. The small-message
+    // path avoids both extra network hops and a stream synchronization.
+    return bytes >= (1u << 20) && bytes % 64 == 0;
+}
+
+static int scatter_reduce(size_t bytes, int buf, cudaStream_t st, uint64_t dst_a,
+                          size_t bytes_a, uint64_t dst_b = 0) {
+    size_t q = bytes / BC_WORLD;
+    size_t base = buf * BC_ARENA_BYTES;
+    size_t me = base + g_fab.rank * BC_SLOT_BYTES;
+    size_t next = base + g_fab.next_rank * BC_SLOT_BYTES;
+    size_t prev = base + g_fab.prev_rank * BC_SLOT_BYTES;
+    size_t opp_q = me + g_fab.opp_rank * q;
+    size_t next_q = g_fab.next_rank * q;
+    size_t prev_q = g_fab.prev_rank * q;
+    __sync_synchronize();
+    if (exchange4(me + next_q, me + prev_q, q) ||
+        exchange4(opp_q, opp_q + q/2, q/2) ||
+        exchange4(prev + next_q, next + prev_q + q/2, q/2)) return -1;
+    __sync_synchronize();
+
+    // Keep received reductions separate from all four input slots. A peer
+    // can finish its own sum before this GPU has consumed its last input.
+    size_t packed = base + BC_WORLD * BC_SLOT_BYTES;
+    auto* gpu = g_fab.dev_arena;
+    auto* part = gpu + base + g_fab.rank * q;
+    size_t elems = q / sizeof(__nv_bfloat16);
+    bc_sum4_bf16_kernel<<<(elems + 1023) / 1024, 256, 0, st>>>(
+        (__nv_bfloat16*)(gpu + packed + g_fab.rank * q),
+        (const __nv_bfloat16*)(part + 0 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 1 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 2 * BC_SLOT_BYTES),
+        (const __nv_bfloat16*)(part + 3 * BC_SLOT_BYTES), elems);
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess ||
+        fabric_allgather_slots(q, packed, q)) return -1;
+
+    auto unpack = [&](uint64_t dst, size_t offset, size_t len) {
+        size_t vecs = len / sizeof(uint4);
+        bc_copy_to_slot_kernel<<<(vecs + 255) / 256, 256, 0, st>>>(
+            (uint4*)dst, (const uint4*)(gpu + packed + offset), vecs);
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    };
+    if (unpack(dst_a, 0, bytes_a)) return -1;
+    if (bytes_a != bytes && unpack(dst_b, bytes_a, bytes - bytes_a)) return -1;
+    return 0;
+}
+
+static int32_t stage_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_handle) {
     if (!g_fab.initialized || g_fab.world == 1 || n_elems <= 0) return 0;
+    if (g_fab.pending_buf >= 0) {
+        fprintf(stderr, "[bc_fabric] previous staged reduction still pending\n");
+        return -1;
+    }
     const size_t nbytes = (size_t)n_elems * sizeof(__nv_bfloat16);
     if (nbytes > BC_SLOT_BYTES) {
         fprintf(stderr, "[bc_fabric] allreduce_bf16 overflow: %zu > %zu\n", nbytes, BC_SLOT_BYTES);
@@ -861,23 +983,54 @@ int32_t bc_fabric_allreduce_bf16(uint64_t d_buf, int64_t n_elems, uint64_t strea
             reinterpret_cast<const uint4*>(d_buf),
             nvec);
     } else {
-        cudaMemcpyAsync(my_dev_slot, (const void*)d_buf, nbytes, cudaMemcpyDeviceToDevice, st);
+        if (cudaMemcpyAsync(my_dev_slot, (const void*)d_buf, nbytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) return -1;
     }
+    if (cudaGetLastError() != cudaSuccess) return -1;
+    g_fab.pending_buf = buf_idx;
+    g_fab.pending_elems = n_elems;
+    g_fab.pending_dst = d_buf;
+    g_fab.pending_stream = st;
+    return 0;
+}
+
+// Queue the slot copy and mark its exact stream position. No subsequent
+// collective may be submitted until finish. Only independent GPU work belongs
+// between these calls. The GPU never waits on an RDMA flag or a host callback.
+int32_t bc_fabric_begin_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_handle) {
+    if (stage_bf16(d_buf, n_elems, stream_handle) != 0) return -1;
+    if (g_fab.pending_buf < 0) return 0;
+    return cudaEventRecord(g_fab.stage_ready, g_fab.pending_stream) == cudaSuccess ? 0 : -1;
+}
+
+static int32_t finish_bf16(bool overlap) {
+    if (!g_fab.initialized || g_fab.world == 1) return 0;
+    if (g_fab.pending_buf < 0) return -1;
+    const int buf_idx = g_fab.pending_buf;
+    const size_t buf_base = (size_t)buf_idx * BC_ARENA_BYTES;
+    const int64_t n_elems = g_fab.pending_elems;
+    const size_t nbytes = (size_t)n_elems * sizeof(__nv_bfloat16);
+    const uint64_t d_buf = g_fab.pending_dst;
+    cudaStream_t st = g_fab.pending_stream;
+    g_fab.pending_buf = -1;
     uint64_t ts0 = now_ns();
-    cudaError_t se = cudaStreamSynchronize(st);
+    cudaError_t se = overlap ? cudaEventSynchronize(g_fab.stage_ready) : cudaStreamSynchronize(st);
     if (se != cudaSuccess) {
-        fprintf(stderr, "[bc_fabric] rank %d cudaStreamSynchronize failed: %s\n",
+        fprintf(stderr, "[bc_fabric] rank %d stage synchronization failed: %s\n",
                 g_fab.rank, cudaGetErrorString(se));
         return -1;
     }
     uint64_t ts1 = now_ns();
 
-    // 2-hop RoCEv2 AllGather
-    if (fabric_allgather_arena(nbytes, buf_idx) != 0) return -1;
+    // Keep the single exchange when routed experts already hide it.
+    const bool scatter = !overlap && use_scatter(nbytes) && !(d_buf & 15);
+    int rc = scatter ? scatter_reduce(nbytes, buf_idx, st, d_buf, nbytes)
+                     : fabric_allgather_arena(nbytes, buf_idx);
+    if (rc != 0) return -1;
     uint64_t ts2 = now_ns();
     g_fab.prof_ar_calls++;
     g_fab.prof_ar_sync_ns += (ts1 - ts0);
     g_fab.prof_ar_rdma_ns += (ts2 - ts1);
+    if (scatter) return 0;
 
     // Canonical order FP32 sum directly back into d_buf on GPU (zero H2D copy!)
     int64_t threads_needed = (n_elems + 3) / 4;
@@ -890,6 +1043,16 @@ int32_t bc_fabric_allreduce_bf16(uint64_t d_buf, int64_t n_elems, uint64_t strea
         reinterpret_cast<const __nv_bfloat16*>(g_fab.dev_arena + buf_base + 3 * BC_SLOT_BYTES),
         n_elems);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int32_t bc_fabric_finish_bf16() {
+    return finish_bf16(true);
+}
+
+int32_t bc_fabric_allreduce_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_handle) {
+    if (n_elems <= 0) return 0;
+    if (stage_bf16(d_buf, n_elems, stream_handle) != 0) return -1;
+    return finish_bf16(false);
 }
 
 // Fused dual-tensor BF16 AllReduce (e.g. MoE shared_out + lat_out in ONE RoCEv2 exchange!)
@@ -921,11 +1084,15 @@ int32_t bc_fabric_allreduce2_bf16(uint64_t d_a, int64_t n_a, uint64_t d_b, int64
         return -1;
     }
     uint64_t ts1 = now_ns();
-    if (fabric_allgather_arena(nbytes, buf_idx) != 0) return -1;
+    bool scatter = use_scatter(nbytes) && n_a == off_b_elems && n_a > 0 && n_b > 0 && !((d_a | d_b) & 15);
+    int rc = scatter ? scatter_reduce(nbytes, buf_idx, st, d_a, n_a * 2, d_b)
+                     : fabric_allgather_arena(nbytes, buf_idx);
+    if (rc != 0) return -1;
     uint64_t ts2 = now_ns();
     g_fab.prof_ar_calls++;
     g_fab.prof_ar_sync_ns += (ts1 - ts0);
     g_fab.prof_ar_rdma_ns += (ts2 - ts1);
+    if (scatter) return 0;
 
     bc_sum4_2_bf16_kernel<<<blocks, 256, 0, st>>>(
         reinterpret_cast<__nv_bfloat16*>(d_a), n_a,
@@ -993,6 +1160,98 @@ int32_t bc_fabric_bcast_i32(int32_t* host_buf, int64_t count, int32_t root) {
 }
 
 // Distributed TP4 global argmax for vocab-sharded lm_head (8 bytes per token per rank -> ~10 us!)
+// Reduce two disjoint sets of logits. Preserve greedy's earliest-ID tie
+// rule and ignore NaNs just as the original max comparison does.
+struct BestTwo {
+    float best, runner;
+    int32_t id;
+};
+
+static __host__ __device__ inline BestTwo bc_join_logits(BestTwo a, BestTwo b) {
+    if (b.best > a.best || (b.best == a.best && b.id < a.id)) {
+        b.runner = fmaxf(b.runner, a.best);
+        return b;
+    }
+    a.runner = fmaxf(a.runner, b.best);
+    return a;
+}
+
+static constexpr int BC_LOGIT_PARTS = 32;
+
+__global__ void bc_logit_parts_kernel(const float* __restrict__ logits, int vocab,
+                                       int offset, BestTwo* __restrict__ parts) {
+    const int t = blockIdx.y, part = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float* row = logits + (int64_t)t * vocab;
+    BestTwo local{-INFINITY, -INFINITY, offset};
+    for (int j = part * blockDim.x + tid; j < vocab; j += BC_LOGIT_PARTS * blockDim.x) {
+        float v = row[j];
+        if (v > local.best) {
+            local.runner = local.best;
+            local.best = v;
+            local.id = j + offset;
+        } else if (v > local.runner) {
+            local.runner = v;
+        }
+    }
+    __shared__ BestTwo best[8];
+    #pragma unroll
+    for (int step = 16; step > 0; step >>= 1) {
+        BestTwo other{__shfl_xor_sync(0xffffffffu, local.best, step),
+                      __shfl_xor_sync(0xffffffffu, local.runner, step),
+                      __shfl_xor_sync(0xffffffffu, local.id, step)};
+        local = bc_join_logits(local, other);
+    }
+    if (!lane) best[warp] = local;
+    __syncthreads();
+    if (!tid) {
+        BestTwo out = best[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) out = bc_join_logits(out, best[w]);
+        parts[t * BC_LOGIT_PARTS + part] = out;
+    }
+}
+
+uint64_t bc_logit_scratch_bytes(int32_t m) {
+    return (uint64_t)m * BC_LOGIT_PARTS * sizeof(BestTwo);
+}
+
+// One streaming launch and one small host transfer. Every peer sees the
+// same gap and can make the same speculative scheduling decision locally.
+int32_t bc_fabric_greedy(uint64_t logits, uint64_t scratch, int32_t m, int32_t vocab,
+                         int32_t offset, int32_t* ids, float* gaps, uint64_t stream_handle) {
+    cudaStream_t st = (cudaStream_t)stream_handle;
+    // Match the row capacity of the original gather argmax API.
+    if (m < 1 || m > 64 || vocab < 1 || g_fab.pending_buf >= 0) return -1;
+    BestTwo parts[64 * BC_LOGIT_PARTS];
+    dim3 grid(BC_LOGIT_PARTS, m);
+    bc_logit_parts_kernel<<<grid, 256, 0, st>>>((const float*)logits, vocab, offset, (BestTwo*)scratch);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(parts, (const void*)scratch, bc_logit_scratch_bytes(m), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) return -1;
+    const bool multi = g_fab.initialized && g_fab.world != 1;
+    const int slot = multi ? (int)(g_fab.call_idx++ & 1u) : 0;
+    uint8_t* arena = multi ? g_fab.host_arena + (size_t)slot * BC_ARENA_BYTES : nullptr;
+    BestTwo* mine = multi ? (BestTwo*)(arena + (size_t)g_fab.rank * BC_SLOT_BYTES) : parts;
+    for (int t = 0; t < m; ++t) {
+        BestTwo top = parts[t * BC_LOGIT_PARTS];
+        for (int j = 1; j < BC_LOGIT_PARTS; ++j)
+            top = bc_join_logits(top, parts[t * BC_LOGIT_PARTS + j]);
+        mine[t] = top;
+    }
+    if (multi && fabric_allgather_arena((size_t)m * sizeof(BestTwo), slot)) return -1;
+    for (int t = 0; t < m; ++t) {
+        BestTwo top = multi ? ((const BestTwo*)arena)[t] : mine[t];
+        if (multi) {
+            for (int r = 1; r < BC_WORLD; ++r)
+                top = bc_join_logits(top, ((const BestTwo*)(arena + (size_t)r * BC_SLOT_BYTES))[t]);
+        }
+        ids[t] = top.id;
+        gaps[t] = top.best - top.runner;
+    }
+    return 0;
+}
+
 struct ArgmaxPair {
     float   val;
     int32_t id;

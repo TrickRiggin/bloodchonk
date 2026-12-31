@@ -1,0 +1,323 @@
+namespace bloodchonk
+
+// Replay the serving path under a single weight load. Timings exclude tokenizer,
+// network and warmup. Emit complete token IDs for comparison with an older build.
+pub fn compare_ids(gold: Vec<i32>, ids: Vec<i32>, label: str) fails { LoadError } {
+    if ids.len() != gold.len() { fail LoadError { msg: "token count mismatch on $label" } }
+    for k in 0..ids.len() {
+        if ids[k] != gold[k] { fail LoadError { msg: "token mismatch on $label at $k" } }
+    }
+}
+
+pub fn replay_one(
+    w: ModelWeights, st: KvState, mut cache: PrefixCache, b1: WorkBufs, verify: WorkBufs, b_pf: WorkBufs,
+    plan: Vec<BlockSpec>, pr: Vec<i64>, n_gen: i32, draft: bool, d_h: u64,
+    label: str, pass: i32
+) -> Vec<i32> needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let plen = pr.len().to_i32()
+    if plen < 1 || n_gen < 1 || plen > st.max_ctx || n_gen - 1 > st.max_ctx - plen {
+        fail LoadError { msg: "replay prompt plus generation exceeds context" }
+    }
+    if BlFabric.barrier() != 0 { fail LoadError { msg: "replay barrier failed" } }
+    let hit: i32 = 0
+    let t0 = BlCuda.timer_ns()
+    let seed = lockstep_prefill(w, st, mut cache, b1, b_pf, plan, pr, draft, d_h, mut hit)
+    if BlCuda.sync() != 0 { fail LoadError { msg: "prefill sync failed" } }
+    let t1 = BlCuda.timer_ns()
+    let ids: Vec<i32> = [seed]
+    let cur = seed
+    let pos = plen
+    let stats = new_stats()
+    let steps: i32 = 0
+    let first_ns = t1
+    let ended = seed == EOS_TOKEN.to_i32()
+    if label == "bench" { assert BlFabric.prof_reset() == 0 }
+    while ids.len().to_i32() < n_gen && !ended {
+        steps += 1
+        let batch = lockstep_decode_round(w, st, b1, verify, plan, draft, n_gen - ids.len().to_i32(), d_h, mut cache, mut stats, mut pos, mut cur)
+        if steps == 1 { first_ns = BlCuda.timer_ns() }
+        for id in batch {
+            if ids.len().to_i32() >= n_gen { break }
+            ids.push(id)
+            if id == EOS_TOKEN.to_i32() { ended = true; break }
+        }
+    }
+    if BlCuda.sync() != 0 { fail LoadError { msg: "decode sync failed" } }
+    if stats.marker_hit && hit != plen { fail LoadError { msg: "marker reused after a prefix edit" } }
+    if label == "cross" && pass == 2 && seed == THINK_START && !stats.marker_hit {
+        fail LoadError { msg: "marker retry did not reuse the verified hidden state" }
+    }
+    let t2 = BlCuda.timer_ns()
+    if w.rank == 0 {
+        let ms = (t1 - t0).to_f64() / 1000000.0
+        let dm = (t2 - t1).to_f64() / 1000000.0
+        let first_ms = (first_ns - t0).to_f64() / 1000000.0
+        let cnt = ids.len().to_i32() - 1
+        let tps = if cnt > 0 { cnt.to_f64() * 1000.0 / dm } else { 0.0 }
+        if label == "bench" {
+            let mode = if draft { "MTP" } else { "PLAIN" }
+            let pps = plen.to_f64() * 1000.0 / ms
+            let mean = if steps > 0 { cnt.to_f64() / steps.to_f64() } else { 0.0 }
+            std.sys.Stdio.write_out("${mode}_PREFILL: $plen toks in ${ms} ms (${pps} tok/s)\n")?
+            std.sys.Stdio.write_out("${mode}_DECODE: $cnt toks in ${dm} ms (${tps} tok/s) | rounds=$steps | mean_tok/step=$mean\n")?
+            if draft && steps > 0 {
+                let scale = 1000000.0 * steps.to_f64()
+                let dr = stats.draft_ns.to_f64() / scale
+                let vr = stats.verify_ns.to_f64() / scale
+                let sync = stats.repair_ns.to_f64() / scale
+                std.sys.Stdio.write_out("MTP_BREAKDOWN: draft=${dr}ms/rnd verify=${vr}ms/rnd kv_sync=${sync}ms/rnd proposed=${stats.proposed}\n")?
+            }
+            provide { std.mem.Arena } {
+                let name = std.ffi.CStr.from_str(mode) catch { _ => fail LoadError { msg: "profile name" } }
+                assert BlFabric.prof_dump(name) == 0
+            }
+        }
+        let csv = ""
+        for id in ids { csv.push("$id,") }
+        std.sys.Stdio.write_out("TUNE $label pass=$pass draft=$draft prompt=$plen hit=$hit pf_ms=$ms second_ms=$first_ms marker_hit=${stats.marker_hit} gen=$cnt steps=$steps dec_ms=$dm tps=$tps\nIDS $label $pass $draft $csv\n")?
+    }
+    ids
+}
+
+pub fn cmd_replay(
+    pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, port: i32,
+    n_gen: i32, repeats: i32, plain: bool, dense_fp8: bool, max_ctx: i32
+) -> u8 needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    if BlCuda.init(0) != 0 { fail LoadError { msg: "bc_init failed" } }
+    if init_fabric(rank, world, master_ip, port) != 0 { fail LoadError { msg: "bc_fabric_init failed" } }
+    let w = load_rank_weights(pack_dir, rank, world, dense_fp8, true)?
+    let tok = if rank == 0 {
+        load_tekken(tekken_path)?
+    } else {
+        TekkenTokenizer {
+            num_special: 0, vocab_bytes: [], special_strs: [], special_ids: [], id_to_special: [], ht_rank: [],
+        }
+    }
+    let plan = build_block_plan()
+    let st = create_kv_state(max_ctx, world, true)
+    let cache = create_prefix_cache(world, PREFIX_MAX_CKPTS)
+    let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
+    let verify = create_work_bufs(VERIFY_MAX, max_ctx, world)
+    let b1 = create_work_bufs(1, max_ctx, world)
+    let d_h = BlCuda.alloc(H.to_u64() * 2)
+    assert d_h != 0
+    let texts: Vec<str> = [
+        "Explain rainfall in the Pacific Northwest.",
+        "Explain how cities keep water flowing during power outages. Give at least five detailed examples with tradeoffs.",
+        "Write a complete Rust implementation of an LRU cache with generics and unit tests. Explain the complexity.",
+        "How many subsets of {1,2,...,20} have a sum divisible by 5? Give a rigorous proof with two methods.",
+    ]
+    let labels: Vec<str> = ["warmup", "prose", "code", "math"]
+    for i in 0..texts.len() {
+        let pr: Vec<i64> = []
+        let plen: Vec<i32> = [0]
+        if rank == 0 {
+            pr = encode_chat_messages(tok, [ChatMsg { role: "user", content: texts[i].clone() }])
+            plen[0] = pr.len().to_i32()
+        }
+        if BlFabric.bcast_i32(mut plen, 1, 0) != 0 { fail LoadError { msg: "length broadcast failed" } }
+        let ids32: Vec<i32> = Vec.filled(plen[0].to_u64(), 0)
+        if rank == 0 {
+            for k in 0..pr.len() { ids32[k] = pr[k].to_i32() }
+        }
+        if BlFabric.bcast_i32(mut ids32, plen[0].to_i64(), 0) != 0 { fail LoadError { msg: "token broadcast failed" } }
+        if rank != 0 { for id in ids32 { pr.push(id.to_i64()) } }
+        let count = if i == 0 { 96 } else { n_gen }
+        let nr = if i == 0 { 1 } else { repeats }
+        let gold: Vec<i32> = []
+        if plain && i != 0 {
+            prefix_cache_clear(mut cache)
+            gold = replay_one(w, st, mut cache, b1, verify, b_pf, plan, pr, count, false, d_h, labels[i], 0)?
+        }
+        for j in 0..nr.to_u64() {
+            prefix_cache_clear(mut cache)
+            let ids = replay_one(w, st, mut cache, b1, verify, b_pf, plan, pr, count, true, d_h, labels[i], j.to_i32() + 1)?
+            if gold.len() > 0 { compare_ids(gold, ids, labels[i])? } else { gold = ids }
+        }
+    }
+    assert BlFabric.barrier() == 0
+    assert BlCuda.free(d_h) == 0
+    free_prefix_cache(cache)
+    free_work_bufs(b1); free_work_bufs(verify); free_work_bufs(b_pf)
+    free_kv_state(st); free_weights(w)
+    assert BlFabric.close() == 0
+    0
+}
+
+// Exercise the actual server cache selection, sparse KV and GDP state after
+// switches, edits, partial chunks and retries. Test every rank's hidden row.
+pub fn cache_cases(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>, d_h: u64, prime: bool
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let states: Vec<KvState> = []
+    let caches: Vec<PrefixCache> = []
+    for i in 0..2u64 {
+        states.push(create_kv_state(b_pf.max_ctx, w.tp_size, prime))
+        caches.push(create_prefix_cache(w.tp_size, 4))
+    }
+    let nbytes = H.to_u64() * 2
+    let len: i32 = if b_pf.max_ctx > 2329 { 2329 } else { 2081 }
+    let a: Vec<i64> = [BOS_TOKEN]
+    for i in 1..len.to_u64() { a.push((2000 + (i * 37 % 10007)).to_i64()) }
+    let b: Vec<i64> = [BOS_TOKEN]
+    for i in 1..73u64 { b.push((3000 + i * 41).to_i64()) }
+    let before = a[0..(len - 3).to_u64()].to_vec()
+    let c: Vec<i64> = [BOS_TOKEN, 3301, 3302, 3303, 3304, 3305, 3306, 3307, 3308, 3309]
+    let edited = a.clone()
+    edited[len.to_u64() - 1] = 23112
+    let gold: Vec<u8> = Vec.filled(nbytes, 0)
+    let expected: Vec<i32> = [0, 0, len, 0, len, 0, 0, len - 3, len, len - 3, len, len]
+    let first: i32 = -1
+    for step in 0..expected.len() {
+        if step == 6 {
+            for i in 0..caches.len() { prefix_cache_clear(mut caches[i]) }
+        }
+        let pr = if step == 1 || step == 5 { b.clone() }
+            else if step == 3 { c.clone() }
+            else if step == 6 { before.clone() }
+            else if step == 9 || step == 11 { edited.clone() }
+            else { a.clone() }
+        let t0 = BlCuda.timer_ns()
+        let slot = prefix_select(mut caches, states, pr, step + 1)
+        let hit: i32 = 0
+        let seed = lockstep_prefill(w, states[slot], mut caches[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        if BlCuda.sync() != 0 { fail LoadError { msg: "cache test sync failed" } }
+        let ms = (BlCuda.timer_ns() - t0).to_f64() / 1000000.0
+        if w.rank == 0 {
+            std.sys.Stdio.write_out("CACHE_TEST step=$step bank=$slot prompt=${pr.len()} hit=$hit expected=${expected[step]} ms=$ms seed=$seed\n")?
+        }
+        if hit != expected[step] { fail LoadError { msg: "cache hit mismatch step $step" } }
+        if pr.len() == a.len() && step != 9 && step != 11 {
+            let row: Vec<u8> = Vec.filled(nbytes, 0)
+            if BlCuda.download_u8(mut row, d_h, nbytes) != 0 { fail LoadError { msg: "cache test download failed" } }
+            if step == 0 {
+                gold = row
+                first = seed
+            } else {
+                if seed != first { fail LoadError { msg: "cache seed mismatch" } }
+                for k in 0..nbytes {
+                    if row[k] != gold[k] {
+                        std.sys.Stdio.write_out("CACHE_MISMATCH rank=${w.rank} step=$step offset=$k\n")?
+                        fail LoadError { msg: "cache hidden row mismatch" }
+                    }
+                }
+            }
+        }
+        // Deliberately overwrite the active rolling states with a real decode step.
+        let _ = forward_step_greedy(w, states[slot], b1, plan, [seed.to_i64()], pr.len().to_i32(), true, false)
+    }
+    for cache in caches { free_prefix_cache(cache) }
+    for st in states { free_kv_state(st) }
+    if w.rank == 0 { std.sys.Stdio.write_out("CACHE_TEST_PASS\n")? }
+}
+
+// Compare the entire live causal state with a separate cold 1,024-row run.
+// This catches cache corruption that would leave the very first argmax intact.
+priv fn raw_equal(a: u64, b: u64, size: u64, label: str) needs { BlCuda } fails { LoadError } {
+    if size == 0 { return }
+    let x: Vec<u8> = Vec.filled(size, 0)
+    let y: Vec<u8> = Vec.filled(size, 0)
+    assert BlCuda.download_u8(mut x, a, size) == 0
+    assert BlCuda.download_u8(mut y, b, size) == 0
+    for i in 0..size {
+        if x[i] != y[i] { fail LoadError { msg: "state mismatch in $label at byte $i" } }
+    }
+}
+
+pub fn state_cases(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>, d_h: u64, prime: bool
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let base = create_work_bufs(PREFILL_BASE, b_pf.max_ctx, w.tp_size)
+    let gold = create_kv_state(b_pf.max_ctx, w.tp_size, prime)
+    let no_cache = create_prefix_cache(w.tp_size, 0)
+    let anchor = BlCuda.alloc(H.to_u64() * 2)
+    assert anchor != 0
+    let states: Vec<KvState> = []
+    let banks: Vec<PrefixCache> = []
+    for _ in 0..PREFIX_BANKS.to_u64() {
+        states.push(create_kv_state(b_pf.max_ctx, w.tp_size, prime))
+        banks.push(create_prefix_cache(w.tp_size, PREFIX_MAX_CKPTS))
+    }
+    let stream: Vec<i64> = [BOS_TOKEN]
+    for i in 1..8256u64 { stream.push((2000 + ((i * 293 + 137) % 41257)).to_i64()) }
+    stream[2176] = SYS_END
+    stream[2255] = INST_START
+    let lens: Vec<i32> = [
+        1, 5, 8, 9, 10, 33, 1024, 1025, 1028, 1032, 1033, 1034, 1041, 1050,
+        2049, 2329, 2177, 2255, 2329, 2329, 2329, 4095, 4096, 4097, 4104, 4105, 4106,
+        8192, 8193, 8195, 8200, 8201, 8224, 8225, 8228, 8236, 8256, 8256,
+    ]
+    let cases: i32 = 0
+    for step in 0..lens.len() {
+        let len = lens[step]
+        if len > b_pf.max_ctx { continue }
+        let pr = stream[0..len.to_u64()].to_vec()
+        if step == 18 { pr[2256] = 3487 }
+        if step == 19 { pr[2190] = 3391 }
+        // Exercise a single long cold chunk, its internal checkpoints and
+        // a subsequent edit independently of the small incremental cases.
+        if step == 15 || len == 4095 || len == 8192 {
+            for j in 0..banks.len() { prefix_cache_clear(mut banks[j]) }
+        }
+        let slot = prefix_select(mut banks, states, pr, step + 1)
+        let hit: i32 = 0
+        let ref_hit: i32 = 0
+        let st = states[slot]
+        let seed = lockstep_prefill(w, st, mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut ref_hit)
+        if w.rank == 0 { std.sys.Stdio.write_out("STATE_TEST step=$step len=$len hit=$hit seed=$seed ref=$expected\n")? }
+        if seed != expected || ref_hit != 0 { fail LoadError { msg: "state test seed mismatch step $step" } }
+        if step == 16 || step == 19 { assert hit == 2177 }
+        if step == 17 || step == 18 { assert hit == 2255 }
+        if step == 20 { assert hit == 2329 }
+        raw_equal(d_h, anchor, H.to_u64() * 2, "hidden")?
+        raw_equal(st.gdp_conv[0], gold.gdp_conv[0], no_cache.conv_bytes_layer * N_GDP.to_u64(), "conv")?
+        raw_equal(st.gdp_ssm[0], gold.gdp_ssm[0], no_cache.ssm_bytes_layer * N_GDP.to_u64(), "ssm")?
+        let kv = DSA_FP8_ROW_BYTES.to_u64()
+        let ik = IDX_ROW_BYTES.to_u64()
+        for i in 0..N_DSA.to_u64() {
+            raw_equal(st.dsa_kv[i], gold.dsa_kv[i], len.to_u64() * kv, "dsa_kv $i")?
+            raw_equal(st.idx_k[i], gold.idx_k[i], len.to_u64() * ik, "idx_k $i")?
+        }
+        if prime {
+            raw_equal(st.mtp_kv, gold.mtp_kv, (len - 1).to_u64() * kv, "mtp_kv")?
+            raw_equal(st.mtp_idx_k, gold.mtp_idx_k, (len - 1).to_u64() * ik, "mtp_idx_k")?
+        }
+        cases += 1
+    }
+    // The direct/split softmax transition at 1024 is numerically
+    // observable. The old four-row verifier diverged at token 50 here.
+    if prime {
+        let verify = create_work_bufs(VERIFY_MAX, b_pf.max_ctx, w.tp_size)
+        let cross: Vec<i64> = [BOS_TOKEN, INST_START]
+        for k in 2..1020u64 { cross.push((1000 + ((k * 131 + 17) % 20000)).to_i64()) }
+        cross.push(INST_END)
+        let plain = replay_one(w, gold, mut no_cache, b1, verify, base, plan, cross, 128, false,
+                               anchor, "cross", 0)?
+        prefix_cache_clear(mut banks[0])
+        let draft = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 128, true,
+                               d_h, "cross", 1)?
+        compare_ids(plain, draft, "cross")?
+        if draft[0] == THINK_START { assert banks[0].has_marker }
+        let retry = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 128, true,
+                               d_h, "cross", 2)?
+        compare_ids(plain, retry, "marker retry")?
+        cross.push(INST_START)
+        cross.push(5021)
+        cross.push(INST_END)
+        let follow = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 64, true,
+                                d_h, "follow", 1)?
+        let cold = replay_one(w, gold, mut no_cache, b1, verify, base, plan, cross, 64, false,
+                              anchor, "follow", 0)?
+        compare_ids(cold, follow, "marker invalidation")?
+        free_work_bufs(verify)
+    }
+
+    for bank in banks { free_prefix_cache(bank) }
+    for st in states { free_kv_state(st) }
+    free_prefix_cache(no_cache)
+    free_kv_state(gold)
+    free_work_bufs(base)
+    assert BlCuda.free(anchor) == 0
+    if w.rank == 0 { std.sys.Stdio.write_out("STATE_TEST_PASS cases=$cases\n")? }
+}

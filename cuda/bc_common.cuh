@@ -92,6 +92,19 @@ __device__ __forceinline__ uint8_t bc_f32_to_fp8_e4m3(float v) {
     return f.__x;
 }
 
+// Warp-cooperative load of a row-major 16x16 BF16 tile from padded
+// shared memory. Register order is TL, BL, TR, BR for m16n8k16.
+template<int STRIDE>
+__device__ __forceinline__ uint4 bc_load_tile(const __nv_bfloat16 (*tile)[STRIDE],
+                                              int row, int col, int lane) {
+    const auto* p = &tile[row + (lane & 15)][col + (lane >> 4) * 8];
+    unsigned addr = (unsigned)__cvta_generic_to_shared(p);
+    uint4 result;
+    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+        : "=r"(result.x), "=r"(result.y), "=r"(result.z), "=r"(result.w) : "r"(addr));
+    return result;
+}
+
 __device__ __forceinline__ void bc_mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -104,3 +117,7 @@ __device__ __forceinline__ void bc_mma_m16n8k16_bf16(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
 }
+
+// Host dispatch only. A resumed <=8-row suffix can belong to a wider prefill
+// matrix. This engine drives one stream per CPU worker.
+extern thread_local bool bc_wide_suffix;

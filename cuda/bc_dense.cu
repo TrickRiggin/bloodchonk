@@ -26,7 +26,7 @@ __global__ void bc_gemv_small_kernel(
     float clamp_scale,
     float inv_clamp_scale
 ) {
-    const int32_t row = (int32_t)blockIdx.x * 4 + (int32_t)(threadIdx.x >> 5);
+    const int32_t row = ((int32_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int32_t lane = threadIdx.x & 31;
     if (row >= N) return;
 
@@ -349,6 +349,168 @@ __global__ void bc_gemm_mma_kernel(
     }
 }
 
+// Aligned prefill path. Stage the next tile as the current tile is consumed.
+// K advances in exactly the same m16n8k16 order as the general tail kernel.
+template <int BM, int BN, int BK, int NT, bool FP8>
+__device__ __forceinline__ void bc_stage_tile(
+    const __nv_bfloat16* x, const void* w, __nv_bfloat16 (*a)[BK+8],
+    __nv_bfloat16 (*b)[BK+8], int k, int off, int rows
+) {
+    int tid = threadIdx.x;
+    #pragma unroll
+    for (int i = 0; i < BM * BK / 8 / NT; ++i) {
+        int vec = i * NT + tid;
+        int row = vec / (BK / 8), col = (vec % (BK / 8)) * 8;
+        int source = min(row, rows - 1);
+        unsigned smem = (unsigned)__cvta_generic_to_shared(&a[row][col]);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                    "r"(smem), "l"(x + source * k + off + col) : "memory");
+    }
+    if constexpr (!FP8) {
+        #pragma unroll
+        for (int i = 0; i < BN * BK / 8 / NT; ++i) {
+            int vec = i * NT + tid;
+            int row = vec / (BK / 8), col = (vec % (BK / 8)) * 8;
+            unsigned smem = (unsigned)__cvta_generic_to_shared(&b[row][col]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                         "r"(smem), "l"((const __nv_bfloat16*)w + row * k + off + col) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int BN, int BK, int NT>
+__device__ __forceinline__ void bc_unpack_weights(
+    const uint4* src, __nv_bfloat16 (*b)[BK + 8]) {
+    #pragma unroll
+    for (int i = 0; i < BN * BK / 16 / NT; ++i) {
+        int vec = i * NT + threadIdx.x;
+        int row = vec / (BK / 16), col = (vec % (BK / 16)) * 16;
+        const uint16_t* v = reinterpret_cast<const uint16_t*>(&src[i]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            *reinterpret_cast<__nv_bfloat162*>(&b[row][col + 2 * j]) =
+                __float22bfloat162_rn(bc_fp8x2_to_f32x2(v[j]));
+        }
+    }
+}
+
+template<int BM, int BN, int BK, int WM, int WN, bool FP8, bool ACT>
+__global__ void bc_prefill_mma_kernel(
+    const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, const float* __restrict__ scales,
+    __nv_bfloat16* __restrict__ y, int m, int n, int k, float cs, float inv_cs
+) {
+    constexpr int NT = (BM / WM) * (BN / WN) * 32;
+    static_assert(BM * BK % (8 * NT) == 0 && BN * BK % (16 * NT) == 0);
+    __shared__ __align__(16) __nv_bfloat16 a[2][BM][BK + 8];
+    __shared__ __align__(16) __nv_bfloat16 b[2][BN][BK + 8];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int r0 = blockIdx.x * BM, c0 = blockIdx.y * BN;
+    int wr = (warp / (BN / WN)) * WM, wc = (warp % (BN / WN)) * WN;
+    x += (int64_t)r0 * k;
+    const uint8_t* wbase = (const uint8_t*)w + (int64_t)c0 * k * (FP8 ? 1 : 2);
+    float acc[WM / 16][WN / 8][4] = {};
+    uint4 raw[BN * BK / 16 / NT];
+    auto load = [&](int off) {
+        #pragma unroll
+        for (int i = 0; i < BN * BK / 16 / NT; ++i) {
+            int vec = i * NT + threadIdx.x;
+            int row = vec / (BK / 16), col = (vec % (BK / 16)) * 16;
+            raw[i] = *reinterpret_cast<const uint4*>(wbase + row * k + off + col);
+        }
+    };
+    if constexpr (FP8) load(0);
+    bc_stage_tile<BM, BN, BK, NT, FP8>(x, wbase, a[0], b[0], k, 0, m - r0);
+    if constexpr (FP8) bc_unpack_weights<BN, BK, NT>(raw, b[0]);
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    int phase = 0;
+    for (int start = 0; start < k; start += BK) {
+        bool next = start + BK < k;
+        if (next) {
+            if constexpr (FP8) load(start + BK);
+            bc_stage_tile<BM, BN, BK, NT, FP8>(x, wbase, a[phase ^ 1], b[phase ^ 1], k, start + BK, m - r0);
+        }
+        #pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint4 aa[WM / 16], bb[WN / 16];
+            #pragma unroll
+            for (int i = 0; i < WM / 16; ++i) aa[i] = bc_load_tile(a[phase], wr + i * 16, kk, lane);
+            #pragma unroll
+            for (int j = 0; j < WN / 16; ++j) bb[j] = bc_load_tile(b[phase], wc + j * 16, kk, lane);
+            #pragma unroll
+            for (int i = 0; i < WM / 16; ++i) {
+                #pragma unroll
+                for (int j = 0; j < WN / 16; ++j) {
+                    float* lo = acc[i][2*j];
+                    float* hi = acc[i][2*j+1];
+                    auto f = aa[i], g = bb[j];
+                    bc_mma_m16n8k16_bf16(lo[0],lo[1],lo[2],lo[3],f.x,f.y,f.z,f.w,g.x,g.z);
+                    bc_mma_m16n8k16_bf16(hi[0],hi[1],hi[2],hi[3],f.x,f.y,f.z,f.w,g.y,g.w);
+                }
+            }
+        }
+        phase ^= 1;
+        if (next) {
+            if constexpr (FP8) bc_unpack_weights<BN, BK, NT>(raw, b[phase]);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < WN / 8; ++j) {
+        int col = c0 + wc + j * 8 + (lane & 3) * 2;
+        float2 scale = FP8 ? *reinterpret_cast<const float2*>(scales + col) : make_float2(1, 1);
+        #pragma unroll
+        for (int i = 0; i < WM / 16; ++i) {
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                int row = r0 + wr + i * 16 + lane / 4 + 8 * half;
+                if (row >= m) continue;
+                float u = acc[i][j][half*2] * scale.x;
+                float v = acc[i][j][half*2+1] * scale.y;
+                if constexpr (ACT) {
+                    u = bc_clamped_relu2_f32(u, cs, inv_cs);
+                    v = bc_clamped_relu2_f32(v, cs, inv_cs);
+                }
+                *reinterpret_cast<__nv_bfloat162*>(y + (int64_t)row * n + col) =
+                    __float22bfloat162_rn(make_float2(u, v));
+            }
+        }
+    }
+}
+
+// Partial vectors can also misalign every subsequent row. Preserve the
+// vector kernel's lane assignment and sequential FMA order for such tails.
+template<bool FP8, bool FLOAT_OUT, bool ACT>
+__global__ void bc_gemv_tail_kernel(
+    const __nv_bfloat16* x, const void* w, const float* scale, void* y,
+    int n, int k, float clamp, float inv_clamp
+) {
+    constexpr int V = FP8 ? 16 : 8;
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    int m = blockIdx.y;
+    if (row >= n) return;
+    float acc = 0;
+    for (int base = lane * V; base < k; base += V * 32) {
+        for (int j = base; j < min(base + V, k); ++j) {
+            int64_t offset = (int64_t)row * k + j;
+            float weight = FP8 ? bc_fp8_e4m3_to_f32(((const uint8_t*)w)[offset])
+                               : __bfloat162float(((const __nv_bfloat16*)w)[offset]);
+            acc = fmaf(weight, __bfloat162float(x[(int64_t)m * k + j]), acc);
+        }
+    }
+    acc = bc_warp_sum(acc);
+    if (!lane) {
+        if constexpr (FP8) acc *= scale[row];
+        if constexpr (ACT) acc = bc_clamped_relu2_f32(acc, clamp, inv_clamp);
+        int64_t pos = (int64_t)m * n + row;
+        if constexpr (FLOAT_OUT) ((float*)y)[pos] = acc;
+        else ((__nv_bfloat16*)y)[pos] = __float2bfloat16_rn(acc);
+    }
+}
+
 template<bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
 static int32_t dispatch_linear(
     const __nv_bfloat16* X, const void* W, const float* W_scale, void* Y,
@@ -357,15 +519,41 @@ static int32_t dispatch_linear(
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     cudaStream_t st = bc_get_stream();
     float inv_cs = (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f;
-    if (M == 1) {
-        int blocks = (N + 3) / 4;
-        bc_gemv_small_kernel<1, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
-    } else if (M <= 4) {
-        int blocks = (N + 3) / 4;
-        bc_gemv_small_kernel<4, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
-    } else if (M <= 8) {
-        int blocks = (N + 3) / 4;
-        bc_gemv_small_kernel<8, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
+    const bool wide = bc_wide_suffix;
+    // With just 40 decay/beta rows a four-warp block would occupy only
+    // ten SMs. Spread those long dot products, preserving the lane order.
+    const int threads = !IS_FP8 && N <= 64 ? 32 : 128;
+    const int blocks = (N + threads / 32 - 1) / (threads / 32);
+    if (!wide && M <= 8 && (K % (IS_FP8 ? 16 : 8) || ((uintptr_t)X | (uintptr_t)W) % 16)) {
+        bc_gemv_tail_kernel<IS_FP8, OUT_F32, APPLY_ACT><<<dim3(blocks, M), threads, 0, st>>>(
+            X, W, W_scale, Y, N, K, clamp_scale, inv_cs);
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
+    if constexpr (!OUT_F32) {
+        // Narrow suffixes need enough CTAs to cover all SMs. Large batches
+        // get more reuse from each 128x128 tile; pad only the final row tile.
+        if ((M > 8 || wide) && M <= 16 && N % 32 == 0 && K % 64 == 0) {
+            bc_prefill_mma_kernel<16, 32, 64, 16, 16, IS_FP8, APPLY_ACT><<<dim3(1, N/32), 64, 0, st>>>(
+                X, W, W_scale, (__nv_bfloat16*)Y, M, N, K, clamp_scale, inv_cs);
+            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        }
+        if (M > 16 && M <= 64 && N % 64 == 0 && K % 64 == 0) {
+            bc_prefill_mma_kernel<32, 64, 64, 32, 32, IS_FP8, APPLY_ACT><<<dim3((M+31)/32, N/64), 64, 0, st>>>(
+                X, W, W_scale, (__nv_bfloat16*)Y, M, N, K, clamp_scale, inv_cs);
+            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        }
+        if ((M % 128 == 0 || M >= 512) && N % 128 == 0 && K % 32 == 0) {
+            bc_prefill_mma_kernel<128, 128, 32, 64, 32, IS_FP8, APPLY_ACT><<<dim3((M+127)/128, N/128), 256, 0, st>>>(
+                X, W, W_scale, (__nv_bfloat16*)Y, M, N, K, clamp_scale, inv_cs);
+            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        }
+    }
+    if (!wide && M == 1) {
+        bc_gemv_small_kernel<1, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, threads, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
+    } else if (!wide && M <= 4) {
+        bc_gemv_small_kernel<4, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, threads, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
+    } else if (!wide && M <= 8) {
+        bc_gemv_small_kernel<8, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, threads, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
     } else {
         dim3 grid((M + 63) / 64, (N + 63) / 64);
         bc_gemm_mma_kernel<IS_FP8, OUT_F32, APPLY_ACT><<<grid, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);

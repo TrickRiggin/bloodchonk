@@ -323,6 +323,134 @@ __global__ void bc_concat2_bf16_kernel(
     }
 }
 
+// Write once, then use the *rounded* streams for the following block's
+// mixer and optional shortcut read. The reduction tree and BF16 boundaries
+// match bc_wide_write + bc_wide_read_rmsnorm, including the last half tile.
+template<int READS, bool EXTRA>
+__global__ void bc_wide_transition_kernel(
+    __nv_bfloat16* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ update, const __nv_bfloat16* __restrict__ extra,
+    const float* write, const float* retention, float forget,
+    const float* read0, const __nv_bfloat16* norm0, __nv_bfloat16* out0,
+    const float* read1, const __nv_bfloat16* norm1, __nv_bfloat16* out1,
+    float eps
+) {
+    constexpr int H = 5632, STEPS = (H + 1023) / 1024;
+    int tid = threadIdx.x, row = blockIdx.x;
+    int warp = tid / 32, lane = tid % 32;
+    float w[3], r[3], f[READS][3];
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        w[s] = 2.0f * bc_sigmoid_f32(write[s]);
+        r[s] = 1.0f - forget * bc_sigmoid_f32(-retention[s]);
+        f[0][s] = __bfloat162float(__float2bfloat16_rn(bc_sigmoid_f32(read0[s])));
+        if constexpr (READS == 2)
+            f[1][s] = __bfloat162float(__float2bfloat16_rn(bc_sigmoid_f32(read1[s])));
+    }
+    float ss[READS] = {};
+    __nv_bfloat162 mixed[READS][STEPS][2];
+    #pragma unroll
+    for (int t = 0; t < STEPS; ++t) {
+        int c = 1024 * t + tid * 4;
+        if (c < H) {
+            int off = row * H + c;
+            uint2 u = *reinterpret_cast<const uint2*>(update + off);
+            uint2 e;
+            if constexpr (EXTRA) e = *reinterpret_cast<const uint2*>(extra + off);
+            uint2 v[3];
+            #pragma unroll
+            for (int s = 0; s < 3; ++s)
+                v[s] = *reinterpret_cast<const uint2*>(streams + (row*3 + s) * H + c);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float2 z = __bfloat1622float2(reinterpret_cast<__nv_bfloat162*>(&u)[j]);
+                if constexpr (EXTRA) {
+                    float2 b = __bfloat1622float2(reinterpret_cast<__nv_bfloat162*>(&e)[j]);
+                    z.x += b.x;
+                    z.y += b.y;
+                }
+                float2 x[3];
+                #pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    auto& pair = reinterpret_cast<__nv_bfloat162*>(&v[s])[j];
+                    float2 a = __bfloat1622float2(pair);
+                    pair = __float22bfloat162_rn(make_float2(fmaf(z.x, w[s], a.x * r[s]),
+                                                              fmaf(z.y, w[s], a.y * r[s])));
+                    x[s] = __bfloat1622float2(pair);
+                }
+                #pragma unroll
+                for (int a = 0; a < READS; ++a) {
+                    auto v = __float22bfloat162_rn(make_float2(
+                        f[a][0]*x[0].x + f[a][1]*x[1].x + f[a][2]*x[2].x,
+                        f[a][0]*x[0].y + f[a][1]*x[1].y + f[a][2]*x[2].y));
+                    mixed[a][t][j] = v;
+                    float2 y = __bfloat1622float2(v);
+                    ss[a] = fmaf(y.x, y.x, fmaf(y.y, y.y, ss[a]));
+                }
+            }
+            #pragma unroll
+            for (int s = 0; s < 3; ++s)
+                *reinterpret_cast<uint2*>(streams + (row*3 + s) * H + c) = v[s];
+        }
+    }
+    __shared__ float tmp[READS][8];
+    #pragma unroll
+    for (int a = 0; a < READS; ++a) {
+        float sum = bc_warp_sum(ss[a]);
+        if (lane == 0) tmp[a][warp] = sum;
+    }
+    __syncthreads();
+    if (warp < READS) {
+        float sum = bc_warp_sum(lane < 8 ? tmp[warp][lane] : 0.0f);
+        if (lane == 0) tmp[warp][0] = rsqrtf(sum / (float)H + eps);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int a = 0; a < READS; ++a) {
+        float inv = tmp[a][0];
+        auto* out = (a ? out1 : out0) + row * H;
+        auto* norm = a ? norm1 : norm0;
+        #pragma unroll
+        for (int t = 0; t < STEPS; ++t) {
+            int c = t * 1024 + tid * 4;
+            if (c < H) {
+                uint2 b = *reinterpret_cast<const uint2*>(norm + c);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    auto& pair = reinterpret_cast<__nv_bfloat162*>(&b)[j];
+                    float2 scale = __bfloat1622float2(pair);
+                    float2 v = __bfloat1622float2(mixed[a][t][j]);
+                    pair = __float22bfloat162_rn(make_float2(v.x * inv * scale.x, v.y * inv * scale.y));
+                }
+                *reinterpret_cast<uint2*>(out + c) = b;
+            }
+        }
+    }
+}
+
+extern "C" int32_t bc_wide_transition(
+    uint64_t streams, uint64_t update, uint64_t extra, uint64_t write, uint64_t retention, float forget,
+    uint64_t read0, uint64_t norm0, uint64_t out0, uint64_t read1, uint64_t norm1, uint64_t out1,
+    float eps, int32_t m, int32_t h
+) {
+    if (h != 5632) return -1;
+    auto launch = [&](auto kernel) {
+        kernel<<<m, 256, 0, bc_get_stream()>>>(
+            (__nv_bfloat16*)streams, (const __nv_bfloat16*)update, (const __nv_bfloat16*)extra,
+            (const float*)write, (const float*)retention, forget,
+            (const float*)read0, (const __nv_bfloat16*)norm0, (__nv_bfloat16*)out0,
+            (const float*)read1, (const __nv_bfloat16*)norm1, (__nv_bfloat16*)out1, eps);
+    };
+    if (extra) {
+        if (out1) launch(bc_wide_transition_kernel<2, true>);
+        else launch(bc_wide_transition_kernel<1, true>);
+    } else {
+        if (out1) launch(bc_wide_transition_kernel<2, false>);
+        else launch(bc_wide_transition_kernel<1, false>);
+    }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
 extern "C" {
 
 int32_t bc_embed_wide_init(uint64_t d_tokens_i64, int32_t m, int32_t h, uint64_t d_embed_bf16, uint64_t d_streams_bf16) {

@@ -321,7 +321,7 @@ priv fn load_linear_tensor(
         let _ = BlCuda.free(tmp)
         fail LoadError { msg: "bf16_to_fp8_rows failed for $name" }
     }
-    let _ = BlCuda.sync()
+    if BlCuda.sync() != 0 { fail LoadError { msg: "GPU failure while loading weights" } }
     let _ = BlCuda.free(tmp)
     allocs.push(p_fp8)
     allocs.push(p_sc)
@@ -533,7 +533,7 @@ pub fn load_rank_weights(
     }
 
     let _ = BlCuda.mmap_close(mm)
-    let _ = BlCuda.sync()
+    if BlCuda.sync() != 0 { fail LoadError { msg: "GPU failure while loading weights" } }
     ModelWeights {
         tp_size: tp_size,
         rank: rank,

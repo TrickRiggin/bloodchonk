@@ -13,6 +13,12 @@
 
 static cudaStream_t g_stream = nullptr;
 static bool g_mem_init = false;
+thread_local bool bc_wide_suffix = false;
+
+extern "C" int32_t bc_prefill_wide(int32_t enabled) {
+    bc_wide_suffix = enabled != 0;
+    return 0;
+}
 
 struct MmapHandle {
     int      fd;
@@ -178,6 +184,12 @@ int32_t bc_zero(uint64_t dptr, uint64_t bytes) {
 int32_t bc_copy_d2d(uint64_t dst, uint64_t src, uint64_t bytes) {
     if (bytes == 0) return 0;
     return (cudaMemcpyAsync((void*)dst, (const void*)src, (size_t)bytes, cudaMemcpyDeviceToDevice, g_stream) == cudaSuccess) ? 0 : -1;
+}
+
+// Pack a contiguous range from each row on the inference stream (MTP input sharding).
+int32_t bc_copy_columns(uint64_t dst, uint64_t src, uint64_t width, uint64_t pitch, uint64_t rows) {
+    return cudaMemcpy2DAsync((void*)dst, width, (const void*)src, pitch, width, rows,
+                             cudaMemcpyDeviceToDevice, g_stream) == cudaSuccess ? 0 : -1;
 }
 
 int32_t bc_fill_i64(uint64_t dptr, int64_t val, int64_t count) {

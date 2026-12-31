@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sync /home/austin/AI/bloodchonk to DGX Sparks and build/test natively on ARM64 + GB10 sm_121a.
+# Sync BloodChonk to DGX Sparks and build/test natively on ARM64 + GB10 sm_121a.
 set -euo pipefail
 
 LOCAL_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -10,8 +10,27 @@ CUDA_SRCS="cuda/bc_fabric.cu cuda/bc_mem.cu cuda/bc_resid.cu cuda/bc_dense.cu cu
 sync_one() {
   local h="$1"
   ssh -o BatchMode=yes "$h" "mkdir -p ~/bloodchonk/cuda/build"
-  tar -C "$LOCAL_ROOT" --exclude='.git' --exclude='ref' --exclude='cuda/build' --exclude='__pycache__' --exclude='bloodchonk_bin' -cf - . \
+  (cd "$LOCAL_ROOT" && tar -cf - *.blood cuda/*.cu cuda/*.cuh tests/*.py) \
     | ssh -o BatchMode=yes "$h" "tar -C ~/bloodchonk -xf -"
+}
+
+# A bare "wait" discards background errors. Check every node, even on failure.
+wait_all() {
+  local failed=0 pid
+  for pid in "${jobs_to_wait[@]}"; do
+    if ! wait "$pid"; then failed=1; fi
+  done
+  jobs_to_wait=()
+  return "$failed"
+}
+
+jobs_to_wait=()
+sync_all() {
+  for h in "${SPARKS[@]}"; do
+    sync_one "$h" &
+    jobs_to_wait+=($!)
+  done
+  wait_all
 }
 
 cmd="${1:-sync}"
@@ -19,9 +38,8 @@ shift || true
 
 case "$cmd" in
   sync)
-    for h in "${SPARKS[@]}"; do sync_one "$h" & done
-    wait
-    echo "Synced /home/austin/AI/bloodchonk to all 4 Sparks."
+    sync_all
+    echo "Synced BloodChonk to all 4 Sparks."
     ;;
   build-willow)
     sync_one willow
@@ -38,25 +56,26 @@ EOF
     ;;
   test-kernels)
     sync_one willow
+    # Optional absolute path to a remote Python with NumPy.
+    TEST_PYTHON="$(printf '%q' "${BLOODCHONK_TEST_PYTHON:-python3}")"
     ssh -o BatchMode=yes willow "bash -s" <<EOF
 set -euo pipefail
 export PATH="\$HOME/.blood/bin:/usr/local/cuda/bin:\$PATH"
 export LD_LIBRARY_PATH="\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}"
 cd ~/bloodchonk
-python3 tests/test_kernels.py
+$TEST_PYTHON tests/test_kernels.py
 EOF
     ;;
   build-blood)
-    for h in "${SPARKS[@]}"; do sync_one "$h" & done
-    wait
+    sync_all
     for h in "${SPARKS[@]}"; do
       ssh -o BatchMode=yes "$h" 'export PATH="$HOME/.blood/bin:$PATH"; cd ~/bloodchonk && blood build --release -o bloodchonk_bin && echo "[$(hostname)] BLOOD_BUILD_OK"' &
+      jobs_to_wait+=($!)
     done
-    wait
+    wait_all
     ;;
   build)
-    for h in "${SPARKS[@]}"; do sync_one "$h" & done
-    wait
+    sync_all
     for h in "${SPARKS[@]}"; do
       ssh -o BatchMode=yes "$h" "bash -s" <<EOF &
 set -euo pipefail
@@ -68,62 +87,47 @@ nvcc -O3 -arch=sm_121a -Xcompiler -fPIC -shared -Xptxas -v \
 blood build --release -o bloodchonk_bin
 echo "[\$(hostname)] BUILD_OK"
 EOF
+      jobs_to_wait+=($!)
     done
-    wait
+    wait_all
     ;;
-  fabric-test)
-    PORT="${1:-29555}"
+  fabric-test|test-reductions|bench|prefill|state-test|replay)
+    # Quote on the remote side as well, including arbitrary benchmark text.
+    MODE=$cmd
+    case "$MODE" in
+      fabric-test|test-reductions)
+        PORT="${1:-29555}"
+        set --
+        ;;
+      bench)
+        PROMPT="${1:-Explain in 2 sentences why running a 422-billion-parameter MoE model across 4 DGX Sparks in Blood + CUDA is awesome.}"
+        PORT="${6:-29556}"
+        set -- "$PROMPT" "${2:-64}" "${3:-fp8}" "${4:-1}" "${5:-8192}"
+        ;;
+      prefill|state-test)
+        PORT="${4:-29558}"
+        set -- "${1:-fp8}" "${2:-1}" "${3:-16384}"
+        ;;
+      replay)
+        PORT="${6:-29559}"
+        set -- "${1:-256}" "${2:-2}" "${3:-1}" "${4:-fp8}" "${5:-131072}"
+        ;;
+    esac
     MASTER_IP="192.168.1.113"
-    PIDS=()
     for idx in 0 1 2 3; do
       h="${SPARKS[$idx]}"
-      ssh -o BatchMode=yes "$h" "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && ./bloodchonk_bin fabric-test $idx 4 $MASTER_IP $PORT" &
-      PIDS+=($!)
+      case "$MODE" in
+        fabric-test) printf -v remote_cmd '%q ' ./bloodchonk_bin "$MODE" "$idx" 4 "$MASTER_IP" "$PORT" ;;
+        test-reductions) printf -v remote_cmd '%q ' python3 tests/test_fabric.py "$idx" "$MASTER_IP" "$PORT" ;;
+        *)
+          printf -v args '%q ' "$idx" 4 "$MASTER_IP" "$PORT" "$@"
+          remote_cmd="./bloodchonk_bin $MODE \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $args"
+          ;;
+      esac
+      ssh -n -o BatchMode=yes "$h" "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && $remote_cmd" &
+      jobs_to_wait+=($!)
     done
-    FAIL=0
-    for p in "${PIDS[@]}"; do
-      if ! wait "$p"; then FAIL=1; fi
-    done
-    exit "$FAIL"
-    ;;
-  bench)
-    PROMPT="${1:-Explain in 2 sentences why running a 422-billion-parameter MoE model across 4 DGX Sparks in Blood + CUDA is awesome.}"
-    MAX_NEW="${2:-64}"
-    MODE="${3:-fp8}"
-    MTP="${4:-1}"
-    MAX_CTX="${5:-8192}"
-    PORT="${6:-29556}"
-    MASTER_IP="192.168.1.113"
-    PROMPT_Q="$(printf '%q' "$PROMPT")"
-    PIDS=()
-    for idx in 0 1 2 3; do
-      h="${SPARKS[$idx]}"
-      ssh -o BatchMode=yes "$h" "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && ./bloodchonk_bin bench \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $idx 4 $MASTER_IP $PORT $PROMPT_Q $MAX_NEW $MODE $MTP $MAX_CTX" &
-      PIDS+=($!)
-    done
-    FAIL=0
-    for p in "${PIDS[@]}"; do
-      if ! wait "$p"; then FAIL=1; fi
-    done
-    exit "$FAIL"
-    ;;
-  prefill)
-    MODE="${1:-fp8}"
-    MTP="${2:-1}"
-    MAX_CTX="${3:-16384}"
-    PORT="${4:-29558}"
-    MASTER_IP="192.168.1.113"
-    PIDS=()
-    for idx in 0 1 2 3; do
-      h="${SPARKS[$idx]}"
-      ssh -o BatchMode=yes "$h" "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && ./bloodchonk_bin prefill \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $idx 4 $MASTER_IP $PORT $MODE $MTP $MAX_CTX" &
-      PIDS+=($!)
-    done
-    FAIL=0
-    for p in "${PIDS[@]}"; do
-      if ! wait "$p"; then FAIL=1; fi
-    done
-    exit "$FAIL"
+    wait_all
     ;;
   serve)
     HTTP_PORT="${1:-18095}"
@@ -135,19 +139,32 @@ EOF
     for idx in 0 1 2 3; do
       h="${SPARKS[$idx]}"
       ssh -n -o BatchMode=yes "$h" "setsid bash -c 'export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && exec ./bloodchonk_bin serve \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $idx 4 $MASTER_IP $FPORT 127.0.0.1 $HTTP_PORT $MODE $MTP $MAX_CTX' > /tmp/bloodchonk_serve.log 2>&1 < /dev/null &" &
+      jobs_to_wait+=($!)
     done
-    wait
+    wait_all
     echo "Started BloodChonk 422B OpenAI server on willow:127.0.0.1:$HTTP_PORT (logs: /tmp/bloodchonk_serve.log on each Spark)"
     ;;
   stop-serve)
+    # Match the installed binary and its command, never a shell containing the pattern.
     for h in "${SPARKS[@]}"; do
-      ssh -o BatchMode=yes "$h" "pkill -f 'bloodchonk_bin serve' 2>/dev/null || true" &
+      ssh -o BatchMode=yes "$h" 'bash -s' <<'EOF' &
+set -euo pipefail
+pids=$(pgrep -u "$USER" -x bloodchonk_bin) || test "$?" = 1
+for pid in $pids; do
+  [[ "$(readlink "/proc/$pid/cwd")" == "$HOME/bloodchonk" ]] || continue
+  mapfile -d '' -t args < "/proc/$pid/cmdline"
+  [[ "${args[0]##*/}" == bloodchonk_bin && "${args[1]:-}" == serve ]] || continue
+  kill -TERM "$pid"
+  while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+  echo "[$(hostname)] stopped server PID $pid"
+done
+EOF
+      jobs_to_wait+=($!)
     done
-    wait
-    echo "Stopped BloodChonk servers on all 4 Sparks."
+    wait_all
     ;;
   *)
-    echo "Usage: $0 {sync|build-willow|test-kernels|build|fabric-test|bench|serve|stop-serve}"
+    echo "Usage: $0 {sync|build-willow|test-kernels|build-blood|build|fabric-test|test-reductions|bench|prefill|state-test|replay|serve|stop-serve}"
     exit 2
     ;;
 esac
