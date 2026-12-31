@@ -492,9 +492,22 @@ pub fn lockstep_decode_round(
     }
 }
 
+// On an exact retry, the first text can be available within a few
+// milliseconds. Send it with the role event so an intermediate TCP hop
+// cannot hold it behind the acknowledgement of a tiny initial header.
+priv fn send_event(fd: std.os.Fd, mut initial: str, event: str) needs { std.sys.Net } {
+    if !initial.is_empty() {
+        initial.push(event)
+        let _ = send_str(fd, initial)
+        initial = ""
+    } else {
+        let _ = send_str(fd, event)
+    }
+}
+
 priv fn emit_tok_rank0(
     tok: TekkenTokenizer, tid: i32, stream_sse: bool, client: std.os.Fd, prefix: str,
-    mut in_think: bool, mut pending_utf8: Vec<u8>, mut out_reas: str, mut out_cont: str
+    mut initial: str, mut in_think: bool, mut pending_utf8: Vec<u8>, mut out_reas: str, mut out_cont: str
 ) needs { std.sys.Net } {
     if tid == THINK_START { in_think = true; pending_utf8 = []; return }
     if tid == THINK_END { in_think = false; pending_utf8 = []; return }
@@ -509,13 +522,13 @@ priv fn emit_tok_rank0(
         out_reas.push(s)
         if stream_sse {
             let jr = std.json.encode(s)
-            let _ = send_str(client, make_sse(prefix, "{\"reasoning_content\":$jr}", "null"))
+            send_event(client, mut initial, make_sse(prefix, "{\"reasoning_content\":$jr}", "null"))
         }
     } else {
         out_cont.push(s)
         if stream_sse {
             let jc = std.json.encode(s)
-            let _ = send_str(client, make_sse(prefix, "{\"content\":$jc}", "null"))
+            send_event(client, mut initial, make_sse(prefix, "{\"content\":$jc}", "null"))
         }
     }
 }
@@ -616,16 +629,22 @@ pub fn cmd_serve(
                                 for t in prompt { p32.push(t.to_i32()) }
                                 assert BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) == 0
 
+                                let tr0 = BlCuda.timer_ns()
+                                let bank = prefix_select(mut caches, states, prompt, req_seq)
                                 let prefix = if creq.stream { sse_prefix(req_id, creq.model, created) } else { "" }
                                 let nodelay = creq.stream && stream_nodelay(client)
+                                let initial = ""
                                 if creq.stream {
                                     let shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
                                     shdr.push(make_sse(prefix, "{\"role\":\"assistant\"}", "null"))
-                                    let _ = send_str(client, shdr)
+                                    // Keep the immediate header for a cold prefill.
+                                    if caches[bank].tokens.len() == prompt.len() && prefix_match(caches[bank], prompt) == plen {
+                                        initial = shdr
+                                    } else {
+                                        let _ = send_str(client, shdr)
+                                    }
                                 }
 
-                                let tr0 = BlCuda.timer_ns()
-                                let bank = prefix_select(mut caches, states, prompt, req_seq)
                                 let st = states[bank]
                                 let hit_toks: i32 = 0
                                 let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, use_mtp, d_h_anchor, mut hit_toks)
@@ -643,7 +662,7 @@ pub fn cmd_serve(
                                 let pos = plen
                                 let cur_tok = seed
                                 let hit_eos = (seed == EOS_TOKEN.to_i32())
-                                emit_tok_rank0(tok, seed, creq.stream, client, prefix, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
+                                emit_tok_rank0(tok, seed, creq.stream, client, prefix, mut initial, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
 
                                 while gen_cnt < max_gen && !hit_eos {
                                     rounds += 1
@@ -652,7 +671,7 @@ pub fn cmd_serve(
                                         if gen_cnt >= max_gen { break }
                                         gen_cnt += 1
                                         if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
-                                        emit_tok_rank0(tok, tid, creq.stream, client, prefix, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
+                                        emit_tok_rank0(tok, tid, creq.stream, client, prefix, mut initial, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
                                     }
                                 }
 
@@ -664,7 +683,7 @@ pub fn cmd_serve(
 
                                 let finish = if hit_eos { "\"stop\"" } else { "\"length\"" }
                                 if creq.stream {
-                                    let _ = send_str(client, make_sse(prefix, "{}", finish))
+                                    send_event(client, mut initial, make_sse(prefix, "{}", finish))
                                     let _ = send_str(client, "data: [DONE]\n\n")
                                 } else {
                                     let jid = std.json.encode(req_id)
