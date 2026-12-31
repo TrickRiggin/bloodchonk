@@ -280,6 +280,41 @@ pub fn empty_history() -> DraftHistory {
     DraftHistory { ids: [], previous: [], latest: [] }
 }
 
+// Ambiguous matches are common in tables with repeated phrases. Prefer
+// the longest matching suffix, breaking ties in favor of the closest one.
+// The Z algorithm on the reversed token stream keeps overlapping runs
+// linear even when all tokens are identical. Only compare positions where
+// the final token matches. All skipped Z values are zero.
+pub fn longest_suffix(h: DraftHistory) -> u64 {
+    let n = h.ids.len()
+    let z: Vec<i32> = Vec.filled(n, 0)
+    let left = 0u64
+    let right = 0u64
+    let best = LOOKUP_TOKENS - 1
+    let found = 0u64
+    let end = h.previous[n - 1].to_u64()
+    while end > best {
+        let gap = n - end
+        let same = 0u64
+        if gap < right {
+            let known = z[gap - left].to_u64()
+            same = if known < right - gap { known } else { right - gap }
+        }
+        while same < end && h.ids[end - 1 - same] == h.ids[n - 1 - same] { same += 1 }
+        z[gap] = same.to_i32()
+        if gap + same > right {
+            left = gap
+            right = gap + same
+        }
+        if same > best {
+            best = same
+            found = end
+        }
+        end = h.previous[end - 1].to_u64()
+    }
+    found
+}
+
 pub fn lookup_suffix(mut h: DraftHistory) -> u64 {
     let n = h.ids.len()
     if n <= LOOKUP_TOKENS { return 0 }
@@ -291,15 +326,19 @@ pub fn lookup_suffix(mut h: DraftHistory) -> u64 {
         h.latest[id] = (t + 1).to_i32()
     }
     let end = h.previous[n - 1].to_u64()
+    let found = 0u64
     while end >= LOOKUP_TOKENS {
         let same: u64 = 1
         while same < LOOKUP_TOKENS && h.ids[end - 1 - same] == h.ids[n - 1 - same] {
             same += 1
         }
-        if same == LOOKUP_TOKENS { return end }
+        if same == LOOKUP_TOKENS {
+            if found > 0 { return longest_suffix(h) }
+            found = end
+        }
         end = h.previous[end - 1].to_u64()
     }
-    0
+    found
 }
 
 pub struct DecodeStats {

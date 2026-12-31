@@ -2,6 +2,34 @@ namespace bloodchonk
 
 // Replay the serving path under a single weight load. Timings exclude tokenizer,
 // network and warmup. Emit complete token IDs for comparison with an older build.
+// Compare the incremental index and the reverse Z scan to an exhaustive
+// search. Periodic rows exercise overlaps, ties and wrong recent matches.
+priv fn check_lookup() fails { LoadError } {
+    for period in [1u64, 3, 11, 13, 17, 41] {
+        let h = empty_history()
+        for i in 0..320u64 {
+            let id = if i % 71 == 0 { i + 3019 } else { 1024 + (i % period) }
+            h.ids.push(id.to_i64())
+            let n = h.ids.len()
+            let best = LOOKUP_TOKENS - 1
+            let expected = 0u64
+            let end = n - 1
+            while end > best {
+                let same = 0u64
+                while same < end && h.ids[end-1-same] == h.ids[n-1-same] { same += 1 }
+                if same > best {
+                    best = same
+                    expected = end
+                }
+                end -= 1
+            }
+            if lookup_suffix(mut h) != expected {
+                fail LoadError { msg: "wrong lookup at period $period after $n tokens" }
+            }
+        }
+    }
+}
+
 pub fn compare_ids(gold: Vec<i32>, ids: Vec<i32>, label: str) fails { LoadError } {
     if ids.len() != gold.len() { fail LoadError { msg: "token count mismatch on $label" } }
     for k in 0..ids.len() {
@@ -267,6 +295,8 @@ priv fn raw_equal(a: u64, b: u64, size: u64, label: str) needs { BlCuda } fails 
 pub fn state_cases(
     w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>, d_h: u64, prime: bool
 ) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    check_lookup()?
+    if w.rank == 0 { std.sys.Stdio.write_out("LOOKUP_TEST_PASS cases=1920\n")? }
     let base = create_work_bufs(PREFILL_BASE, b_pf.max_ctx, w.tp_size)
     let gold = create_kv_state(b_pf.max_ctx, w.tp_size, prime)
     let no_cache = create_prefix_cache(w.tp_size, 0)
