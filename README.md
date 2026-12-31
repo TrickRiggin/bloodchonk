@@ -67,6 +67,10 @@ curl -fsSN http://127.0.0.1:8888/v1/chat/completions \
   -d '{"model":"nemochonk-flash-422b","messages":[{"role":"user","content":"Why does a transformer hum?"}],"max_tokens":512,"stream":true}'
 ```
 
+A separate Blood task handles socket reads, health and model discovery. It hands complete POSTs to a single inference worker in readiness order. The [HTTP reader](http.blood) supports one request per connection with up to 64 KiB of headers and a 4 MiB body. Clients send `Content-Length`. Queued bodies use RAM.
+
+`GET /health` reports HTTP liveness, `outstanding` (complete inference requests running or waiting) and `progress` (completed prefills and decode rounds since startup). Progress can stay flat throughout a long prefill. Use a real completion to verify model readiness. Before stopping, stop submitting work, let uploads finish and check for zero outstanding requests.
+
 Check `~/model-lab-data/logs/bloodchonk_serve.log` on each rank. Once requests have finished, run `./scripts/sparks.sh stop-serve` from the controller. Restarting clears the in-memory histories.
 
 ## What the engine does
@@ -75,7 +79,7 @@ Check `~/model-lab-data/logs/bloodchonk_serve.log` on each rank. Once requests h
 - **Prefill.** [engine.blood](engine.blood) batches up to 16,384 prompt rows. GPU kernels overlap projections and expert work with ring transfers. Long batches partition residual work by row, keep the original rank summation order and write selected projections straight to the registered network buffer.
 - **Decode.** [server.blood](server.blood) adapts how many tokens to propose. A compact signed index shortlists vocabulary entries for the **draft only**. Matching prompt passages or previous guesses from the same request can supply longer proposals. The target scores the full vocabulary, accepts only a matching greedy prefix and restores the recurrent state at the first disagreement. Set `MTP=0` for plain greedy decoding.
 - **Prefix reuse.** The default eight histories retain attention rows, up to 96 recurrent checkpoints each and a saved state after the hidden opening marker. A separate work area handles rewinds without losing a longer chat. The cache matches token IDs, so stable system text and an unchanged transcript help. Exact retries still run target verification. Use fewer histories to trade reuse for memory.
-- **Scope.** Requests run one at a time. The cache is shared across requests in one process. Use it on a trusted endpoint. The API implements a subset of chat completions, with no sampling, tool execution, image processing or persistent session storage.
+- **Scope.** Generation runs one request at a time. The cache is shared across requests in one process. Use it on a trusted endpoint. The API implements a subset of chat completions, with no sampling, tool execution, image processing or persistent session storage.
 
 ### Code map
 
@@ -88,6 +92,6 @@ Check `~/model-lab-data/logs/bloodchonk_serve.log` on each rank. Once requests h
 | Sparse attention | [Attention](cuda/bc_attn.cu) stores 528-byte KV rows and 132-byte index rows. It uses a deterministic top-2,048 index selection and shares keys across prefill queries. |
 | Drafting | [Draft head](cuda/bc_draft.cuh) and [decoder](server.blood) propose up to seven neural guesses. Longer copy and retry proposals let the target check up to 64 rows at once. |
 | Memory and residuals | [Memory](cuda/bc_mem.cu) streams the packs into device allocations. [Residual kernels](cuda/bc_resid.cu) handle the three residual streams and normalization. [CUDA](cuda_ffi.blood) and [fabric](fabric_ffi.blood) bindings expose device handles to Blood. |
-| Validation | [Replay](replay.blood) drives the same prefill and decode functions used for serving. [Client benchmarks](tests/serve_bench.py) time actual streamed responses. |
+| Validation | [Replay](replay.blood) drives the same prefill and decode functions used for serving. [Client benchmarks](tests/serve_bench.py) time actual streamed responses. [Readiness tests](tests/test_responsiveness.py) cover partial requests and status calls during inference. |
 
 [MIT license](LICENSE) for the engine. Model terms are separate.

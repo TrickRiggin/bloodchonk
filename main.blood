@@ -418,14 +418,16 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
                         std.sys.Stdio.write_out("history count must be positive\n")?
                         return 2
                     }
-                    return cmd_serve(
-                        args[1], args[2],
-                        (std.num.parse_i64(args[3]) catch { _ => return 2 }).to_i32(),
-                        (std.num.parse_i64(args[4]) catch { _ => return 2 }).to_i32(),
-                        args[5],
-                        (std.num.parse_i64(args[6]) catch { _ => return 2 }).to_i32(),
-                        hhost, hport, fp8, mtp, max_ctx, histories
-                    )?
+                    provide { std.tasks.PoolTasks } {
+                        return cmd_serve(
+                            args[1], args[2],
+                            (std.num.parse_i64(args[3]) catch { _ => return 2 }).to_i32(),
+                            (std.num.parse_i64(args[4]) catch { _ => return 2 }).to_i32(),
+                            args[5],
+                            (std.num.parse_i64(args[6]) catch { _ => return 2 }).to_i32(),
+                            hhost, hport, fp8, mtp, max_ctx, histories
+                        )?
+                    }
                 }
                 std.sys.Stdio.write_out("unknown command: ${args[0]}\n")?
                 1

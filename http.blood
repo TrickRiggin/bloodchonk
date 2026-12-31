@@ -1,0 +1,228 @@
+namespace bloodchonk
+
+// One rank-0 task owns the listener and incomplete reads. Only complete model
+// requests cross to the inference thread. That thread owns the GPU, ring and KV.
+pub linear struct HttpJob {
+    pub fd: std.os.Fd
+    pub body: std.bytes.Bytes
+}
+
+priv struct Header {
+    pub method: str
+    pub path: str
+    pub start: u64
+    pub len: u64
+}
+
+priv linear struct Reader {
+    pub fd: std.os.Fd
+    pub buf: std.bytes.Bytes
+    pub header: Option<Header>
+}
+
+priv fn ascii_lo(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn slice_eq_ci(bs: [u8], from: u64, to: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if to < from || (to - from) != nlen { return false }
+    let i: u64 = 0
+    while i < nlen {
+        if ascii_lo(bs[from + i]) != needle_lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_crlf2(bs: [u8], start: u64) -> i64 {
+    let n = bs.len()
+    if n < 4 { return -1 }
+    let i = start
+    while i + 3 < n {
+        if bs[i] == 13 && bs[i + 1] == 10 && bs[i + 2] == 13 && bs[i + 3] == 10 {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+pub fn send_str(fd: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.sys.Net.send(fd, b.view_of()) catch { _ => return false }
+    true
+}
+
+pub fn send_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let hdr = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n"
+    let _ = send_str(fd, hdr)
+    let _ = send_str(fd, body)
+}
+
+priv fn parse_header(view: [u8], hdr_end: u64) -> Option<Header> {
+    let body_start = hdr_end + 4
+    let sp1: u64 = 0
+    while sp1 < body_start && view[sp1] != 32 { sp1 += 1 }
+    let sp2 = sp1 + 1
+    while sp2 < body_start && view[sp2] != 32 { sp2 += 1 }
+    if sp1 == 0 || sp2 >= hdr_end || sp1 + 1 == sp2 { return .None }
+    let method = std.text.from_utf8_slice(view[0..sp1]) catch { _ => return .None }
+    let path   = std.text.from_utf8_slice(view[(sp1 + 1)..sp2]) catch { _ => return .None }
+
+    let content_len: u64 = 0
+    let cur: u64 = sp2
+    while cur < hdr_end && view[cur] != 10 { cur += 1 }
+    if cur < hdr_end { cur += 1 }
+    while cur < hdr_end {
+        let lend = cur
+        while lend < hdr_end && view[lend] != 10 { lend += 1 }
+        let line_end = if lend > cur && view[lend - 1] == 13 { lend - 1 } else { lend }
+        let colon = cur
+        while colon < line_end && view[colon] != 58 { colon += 1 }
+        if colon < line_end && slice_eq_ci(view, cur, colon, "content-length") {
+            let vs = colon + 1
+            while vs < line_end && view[vs] == 32 { vs += 1 }
+            let cl_str = std.text.from_utf8_slice(view[vs..line_end]) catch { _ => return .None }
+            content_len = std.num.parse_u64(cl_str.trim()) catch { _ => return .None }
+        }
+        cur = if lend < hdr_end { lend + 1 } else { lend }
+    }
+
+    if content_len > 4194304 { return .None }
+    .Some(Header { method: method, path: path, start: body_start, len: content_len })
+}
+
+priv enum ReadState { More, Complete, Closed }
+
+// One nonblocking read per readiness notification. Revisit only the three
+// bytes that could straddle the header delimiter. Parse Content-Length once.
+priv fn read_ready(mut r: Reader) -> ReadState needs { std.sys.Net } {
+    let old = r.buf.len()
+    let limit: u64 = if r.header is .Some(h) { h.start + h.len - old } else { 8192 }
+    let n = std.sys.Net.recv_upto(r.fd, mut r.buf, if limit > 65536 { 65536 } else { limit }) catch {
+        e => {
+            if e.kind == .WouldBlock { return .More }
+            return .Closed
+        }
+    }
+    if n == 0 { return .Closed }
+    if r.header is .None {
+        let end = find_crlf2(r.buf.view_of(), if old > 3 { old - 3 } else { 0 })
+        if end < 0 { return if r.buf.len() >= 65536 { .Closed } else { .More } }
+        if end + 4 > 65536 { return .Closed }
+        r.header = parse_header(r.buf.view_of(), end.to_u64())
+    }
+    if r.header is .Some(h) {
+        return if r.buf.len() >= h.start + h.len { .Complete } else { .More }
+    }
+    .Closed
+}
+
+priv fn close_reader(move r: Reader) needs { std.sys.Net } {
+    let Reader { fd, buf, header } = move r
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn close_http_job(move job: HttpJob) needs { std.sys.Net } {
+    let HttpJob { fd, body } = move job
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn route_http(move r: Reader, jobs: std.sync.Channel<HttpJob>,
+    outstanding: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    let Reader { fd, buf, header } = move r
+    let .Some(h) = move header else { std.sys.Net.close_quiet(move fd); return }
+    if h.method == "POST" && (h.path == "/v1/chat/completions" || h.path == "/v1/completions") {
+        // Generation still uses blocking writes. No other task touches fd after handoff.
+        std.sys.Net.set_nonblocking(fd, false) catch { _ => { std.sys.Net.close_quiet(move fd); return } }
+        let body = std.bytes.Bytes.with_capacity(h.len)
+        body.push_bytes(buf.view_range(h.start, h.start + h.len))
+        let _ = outstanding.fetch_add(1, .Relaxed)
+        let job = HttpJob { fd: move fd, body: move body }
+        match jobs.send(move job) {
+            .Ok(_) => {}
+            .Err(err) => {
+                let _ = outstanding.fetch_sub(1, .Relaxed)
+                match move err {
+                    .Closed { item } => close_http_job(move item)
+                    .Full { item } => close_http_job(move item)
+                }
+            }
+        }
+        return
+    }
+    if h.method == "OPTIONS" {
+        send_json(fd, "200 OK", "{}")
+    } else if h.method == "GET" && h.path == "/health" {
+        let n = outstanding.load(.Relaxed)
+        let p = progress.load(.Relaxed)
+        send_json(fd, "200 OK", "{\"status\":\"ok\",\"engine\":\"bloodchonk\",\"model\":\"nemochonk-flash-422b\",\"outstanding\":$n,\"progress\":$p}")
+    } else if h.method == "GET" && h.path == "/v1/models" {
+        send_json(fd, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-flash-422b\",\"object\":\"model\",\"owned_by\":\"bloodchonk\"}]}")
+    } else {
+        send_json(fd, "404 Not Found", "{\"error\":{\"message\":\"not found\"}}")
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn register_read(mut poll: std.sys.Poller, fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let key = std.sys.Token { raw: fd.borrow().raw_fd().to_u64() }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), key, std.sys.Interest.of(.Readable))?
+}
+
+priv fn read_loop(listener: std.os.Fd, mut poll: std.sys.Poller, jobs: std.sync.Channel<HttpJob>,
+    outstanding: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let pending: Vec<Reader> = []
+    defer { for r in move pending { close_reader(move r) } }
+    let events: Vec<std.sys.PollEvent> = []
+    let server = listener.borrow().raw_fd().to_u64()
+    std.sys.Net.set_nonblocking(listener, true)?
+    register_read(mut poll, listener)?
+    while !jobs.is_closed() {
+        // Recheck the channel on shutdown even if no sockets are ready.
+        // No idle connection or partial request times out here.
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000))?
+        for ev in events {
+            if ev.token.raw == server {
+                let fd = std.sys.Net.accept_nonblocking(listener) catch {
+                    e => {
+                        // The peer may have closed between readiness and accept.
+                        if e.kind == .WouldBlock { continue }
+                        if e.kind is .Other { code } {
+                            if code == std.os.ECONNABORTED || code == std.os.ECONNRESET || code == std.os.EINTR { continue }
+                        }
+                        fail e
+                    }
+                }
+                register_read(mut poll, fd) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+                pending.push(Reader { fd: move fd, buf: std.bytes.Bytes.new(), header: .None })
+                continue
+            }
+            let i: u64 = 0
+            while i < pending.len() && pending[i].fd.borrow().raw_fd().to_u64() != ev.token.raw { i += 1 }
+            if i == pending.len() { continue }
+            let state = read_ready(mut pending[i])
+            if state is .More { continue }
+            std.sys.Poll.deregister_fd(mut poll, pending[i].fd.borrow())?
+            let r = pending.swap_remove(i) catch { _ => fail std.sys.IoError { kind: .Invalid, path: "HTTP reader" } }
+            match state {
+                .Complete => route_http(move r, jobs, outstanding, progress)
+                _ => close_reader(move r)
+            }
+        }
+    }
+}
+
+pub fn receive_http(listener: std.os.Fd, jobs: std.sync.Channel<HttpJob>,
+    outstanding: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    defer { std.sync.Channel.close(jobs) }
+    let poll = std.sys.Poll.open()?
+    read_loop(listener, mut poll, jobs, outstanding, progress) catch {
+        e => { std.sys.Poll.close(mut poll)?; fail e }
+    }
+    std.sys.Poll.close(mut poll)?
+}

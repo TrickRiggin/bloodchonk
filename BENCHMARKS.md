@@ -145,11 +145,17 @@ The target is the original model's greedy path with the same precision and weigh
 - Full-state comparisons checked the hidden row, recurrent state and live attention keys and values against cold 1,024-row chunks. The FP8 run with speculation passed 67 cases. BF16 with speculation and FP8 with speculation off each passed 51. All five deliberately wrong drafts were rejected and repaired. The prompt lookup tests passed 1,920 cases.
 - The [HTTP suite](tests/test_serving.py) checked edits, retries, eviction, streaming and non-streaming equality, invalid requests and recovery. It filled all eight histories to exactly 131,072 tokens, rewound one prompt and confirmed all eight complete histories were still reusable. A CUDA trace on the serving rank recorded 446,301 kernel launches, including both large expert variants and the 256 × 128 dense projection.
 
+### HTTP responsiveness
+
+A separate deployment check found an occasional delay before generation began. The first HTTP implementation waited on one connection from accept through the end of generation. A health check issued during a 4.56 s stream waited 4.56 s. An idle socket also caused a four-second timeout. The revised [HTTP reader](http.blood) handles status requests and incomplete reads on a separate Blood task.
+
+On an isolated four-Spark run through a loopback SSH forward, [the same client test](tests/test_responsiveness.py) completed 111 metadata requests with a 3.65 ms median and 5.47 ms maximum, including checks during a 16K prefill and decode. Two queued chats finished in order and matched their serial answers. A partial POST ending early caused no generation. The eight-history full-context and streaming checks also passed. Queueing behind another generation still adds to a chat's latency.
+
 ## Memory and limits
 
 The 131,072-token test used eight resident histories, 96 recurrent checkpoints per history, and a separate rewind workspace. Each resident history uses approximately 2.40 GiB per Spark for attention and recurrent state at this capacity. The rewind workspace adds approximately 1.09 GiB. The model, including the draft index, uses 58.65 GiB per Spark. After the same dispatch tests, `nvidia-smi` reported **89,347 MiB (87.25 GiB)** for the server on each Spark, up from 63,091 MiB (61.61 GiB). This includes weights, caches, work buffers, communication storage and the CUDA runtime.
 
-The old rollout kept one history and 64 checkpoints. More histories use more memory. Reducing the last argument of `serve` reduces the history count. The server still processes one request at a time. It caches exact prefixes in GPU memory across requests and discards them at shutdown. Decoded rows that would change cold prefill arithmetic are never substituted for prompt rows.
+The old rollout kept one history and 64 checkpoints. More histories use more memory. Reducing the last argument of `serve` reduces the history count. The model still generates one response at a time. It caches exact prefixes in GPU memory across requests and discards them at shutdown. Decoded rows that would change cold prefill arithmetic are never substituted for prompt rows.
 
 These are measurements on one four-node ring. They do not characterize concurrent throughput, sampled decoding, other checkpoints or the model's full architectural context limit.
 
@@ -214,6 +220,7 @@ python3 tests/serve_bench.py --isolate-prefill --reference /tmp/bloodchonk-befor
 python3 tests/serve_bench.py --orders --reference /tmp/bloodchonk-orders-before.jsonl
 python3 tests/serve_bench.py --rotate-orders --reference /tmp/bloodchonk-eight-before.jsonl
 python3 tests/test_serving.py --full-context
+python3 tests/test_responsiveness.py
 ```
 
 **Takeaway.** Long prompts finish sooner, and switching between chats usually leaves just the new question to read. Judge writing speed on fresh prompts and measure the first answer separately from the start of reasoning.

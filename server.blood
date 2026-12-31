@@ -9,113 +9,11 @@ namespace bloodchonk
 priv const CMD_STOP: i32 = 0
 priv const CMD_RUN: i32 = 1
 
-priv struct HttpReq {
-    pub method: str
-    pub path: str
-    pub body: std.bytes.Bytes
-}
-
 priv struct ChatReq {
     pub model: str
     pub msgs: Vec<ChatMsg>
     pub max_tokens: i32
     pub stream: bool
-}
-
-priv fn ascii_lo(b: u8) -> u8 {
-    if b >= 65 && b <= 90 { b + 32 } else { b }
-}
-
-priv fn slice_eq_ci(bs: [u8], from: u64, to: u64, needle_lower: str) -> bool {
-    let nlen = needle_lower.len()
-    if to < from || (to - from) != nlen { return false }
-    let i: u64 = 0
-    while i < nlen {
-        if ascii_lo(bs[from + i]) != needle_lower.byte(i) { return false }
-        i += 1
-    }
-    true
-}
-
-priv fn find_crlf2(bs: [u8]) -> i64 {
-    let n = bs.len()
-    if n < 4 { return -1 }
-    let i: u64 = 0
-    while i + 3 < n {
-        if bs[i] == 13 && bs[i + 1] == 10 && bs[i + 2] == 13 && bs[i + 3] == 10 {
-            return i.to_i64()
-        }
-        i += 1
-    }
-    -1
-}
-
-priv fn send_str(fd: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    b.push_str(s)
-    std.sys.Net.send(fd, b.view_of()) catch { _ => return false }
-    true
-}
-
-priv fn send_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
-    let hdr = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n"
-    let _ = send_str(fd, hdr)
-    let _ = send_str(fd, body)
-}
-
-priv fn read_http_req(fd: std.os.Fd) -> Option<HttpReq> needs { std.sys.Net } {
-    let buf = std.bytes.Bytes.with_capacity(8192)
-    let hdr_end: i64 = -1
-    while hdr_end < 0 {
-        let n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch { _ => return .None }
-        if n == 0 { return .None }
-        hdr_end = find_crlf2(buf.view_of())
-        if buf.len() > 65536 { return .None }
-    }
-    let body_start = (hdr_end + 4).to_u64()
-    let view = buf.view_of()
-
-    let sp1: u64 = 0
-    while sp1 < body_start && view[sp1] != 32 { sp1 += 1 }
-    let sp2 = sp1 + 1
-    while sp2 < body_start && view[sp2] != 32 { sp2 += 1 }
-    let method = std.text.from_utf8_slice(view[0..sp1]) catch { _ => return .None }
-    let path   = std.text.from_utf8_slice(view[(sp1 + 1)..sp2]) catch { _ => return .None }
-
-    let content_len: u64 = 0
-    let cur: u64 = sp2
-    while cur < hdr_end.to_u64() && view[cur] != 10 { cur += 1 }
-    if cur < hdr_end.to_u64() { cur += 1 }
-    while cur < hdr_end.to_u64() {
-        let lend = cur
-        while lend < hdr_end.to_u64() && view[lend] != 10 { lend += 1 }
-        let line_end = if lend > cur && view[lend - 1] == 13 { lend - 1 } else { lend }
-        let colon = cur
-        while colon < line_end && view[colon] != 58 { colon += 1 }
-        if colon < line_end && slice_eq_ci(view, cur, colon, "content-length") {
-            let vs = colon + 1
-            while vs < line_end && view[vs] == 32 { vs += 1 }
-            let cl_str = std.text.from_utf8_slice(view[vs..line_end]) catch { _ => "0" }
-            content_len = std.num.parse_u64(cl_str.trim()) catch { _ => 0 }
-        }
-        cur = if lend < hdr_end.to_u64() { lend + 1 } else { lend }
-    }
-
-    if content_len > 4194304 { return .None }
-    let want = body_start + content_len
-    while buf.len() < want {
-        let rem = want - buf.len()
-        let chunk = if rem > 65536 { 65536 } else { rem }
-        let n = std.sys.Net.recv_upto(fd, mut buf, chunk) catch { _ => return .None }
-        if n == 0 { break }
-    }
-    let body = std.bytes.Bytes.with_capacity(content_len)
-    if content_len > 0 && buf.len() >= body_start {
-        let avail = buf.len() - body_start
-        let take = if avail < content_len { avail } else { content_len }
-        body.push_bytes(buf.view_range(body_start, body_start + take))
-    }
-    .Some(HttpReq { method: method, path: path, body: body })
 }
 
 priv fn parse_chat_body(body: std.bytes.Bytes, max_ctx: i32) -> Option<ChatReq> {
@@ -537,7 +435,7 @@ pub fn cmd_serve(
     pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, fabric_port: i32,
     http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32, histories: u64
 ) -> u8
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc, BlCuda, BlFabric }
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, BlCuda, BlFabric }
     fails { std.sys.IoError, LoadError }
 {
     if BlCuda.init(0) != 0 { fail LoadError { msg: "bc_init failed" } }
@@ -583,131 +481,121 @@ pub fn cmd_serve(
         let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
         let listener = std.sys.Net.listen(addr, opts)?
         defer { std.sys.Net.close_quiet(move listener) }
-        loop {
-            let client = std.sys.Net.accept(listener) catch { _ => continue }
-            let hreq_opt = read_http_req(client)
-            match hreq_opt {
-                .None => { std.sys.Net.close_quiet(move client); continue }
-                .Some(hreq) => {
-                    if hreq.method == "OPTIONS" {
-                        send_json(client, "200 OK", "{}")
-                        std.sys.Net.close_quiet(move client); continue
-                    }
-                    if hreq.method == "GET" && hreq.path == "/health" {
-                        send_json(client, "200 OK", "{\"status\":\"ok\",\"engine\":\"bloodchonk\",\"model\":\"nemochonk-flash-422b\"}")
-                        std.sys.Net.close_quiet(move client); continue
-                    }
-                    if hreq.method == "GET" && hreq.path == "/v1/models" {
-                        send_json(client, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-flash-422b\",\"object\":\"model\",\"owned_by\":\"bloodchonk\"}]}")
-                        std.sys.Net.close_quiet(move client); continue
-                    }
-                    if hreq.method == "POST" && (hreq.path == "/v1/chat/completions" || hreq.path == "/v1/completions") {
-                        let creq_opt = parse_chat_body(hreq.body, max_ctx)
-                        match creq_opt {
-                            .None => {
-                                send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"invalid chat request\"}}")
-                                std.sys.Net.close_quiet(move client); continue
-                            }
-                            .Some(creq) => {
-                                let created = std.time.wall_ns() / 1000000000
-                                let prompt = encode_chat_messages(tok, creq.msgs)
-                                let plen = prompt.len().to_i32()
-                                if plen > max_ctx {
-                                    send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"prompt has $plen tokens, context is $max_ctx\"}}")
-                                    std.sys.Net.close_quiet(move client); continue
-                                }
-                                req_seq += 1
-                                let req_id = "bc-$req_seq"
-                                // Prefill already gives us one next token. Each additional
-                                // token requires one more slot in the configured KV cache.
-                                let avail = max_ctx - plen + 1
-                                let max_gen = if creq.max_tokens < avail { creq.max_tokens } else { avail }
+        let jobs = std.sync.Channel.new<HttpJob>(0)
+        defer { std.sync.Channel.close_drain(move jobs) { move job => close_http_job(move job) } }
+        let outstanding = std.sync.Atomic.new(0u64)
+        let progress = std.sync.Atomic.new(0u64)
+        scope {
+            let io = fork { receive_http(listener, jobs, outstanding, progress)? }
+            loop {
+                let job = jobs.recv() catch { _ => break }
+                let HttpJob { fd: client, body } = move job
+                defer { let _ = outstanding.fetch_sub(1, .Relaxed) }
+                let .Some(creq) = parse_chat_body(body, max_ctx) else {
+                    send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"invalid chat request\"}}")
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+                let created = std.time.wall_ns() / 1000000000
+                let prompt = encode_chat_messages(tok, creq.msgs)
+                let plen = prompt.len().to_i32()
+                if plen > max_ctx {
+                    send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"prompt has $plen tokens, context is $max_ctx\"}}")
+                    std.sys.Net.close_quiet(move client); continue
+                }
+                req_seq += 1
+                let req_id = "bc-$req_seq"
+                // Prefill already gives us one next token. Each additional
+                // token requires one more slot in the configured KV cache.
+                let avail = max_ctx - plen + 1
+                let max_gen = if creq.max_tokens < avail { creq.max_tokens } else { avail }
 
-                                let hdr: Vec<i32> = [CMD_RUN, plen, max_gen, if use_mtp { 1 } else { 0 }]
-                                assert BlFabric.bcast_i32(mut hdr, 4, 0) == 0
-                                let p32: Vec<i32> = []
-                                for t in prompt { p32.push(t.to_i32()) }
-                                assert BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) == 0
+                let hdr: Vec<i32> = [CMD_RUN, plen, max_gen, if use_mtp { 1 } else { 0 }]
+                assert BlFabric.bcast_i32(mut hdr, 4, 0) == 0
+                let p32: Vec<i32> = []
+                for t in prompt { p32.push(t.to_i32()) }
+                assert BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) == 0
 
-                                let tr0 = BlCuda.timer_ns()
-                                let bank = prefix_select(mut caches, states, prompt, req_seq)
-                                let prefix = if creq.stream { sse_prefix(req_id, creq.model, created) } else { "" }
-                                let nodelay = creq.stream && stream_nodelay(client)
-                                let initial = ""
-                                if creq.stream {
-                                    let shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-                                    shdr.push(make_sse(prefix, "{\"role\":\"assistant\"}", "null"))
-                                    // Keep the immediate header for a cold prefill.
-                                    if caches[bank].tokens.len() == prompt.len() && prefix_match(caches[bank], prompt) == plen {
-                                        initial = shdr
-                                    } else {
-                                        let _ = send_str(client, shdr)
-                                    }
-                                }
-
-                                let st = states[bank]
-                                let hit_toks: i32 = 0
-                                let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, use_mtp, d_h_anchor, mut hit_toks)
-                                let tr_pf = BlCuda.timer_ns()
-                                let pf_ms = (tr_pf - tr0).to_f64() / 1000000.0
-                                let new_pf = plen - hit_toks
-                                let pf_tps = if pf_ms > 0.1 { (new_pf.to_f64() * 1000.0) / pf_ms } else { 0.0 }
-                                let all_cont = ""
-                                let all_reas = ""
-                                let in_think = false
-                                let pending_utf8: Vec<u8> = []
-                                let stats = new_stats()
-                                let gen_cnt: i32 = 1
-                                let rounds: i32 = 0
-                                let pos = plen
-                                let cur_tok = seed
-                                let hit_eos = (seed == EOS_TOKEN.to_i32())
-                                emit_tok_rank0(tok, seed, creq.stream, client, prefix, mut initial, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
-
-                                while gen_cnt < max_gen && !hit_eos {
-                                    rounds += 1
-                                    let batch = lockstep_decode_round(w, st, b1, verify, plan, use_mtp, max_gen - gen_cnt, d_h_anchor, mut caches[bank], mut stats, mut pos, mut cur_tok)
-                                    for tid in batch {
-                                        if gen_cnt >= max_gen { break }
-                                        gen_cnt += 1
-                                        if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
-                                        emit_tok_rank0(tok, tid, creq.stream, client, prefix, mut initial, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
-                                    }
-                                }
-
-                                let tr1 = BlCuda.timer_ns()
-                                let tot_ms = (tr1 - tr0).to_f64() / 1000000.0
-                                let dec_ms = (tr1 - tr_pf).to_f64() / 1000000.0
-                                let dec_tps = if dec_ms > 0.1 && gen_cnt > 1 { ((gen_cnt - 1).to_f64() * 1000.0) / dec_ms } else { 0.0 }
-                                let mean_acc = if rounds > 0 { (gen_cnt - 1).to_f64() / rounds.to_f64() } else { 0.0 }
-
-                                let finish = if hit_eos { "\"stop\"" } else { "\"length\"" }
-                                if creq.stream {
-                                    send_event(client, mut initial, make_sse(prefix, "{}", finish))
-                                    let _ = send_str(client, "data: [DONE]\n\n")
-                                } else {
-                                    let jid = std.json.encode(req_id)
-                                    let jmod = std.json.encode(creq.model)
-                                    let jc = std.json.encode(all_cont)
-                                    let msg_j = if !all_reas.is_empty() {
-                                        let jr = std.json.encode(all_reas)
-                                        "{\"role\":\"assistant\",\"content\":$jc,\"reasoning_content\":$jr}"
-                                    } else {
-                                        "{\"role\":\"assistant\",\"content\":$jc}"
-                                    }
-                                    let resp = "{\"id\":$jid,\"object\":\"chat.completion\",\"created\":$created,\"model\":$jmod,\"choices\":[{\"index\":0,\"message\":$msg_j,\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$plen,\"prompt_tokens_details\":{\"cached_tokens\":$hit_toks},\"completion_tokens\":$gen_cnt,\"total_tokens\":${plen + gen_cnt}}}"
-                                    send_json(client, "200 OK", resp)
-                                }
-                                let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
-                                std.sys.Net.close_quiet(move client)
-                                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay\n")?
-                            }
-                        }
+                let tr0 = BlCuda.timer_ns()
+                let bank = prefix_select(mut caches, states, prompt, req_seq)
+                let prefix = if creq.stream { sse_prefix(req_id, creq.model, created) } else { "" }
+                let nodelay = creq.stream && stream_nodelay(client)
+                let initial = ""
+                if creq.stream {
+                    let shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                    shdr.push(make_sse(prefix, "{\"role\":\"assistant\"}", "null"))
+                    // Keep the immediate header for a cold prefill.
+                    if caches[bank].tokens.len() == prompt.len() && prefix_match(caches[bank], prompt) == plen {
+                        initial = shdr
                     } else {
-                        send_json(client, "404 Not Found", "{\"error\":{\"message\":\"not found\"}}")
-                        std.sys.Net.close_quiet(move client)
+                        let _ = send_str(client, shdr)
                     }
                 }
+
+                let st = states[bank]
+                let hit_toks: i32 = 0
+                let seed = lockstep_prefill(w, st, mut caches[bank], b1, b_pf, plan, prompt, use_mtp, d_h_anchor, mut hit_toks)
+                let _ = progress.fetch_add(1, .Relaxed)
+                let tr_pf = BlCuda.timer_ns()
+                let pf_ms = (tr_pf - tr0).to_f64() / 1000000.0
+                let new_pf = plen - hit_toks
+                let pf_tps = if pf_ms > 0.1 { (new_pf.to_f64() * 1000.0) / pf_ms } else { 0.0 }
+                let all_cont = ""
+                let all_reas = ""
+                let in_think = false
+                let pending_utf8: Vec<u8> = []
+                let stats = new_stats()
+                let gen_cnt: i32 = 1
+                let rounds: i32 = 0
+                let pos = plen
+                let cur_tok = seed
+                let hit_eos = (seed == EOS_TOKEN.to_i32())
+                emit_tok_rank0(tok, seed, creq.stream, client, prefix, mut initial, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
+
+                while gen_cnt < max_gen && !hit_eos {
+                    rounds += 1
+                    let batch = lockstep_decode_round(w, st, b1, verify, plan, use_mtp, max_gen - gen_cnt, d_h_anchor, mut caches[bank], mut stats, mut pos, mut cur_tok)
+                    let _ = progress.fetch_add(1, .Relaxed)
+                    for tid in batch {
+                        if gen_cnt >= max_gen { break }
+                        gen_cnt += 1
+                        if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
+                        emit_tok_rank0(tok, tid, creq.stream, client, prefix, mut initial, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
+                    }
+                }
+
+                let tr1 = BlCuda.timer_ns()
+                let tot_ms = (tr1 - tr0).to_f64() / 1000000.0
+                let dec_ms = (tr1 - tr_pf).to_f64() / 1000000.0
+                let dec_tps = if dec_ms > 0.1 && gen_cnt > 1 { ((gen_cnt - 1).to_f64() * 1000.0) / dec_ms } else { 0.0 }
+                let mean_acc = if rounds > 0 { (gen_cnt - 1).to_f64() / rounds.to_f64() } else { 0.0 }
+
+                let finish = if hit_eos { "\"stop\"" } else { "\"length\"" }
+                if creq.stream {
+                    send_event(client, mut initial, make_sse(prefix, "{}", finish))
+                    let _ = send_str(client, "data: [DONE]\n\n")
+                } else {
+                    let jid = std.json.encode(req_id)
+                    let jmod = std.json.encode(creq.model)
+                    let jc = std.json.encode(all_cont)
+                    let msg_j = if !all_reas.is_empty() {
+                        let jr = std.json.encode(all_reas)
+                        "{\"role\":\"assistant\",\"content\":$jc,\"reasoning_content\":$jr}"
+                    } else {
+                        "{\"role\":\"assistant\",\"content\":$jc}"
+                    }
+                    let resp = "{\"id\":$jid,\"object\":\"chat.completion\",\"created\":$created,\"model\":$jmod,\"choices\":[{\"index\":0,\"message\":$msg_j,\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$plen,\"prompt_tokens_details\":{\"cached_tokens\":$hit_toks},\"completion_tokens\":$gen_cnt,\"total_tokens\":${plen + gen_cnt}}}"
+                    send_json(client, "200 OK", resp)
+                }
+                let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
+                std.sys.Net.close_quiet(move client)
+                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay\n") catch {
+                    e => { std.sync.Channel.close(jobs); std.tasks.Task.cancel(move io); fail e }
+                }
+            }
+            match std.tasks.Task.join(move io) {
+                .Ok(_) => {}
+                .Err(err) => fail err
             }
         }
     } else {
