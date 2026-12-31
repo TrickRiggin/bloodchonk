@@ -563,12 +563,14 @@ static int32_t dispatch_linear(
                 <<<dim3((M+63)/64, N/64), 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
         }
-        if (M >= 193 && N % 128 == 0 && K % 32 == 0) {
+        if (M >= 193 && N % 64 == 0 && K % 64 == 0) {
+            // The wider K tile reuses a 128-row activation strip. Two
+            // 64-column blocks can independently read that same strip.
             int tiles = (M+127) / 128;
             int strip = tiles > 8 ? 8 : tiles;
-            dim3 grid(strip, N/128, (tiles + strip - 1)/strip);
-            bc_prefill_mma_kernel<128, 128, 32, 64, 32, IS_FP8, APPLY_ACT, OUT_F32>
-                <<<grid, 256, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
+            dim3 grid(strip, N/64, (tiles + strip - 1)/strip);
+            bc_prefill_mma_kernel<128, 64, 64, 64, 32, IS_FP8, APPLY_ACT, OUT_F32>
+                <<<grid, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
         }
     }
