@@ -115,6 +115,7 @@ struct FabricState {
     cudaEvent_t stage_ready = nullptr;
     int pending_buf = -1;
     bool pending_shortcut = false;
+    int pending_topk = 0;
     uint64_t pending_rows = 0;
     int64_t pending_elems = 0;
     uint64_t pending_dst = 0;
@@ -813,6 +814,7 @@ int32_t bc_fabric_close() {
         if (g_fab.stage_ready) cudaEventDestroy(g_fab.stage_ready);
         g_fab.stage_ready = nullptr;
         g_fab.pending_buf = -1;
+        g_fab.pending_topk = 0;
         g_fab.pending_rows = 0;
         if (g_fab.copy_stream) cudaStreamDestroy(g_fab.copy_stream);
         if (g_fab.host_arena)  cudaFreeHost(g_fab.host_arena);
@@ -924,11 +926,10 @@ __global__ void bc_collect_indices(
     rows[begin * (topk / 4) + i] = src[i];
 }
 
-int32_t bc_fabric_gather_indices(uint64_t ids, uint64_t valid, int32_t m, int32_t topk,
-                                 int32_t pos0, uint64_t stream_handle) {
+int32_t bc_fabric_stage_indices(uint64_t ids, int32_t m, int32_t topk, uint64_t stream_handle) {
     if (g_fab.world == 1) return 0;
     if (!g_fab.initialized || g_fab.world != 4 || g_fab.pending_buf >= 0 ||
-        m < 1 || topk <= 0 || topk % 4) return -1;
+        g_fab.pending_rows || !ids || m < 1 || topk <= 0 || topk % 4) return -1;
     const int max_rows = (m + 3) / 4;
     const size_t row_bytes = (size_t)topk * sizeof(int32_t);
     if (max_rows * row_bytes > BC_SLOT_BYTES) return -1;
@@ -945,11 +946,38 @@ int32_t bc_fabric_gather_indices(uint64_t ids, uint64_t valid, int32_t m, int32_
     }
     if (end - begin < max_rows &&
         cudaMemsetAsync(local + (end - begin) * row_bytes, 0, row_bytes, st) != cudaSuccess) return -1;
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) return -1;
+    g_fab.pending_buf = slot;
+    g_fab.pending_dst = ids;
+    g_fab.pending_elems = m;
+    g_fab.pending_topk = topk;
+    g_fab.pending_stream = st;
+    return cudaGetLastError() == cudaSuccess &&
+        cudaEventRecord(g_fab.stage_ready, st) == cudaSuccess ? 0 : -1;
+}
+
+int32_t bc_fabric_collect_indices(uint64_t valid, int32_t pos0) {
+    if (g_fab.world == 1) return 0;
+    if (!g_fab.initialized || g_fab.pending_buf < 0 || !g_fab.pending_topk || !valid) return -1;
+    const int slot = g_fab.pending_buf, r = g_fab.rank;
+    int m = (int)g_fab.pending_elems, topk = g_fab.pending_topk;
+    uint64_t ids = g_fab.pending_dst;
+    uint8_t* arena = g_fab.dev_arena + (size_t)slot * BC_ARENA_BYTES;
+    auto st = g_fab.pending_stream;
+    const int max_rows = (m + 3) / 4;
+    const size_t row_bytes = (size_t)topk * sizeof(int32_t);
+    g_fab.pending_buf = -1;
+    g_fab.pending_topk = 0;
+    if (cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess) return -1;
     if (fabric_allgather_arena(max_rows * row_bytes, slot) != 0) return -1;
     dim3 grid((max_rows * (topk / 4) + 255) / 256, 4);
     bc_collect_indices<<<grid, 256, 0, st>>>(arena, (uint4*)ids, (int32_t*)valid, m, topk, pos0, r);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int32_t bc_fabric_gather_indices(uint64_t ids, uint64_t valid, int32_t m, int32_t topk,
+                                 int32_t pos0, uint64_t stream_handle) {
+    if (bc_fabric_stage_indices(ids, m, topk, stream_handle)) return -1;
+    return bc_fabric_collect_indices(valid, pos0);
 }
 
 // Prefill reduction. Exchange one quarter with each neighbor and route
@@ -1036,7 +1064,7 @@ constexpr int BC_LATENT = 1536;
 // latent and shared matrices can now overlap independent projections.
 int32_t bc_fabric_reduce_rows(uint64_t a, int32_t cols, int32_t m, uint64_t stream) {
     if (!g_fab.initialized || g_fab.world != 4 || m <= 0 || m % 4 || !a ||
-        (cols != BC_H && cols != BC_LATENT) || g_fab.pending_shortcut) return -1;
+        (cols != BC_H && cols != BC_LATENT) || g_fab.pending_shortcut || g_fab.pending_topk) return -1;
     const size_t n = (size_t)m * cols / 4;
     const size_t bytes = n * sizeof(__nv_bfloat16);
     auto st = (cudaStream_t)stream;
@@ -1133,7 +1161,7 @@ int32_t bc_fabric_begin_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_ha
 
 static int32_t finish_bf16(bool overlap) {
     if (!g_fab.initialized || g_fab.world == 1) return 0;
-    if (g_fab.pending_buf < 0 || g_fab.pending_shortcut) return -1;
+    if (g_fab.pending_buf < 0 || g_fab.pending_shortcut || g_fab.pending_topk) return -1;
     const int buf_idx = g_fab.pending_buf;
     const size_t buf_base = (size_t)buf_idx * BC_ARENA_BYTES;
     const int64_t n_elems = g_fab.pending_elems;

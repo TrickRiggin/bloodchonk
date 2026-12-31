@@ -49,6 +49,7 @@ def run(rank, master, port):
         "fabric_begin_bf16": [u, u, u], "fabric_finish_bf16": [], "stream_handle": [],
         "sync": [], "fabric_barrier": [],
         "fabric_gather_indices": [u, u, i, i, i, u],
+        "fabric_stage_indices": [u, i, i, u], "fabric_collect_indices": [u, i],
         "fabric_shortcut_slot": [i], "fabric_begin_shortcut": [u, i, u],
         "fabric_finish_shortcut": [u, u, i], "fabric_reduce_rows": [u, i, i, u],
         "fabric_rows_slot": [i], "fabric_prepare_rows": [u, i, u], "fabric_gather_rows": [u, i, u],
@@ -114,7 +115,11 @@ def run(rank, master, port):
             raise MemoryError(m)
         ok(lib.bc_upload_u8, ids, bytes(local), len(local))
         ok(lib.bc_upload_u8, valid, bytes(len(counts)), len(counts))
-        ok(lib.bc_fabric_gather_indices, ids, valid, m, topk, pos0, st)
+        if m >= 256:
+            ok(lib.bc_fabric_stage_indices, ids, m, topk, st)
+            ok(lib.bc_fabric_collect_indices, valid, pos0)
+        else:
+            ok(lib.bc_fabric_gather_indices, ids, valid, m, topk, pos0, st)
         for ptr, gold in ((ids, expected), (valid, counts)):
             out = C.create_string_buffer(len(gold))
             ok(lib.bc_download_u8, out, ptr, len(gold))
