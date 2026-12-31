@@ -329,8 +329,9 @@ def test_dsa_sparse_mqa():
     qkv_stride = n_heads * D + 2 * D # 2048 + 256 + 256 = 2560
     kw_stride = 128 + 8
 
-    # Test both short (seq=33 <= topk) and long-context top-K selection (seq=2500 > topk=2048, plus Split-K decode!)
-    for total_seq, topk in [(33, 64), (2500, 2048)]:
+    # Test short (seq=33 <= topk, M=3), long-context decode (seq=2500 > topk=2048, M=3 Split-K),
+    # and prefill Shared-KV MQA (seq=2500 > topk=2048, M=13 -> hits 8-warp Shared-KV + 4-token Indexer!)
+    for total_seq, topk, M in [(33, 64, 3), (2500, 2048, 3), (2500, 2048, 13)]:
         qkv_u16 = f32_to_bf16_u16(rng.normal(0, 0.3, (total_seq, qkv_stride)))
         idx_q_u16 = f32_to_bf16_u16(rng.normal(0, 0.4, (total_seq, 8 * 128)))
         kw_u16 = f32_to_bf16_u16(rng.normal(0, 0.4, (total_seq, kw_stride)))
@@ -348,8 +349,7 @@ def test_dsa_sparse_mqa():
         assert lib.bc_mqa_fp8_kv_write(d_qkv, d_kv, total_seq, 0, n_heads * D, n_heads * D + D, qkv_stride) == 0
         assert lib.bc_indexer_k_write(d_kw, d_knw, d_knb, d_idx_k, total_seq, 0, kw_stride, 1e-6) == 0
 
-        # Run decode on last M=3 tokens
-        M = 3
+        # Run decode/prefill on last M tokens
         pos0 = total_seq - M
         d_qfp8 = lib.bc_alloc(M * 8 * 128)
         d_weff = lib.bc_alloc(M * 8 * 4)
@@ -416,7 +416,7 @@ def test_dsa_sparse_mqa():
             probs /= probs.sum(axis=-1, keepdims=True)
             ref_out[t] = probs @ vs
 
-        gate_check(f"sparse_mqa_fp8 seq={total_seq} topk={topk}", ref_out, cand_out, atol=2e-2, rtol=2e-2)
+        gate_check(f"sparse_mqa_fp8 seq={total_seq} topk={topk} M={M}", ref_out, cand_out, atol=2e-2, rtol=2e-2)
         for p in [d_qkv, d_kv, d_idx_q, d_kw, d_knw, d_knb, d_idx_k, d_qfp8, d_weff, d_scores, d_topk, d_vc, d_mid_o, d_mid_l, d_out]:
             lib.bc_free(p)
 
@@ -450,7 +450,7 @@ def test_moe_mxfp4():
         sc = np.ldexp(1.0, sf_mat.astype(np.int32) - 127)
         return vals * np.repeat(sc, 32, axis=1)
 
-    for M in [1, 4, 13]:
+    for M in [1, 4, 13, 33, 65]:
         x_u16 = f32_to_bf16_u16(rng.normal(0, 0.2, (M, K_lat)))
         ids = np.array([rng.choice(E, size=topk, replace=False) for _ in range(M)], dtype=np.int32)
         wts = rng.uniform(0.1, 0.5, size=(M, topk)).astype(np.float32)
@@ -472,17 +472,19 @@ def test_moe_mxfp4():
         d_ids = gpu_upload(ids)
         d_wts = gpu_upload(wts)
         d_act = lib.bc_alloc(M * topk * N_loc * 2)
+        d_ref_act = gpu_upload(f32_to_bf16_u16(ref_act.astype(np.float32)))
         d_out = lib.bc_alloc(M * K_lat * 2)
 
         assert lib.bc_moe_mxfp4_up(d_x, d_ids, d_w1, d_s1, d_act, M, topk, N_loc, K_lat, 16.0) == 0
-        assert lib.bc_moe_mxfp4_down_accum(d_act, d_ids, d_wts, d_w2, d_s2, d_out, M, topk, K_lat, N_loc) == 0
+        # Test down_accum directly on exact ref_act so each kernel is verified independently against FP64 oracle!
+        assert lib.bc_moe_mxfp4_down_accum(d_ref_act, d_ids, d_wts, d_w2, d_s2, d_out, M, topk, K_lat, N_loc) == 0
 
         cand_act = bf16_u16_to_f32(gpu_download(d_act, (M, topk, N_loc), np.uint16))
         cand_out = bf16_u16_to_f32(gpu_download(d_out, (M, K_lat), np.uint16))
 
         gate_check(f"moe_mxfp4_up_clamped_relu2 M={M}", ref_act, cand_act, atol=3e-2, rtol=2e-2)
         gate_check(f"moe_mxfp4_down_accum M={M}", ref_out, cand_out, atol=6e-2, rtol=2e-2)
-        for p in [d_x, d_ids, d_wts, d_act, d_out]: lib.bc_free(p)
+        for p in [d_x, d_ids, d_wts, d_act, d_ref_act, d_out]: lib.bc_free(p)
 
     for p in [d_w1, d_s1, d_w2, d_s2]: lib.bc_free(p)
 

@@ -89,7 +89,7 @@ priv fn prefill_prompt(
     let prev_last_h = BlCuda.alloc(h_row_bytes)
     while pos < n {
         let rem = n - pos
-        let clen: i32 = if rem > 64 { 64 } else { rem }
+        let clen: i32 = if rem > PREFILL_CHUNK { PREFILL_CHUNK } else { rem }
         let chunk: Vec<i64> = []
         for i in 0..clen.to_u64() { chunk.push(prompt[(pos + i.to_i32()).to_u64()]) }
         let is_last = (pos + clen >= n)
@@ -172,7 +172,7 @@ priv fn cmd_bench(
 
     let plan = build_block_plan()
     let st = create_kv_state(max_ctx, world, run_mtp)
-    let b_pf = create_work_bufs(64, max_ctx, world)
+    let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
     let b4 = create_work_bufs(4, max_ctx, world)
     let b1 = create_work_bufs(1, max_ctx, world)
     let h_row_bytes = H.to_u64() * 2
@@ -320,6 +320,194 @@ priv fn cmd_bench(
     0
 }
 
+// Prefill & Hybrid Prefix-Cache Shootout across all 4 Sparks:
+//   1. Cold prefill sweep: pp128, pp512, pp1024, pp2048, pp4096, pp8192 (M=1024 chunking, MTP priming ON!)
+//   2. Warm prefix-cache hit + bit-exact 64-token greedy parity proof (cold 8224t vs warm 8192t+32t)!
+priv fn prefill_prompt_cached(
+    w: ModelWeights, st: KvState, mut cache: PrefixCache, b_pf: WorkBufs, b1: WorkBufs, plan: Vec<BlockSpec>,
+    prompt: Vec<i64>, prime_mtp: bool, d_h_anchor: u64, mut out_hit: i32
+) -> i32 needs { BlCuda, BlFabric } {
+    let n = prompt.len().to_i32()
+    let last_tok: i32 = 0
+    let h_row_bytes = H.to_u64() * 2
+    let prev_last_h = BlCuda.alloc(h_row_bytes)
+    let start_pos = prefix_cache_restore(mut cache, st, prompt, prev_last_h)
+    out_hit = start_pos
+    let pos: i32 = start_pos
+
+    while pos < n {
+        let rem = n - pos
+        let clen: i32 = if rem > PREFILL_CHUNK { PREFILL_CHUNK } else { rem }
+        let chunk: Vec<i64> = []
+        for i in 0..clen.to_u64() { chunk.push(prompt[(pos + i.to_i32()).to_u64()]) }
+        let is_last = (pos + clen >= n)
+        let out = forward_step_greedy(w, st, b_pf, plan, chunk, pos, false, false)
+        let last_h_ptr = b_pf.final_h + (clen - 1).to_u64() * h_row_bytes
+        if prime_mtp && w.mtp.loaded {
+            if pos == 0 {
+                if clen > 1 {
+                    let mtp_toks: Vec<i64> = []
+                    for i in 1..clen.to_u64() { mtp_toks.push(chunk[i]) }
+                    let _ = mtp_step_greedy(w, st, b_pf, mtp_toks, b_pf.final_h, 0, false)
+                }
+            } else {
+                let _ = mtp_step_greedy(w, st, b1, [chunk[0]], prev_last_h, pos - 1, false)
+                if clen > 1 {
+                    let mtp_toks: Vec<i64> = []
+                    for i in 1..clen.to_u64() { mtp_toks.push(chunk[i]) }
+                    let _ = mtp_step_greedy(w, st, b_pf, mtp_toks, b_pf.final_h, pos, false)
+                }
+            }
+            let _ = BlCuda.copy_d2d(prev_last_h, last_h_ptr, h_row_bytes)
+        }
+        for t in chunk { cache.tokens.push(t) }
+        pos += clen
+        prefix_cache_save(mut cache, st, last_h_ptr, pos)
+        if is_last {
+            last_tok = out[0]
+            if d_h_anchor != 0 {
+                let _ = BlCuda.copy_d2d(d_h_anchor, last_h_ptr, h_row_bytes)
+            }
+        }
+    }
+    let _ = BlCuda.free(prev_last_h)
+    last_tok
+}
+
+priv fn cmd_prefill(
+    pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, port: i32,
+    dense_fp8: bool, run_mtp: bool, max_ctx: i32
+) -> u8
+    needs { std.sys.Stdio, BlCuda, BlFabric }
+    fails { std.sys.IoError, LoadError }
+{
+    if BlCuda.init(0) != 0 { fail LoadError { msg: "bc_init failed" } }
+    if init_fabric(rank, world, master_ip, port) != 0 { fail LoadError { msg: "bc_fabric_init failed" } }
+
+    let t0 = BlCuda.timer_ns()
+    let w = load_rank_weights(pack_dir, rank, world, dense_fp8, run_mtp)?
+    let _ = BlFabric.barrier()
+    let t1 = BlCuda.timer_ns()
+    let load_s = (t1 - t0).to_f64() / 1000000000.0
+    if rank == 0 {
+        std.sys.Stdio.write_out("LOADED 422B for PREFILL SHOOTOUT (chunk=$PREFILL_CHUNK fp8=$dense_fp8 mtp=$run_mtp) in ${load_s}s\n")?
+    }
+
+    let plan = build_block_plan()
+    let st = create_kv_state(max_ctx, world, run_mtp)
+    let cache = create_prefix_cache(world, 32)
+    let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
+    let b4 = create_work_bufs(4, max_ctx, world)
+    let b1 = create_work_bufs(1, max_ctx, world)
+    let h_row_bytes = H.to_u64() * 2
+    let d_h_anchor = BlCuda.alloc(h_row_bytes)
+    let d_mtp_in   = BlCuda.alloc(h_row_bytes)
+
+    // Deterministic synthetic token pool (all 4 ranks build exact same IDs!)
+    let lens: Vec<i32> = [128, 512, 1024, 2048, 4096, 8192]
+    for plen in lens {
+        if plen + 64 >= max_ctx { continue }
+        let pr: Vec<i64> = []
+        pr.push(BOS_TOKEN)
+        let i: i32 = 1
+        while i < plen {
+            pr.push((1000 + ((i * 131 + 17) % 20000)).to_i64())
+            i += 1
+        }
+        prefix_cache_clear(mut cache)
+        let _ = BlFabric.barrier()
+        let hit0: i32 = 0
+        let ta = BlCuda.timer_ns()
+        let _ = prefill_prompt_cached(w, st, mut cache, b_pf, b1, plan, pr, run_mtp, d_h_anchor, mut hit0)
+        let _ = BlCuda.sync()
+        let tb = BlCuda.timer_ns()
+        let ms = (tb - ta).to_f64() / 1000000.0
+        let tps = (plen.to_f64() * 1000.0) / ms
+        if rank == 0 {
+            std.sys.Stdio.write_out("COLD_PREFILL pp=$plen: ${ms} ms (${tps} tok/s)\n")?
+        }
+    }
+
+    // Exact Hybrid Prefix-Cache Parity & Warm TTFT Proof:
+    //   1. Cold 8224 tokens (8192 prefix + 32 suffix) -> generate 64 tokens via MTP-3
+    //   2. Warm 8192 prefix in cache -> submit same 8224 tokens -> measure warm TTFT & 64/64 bit-exact parity!
+    let pfx_len: i32 = if max_ctx >= 8400 { 8192 } else { 2048 }
+    let sfx_len: i32 = 32
+    let pfx: Vec<i64> = []
+    pfx.push(BOS_TOKEN)
+    let pi: i32 = 1
+    while pi < pfx_len {
+        pfx.push((2000 + ((pi * 97 + 31) % 20000)).to_i64())
+        pi += 1
+    }
+    let full_pr: Vec<i64> = []
+    for t in pfx { full_pr.push(t) }
+    let si: i32 = 0
+    while si < sfx_len {
+        full_pr.push((5000 + si * 19).to_i64())
+        si += 1
+    }
+    let full_len = full_pr.len().to_i32()
+
+    // Cold run on full_pr + 64-tok decode
+    prefix_cache_clear(mut cache)
+    let _ = BlFabric.barrier()
+    let hit_c: i32 = 0
+    let tc0 = BlCuda.timer_ns()
+    let seed_c = prefill_prompt_cached(w, st, mut cache, b_pf, b1, plan, full_pr, run_mtp, d_h_anchor, mut hit_c)
+    let _ = BlCuda.sync()
+    let tc1 = BlCuda.timer_ns()
+    let cold_ttft = (tc1 - tc0).to_f64() / 1000000.0
+    let cold_gen: Vec<i32> = [seed_c]
+    let cur_c = seed_c
+    let pos_c = full_len
+    while cold_gen.len().to_i32() < 64 {
+        let out = forward_step_greedy(w, st, b1, plan, [cur_c.to_i64()], pos_c, true, false)
+        cur_c = out[0]
+        cold_gen.push(cur_c)
+        pos_c += 1
+    }
+
+    // Warm run: prime cache with pfx (8192 toks), then submit full_pr (8192 + 32 toks) and decode 64 toks!
+    prefix_cache_clear(mut cache)
+    let hit_p: i32 = 0
+    let _ = prefill_prompt_cached(w, st, mut cache, b_pf, b1, plan, pfx, run_mtp, d_h_anchor, mut hit_p)
+    let _ = BlFabric.barrier()
+    let hit_w: i32 = 0
+    let tw0 = BlCuda.timer_ns()
+    let seed_w = prefill_prompt_cached(w, st, mut cache, b_pf, b1, plan, full_pr, run_mtp, d_h_anchor, mut hit_w)
+    let _ = BlCuda.sync()
+    let tw1 = BlCuda.timer_ns()
+    let warm_ttft = (tw1 - tw0).to_f64() / 1000000.0
+    let warm_gen: Vec<i32> = [seed_w]
+    let cur_w = seed_w
+    let pos_w = full_len
+    while warm_gen.len().to_i32() < 64 {
+        let out = forward_step_greedy(w, st, b1, plan, [cur_w.to_i64()], pos_w, true, false)
+        cur_w = out[0]
+        warm_gen.push(cur_w)
+        pos_w += 1
+    }
+
+    if rank == 0 {
+        let matches: i32 = 0
+        for idx in 0..64u64 {
+            if cold_gen[idx] == warm_gen[idx] { matches += 1 }
+        }
+        let speedup = if warm_ttft > 0.1 { cold_ttft / warm_ttft } else { 0.0 }
+        std.sys.Stdio.write_out("PREFIX_CACHE_PROOF ($full_len toks, hit=$hit_w, new=${full_len - hit_w}): cold_ttft=${cold_ttft}ms -> warm_ttft=${warm_ttft}ms (${speedup}x) | parity=$matches/64\n")?
+    }
+
+    let _ = BlFabric.barrier()
+    let _ = BlCuda.free(d_h_anchor)
+    let _ = BlCuda.free(d_mtp_in)
+    free_prefix_cache(cache)
+    free_work_bufs(b1); free_work_bufs(b4); free_work_bufs(b_pf)
+    free_kv_state(st); free_weights(w)
+    let _ = BlFabric.close()
+    0
+}
+
 pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
     provide { std.sys.Host } {
         provide { BlCuda } {
@@ -371,6 +559,24 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
                         args[5],
                         (std.num.parse_i64(args[6]) catch { _ => 29555 }).to_i32(),
                         args[7], max_new, fp8, mtp, max_ctx
+                    )?
+                }
+                if args[0] == "prefill" {
+                    // prefill <pack_dir> <tekken.json> <rank> <world> <master_ip> <port> [fp8|bf16] [mtp:1|0] [max_ctx=16384]
+                    if args.len() < 7 {
+                        std.sys.Stdio.write_out("usage: bloodchonk prefill <pack_dir> <tekken.json> <rank> <world> <master_ip> <port> [fp8|bf16] [mtp:1|0] [max_ctx]\n")?
+                        return 2
+                    }
+                    let fp8 = if args.len() > 7 { args[7] != "bf16" } else { true }
+                    let mtp = if args.len() > 8 { args[8] != "0" } else { true }
+                    let max_ctx = if args.len() > 9 { (std.num.parse_i64(args[9]) catch { _ => 16384 }).to_i32() } else { 16384 }
+                    return cmd_prefill(
+                        args[1], args[2],
+                        (std.num.parse_i64(args[3]) catch { _ => 0 }).to_i32(),
+                        (std.num.parse_i64(args[4]) catch { _ => 4 }).to_i32(),
+                        args[5],
+                        (std.num.parse_i64(args[6]) catch { _ => 29558 }).to_i32(),
+                        fp8, mtp, max_ctx
                     )?
                 }
                 if args[0] == "serve" {

@@ -107,6 +107,24 @@ EOF
     done
     exit "$FAIL"
     ;;
+  prefill)
+    MODE="${1:-fp8}"
+    MTP="${2:-1}"
+    MAX_CTX="${3:-16384}"
+    PORT="${4:-29558}"
+    MASTER_IP="192.168.1.113"
+    PIDS=()
+    for idx in 0 1 2 3; do
+      h="${SPARKS[$idx]}"
+      ssh -o BatchMode=yes "$h" "export LD_LIBRARY_PATH=\$HOME/bloodchonk/cuda/build:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}; cd ~/bloodchonk && ./bloodchonk_bin prefill \$HOME/model-lab-data/models/nemochonk-tp4 \$HOME/model-lab-data/models/nemochonk-tp4/tekken.json $idx 4 $MASTER_IP $PORT $MODE $MTP $MAX_CTX" &
+      PIDS+=($!)
+    done
+    FAIL=0
+    for p in "${PIDS[@]}"; do
+      if ! wait "$p"; then FAIL=1; fi
+    done
+    exit "$FAIL"
+    ;;
   serve)
     HTTP_PORT="${1:-18095}"
     MODE="${2:-fp8}"

@@ -12,11 +12,7 @@ extern "C" cudaStream_t bc_get_stream();
 //    Optional fused ClampedReLU2(clamp_scale) activation when apply_act == 1.
 // ============================================================================
 
-__device__ __forceinline__ float2 bc_fp8x2_to_f32x2(uint16_t packed2) {
-    uint32_t h2_bits;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed2));
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2_bits));
-}
+// (bc_fp8x2_to_f32x2 is in bc_common.cuh)
 
 template<int M_MAX, bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
 __global__ void bc_gemv_small_kernel(
@@ -146,22 +142,9 @@ __global__ void bc_gemv_small_kernel(
 
 // ============================================================================
 // 2. Blackwell sm_121a Tensor Core m16n8k16 GEMM (Prefill M > 8)
-//    Tile: BM=64, BN=64, BK=32, 4 warps (2x2 warp grid, 32x32 per warp).
-//    Supports both BF16 and FP8-row weights with 0 spills!
+//    Tile: BM=64, BN=64, BK=64, 4 warps (2x2 warp grid, 32x32 per warp).
+//    L2-friendly block ordering (bm = blockIdx.x, bn = blockIdx.y) + L2-cached loads -> 0 spills!
 // ============================================================================
-
-__device__ __forceinline__ void mma_m16n8k16_bf16(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-    );
-}
 
 template<bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
 __global__ void bc_gemm_mma_kernel(
@@ -175,19 +158,18 @@ __global__ void bc_gemm_mma_kernel(
     float clamp_scale,
     float inv_clamp_scale
 ) {
-    // 64x32 A tile + 64x32 B tile (padded stride 36 to avoid bank conflicts)
-    __shared__ __nv_bfloat16 sA[64][36];
-    __shared__ __nv_bfloat16 sB[64][36];
+    // 64x64 A tile + 64x64 B tile (padded stride 72 -> 16B aligned per row & zero bank conflicts)
+    __shared__ __nv_bfloat16 sA[64][72];
+    __shared__ __nv_bfloat16 sB[64][72];
 
-    const int bm = (int)blockIdx.y * 64;
-    const int bn = (int)blockIdx.x * 64;
+    const int bm = (int)blockIdx.x * 64;
+    const int bn = (int)blockIdx.y * 64;
     const int tid = (int)threadIdx.x; // 0..127 (4 warps)
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int wm = (warp >> 1) * 32; // 0 or 32
     const int wn = (warp & 1) * 32;  // 0 or 32
 
-    // Accumulators: 2 (m tiles of 16) x 4 (n tiles of 8) x 4 regs = 32 float regs
     float c[2][4][4];
     #pragma unroll
     for (int im = 0; im < 2; ++im)
@@ -199,45 +181,100 @@ __global__ void bc_gemm_mma_kernel(
 
     const int group = lane >> 2;  // 0..7
     const int t4    = lane & 3;   // 0..3
+    const bool k_aligned16 = ((K & 15) == 0);
+    const bool k_aligned8  = ((K & 7) == 0);
 
-    for (int k0 = 0; k0 < K; k0 += 32) {
-        // Load sA[64][32] cooperatively (128 threads x 16 elems = 2048 elems)
-        #pragma unroll
-        for (int idx = tid * 2; idx < 64 * 32; idx += 256) {
-            int r = idx >> 5;
-            int col = idx & 31;
-            int gm = bm + r;
-            int gk = k0 + col;
-            __nv_bfloat16 v0 = (gm < M && gk < K)     ? X[(int64_t)gm * K + gk]     : __float2bfloat16(0.0f);
-            __nv_bfloat16 v1 = (gm < M && gk + 1 < K) ? X[(int64_t)gm * K + gk + 1] : __float2bfloat16(0.0f);
-            sA[r][col]     = v0;
-            sA[r][col + 1] = v1;
-        }
-        // Load sB[64][32] cooperatively (W is [N, K] row-major, so sB[n][k] = W[bn+n, k0+k])
-        #pragma unroll
-        for (int idx = tid * 2; idx < 64 * 32; idx += 256) {
-            int r = idx >> 5;
-            int col = idx & 31;
-            int gn = bn + r;
-            int gk = k0 + col;
-            __nv_bfloat16 v0, v1;
-            if constexpr (!IS_FP8) {
-                const __nv_bfloat16* Wb = reinterpret_cast<const __nv_bfloat16*>(W);
-                v0 = (gn < N && gk < K)     ? Wb[(int64_t)gn * K + gk]     : __float2bfloat16(0.0f);
-                v1 = (gn < N && gk + 1 < K) ? Wb[(int64_t)gn * K + gk + 1] : __float2bfloat16(0.0f);
-            } else {
-                const uint8_t* W8 = reinterpret_cast<const uint8_t*>(W);
-                v0 = (gn < N && gk < K)     ? __float2bfloat16_rn(bc_fp8_e4m3_to_f32(W8[(int64_t)gn * K + gk]))     : __float2bfloat16(0.0f);
-                v1 = (gn < N && gk + 1 < K) ? __float2bfloat16_rn(bc_fp8_e4m3_to_f32(W8[(int64_t)gn * K + gk + 1])) : __float2bfloat16(0.0f);
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        // --- Vectorized uint4 load of sA[64][64] BF16 (512 uint4s = 4 loads/thread!) ---
+        if (k_aligned8 && k0 + 64 <= K) {
+            #pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                int idx = pass * 128 + tid; // 0..511
+                int r = idx >> 3;           // 0..63
+                int col = (idx & 7) << 3;   // 0, 8, ..., 56
+                int gm = bm + r;
+                uint4 v = (gm < M) ? *reinterpret_cast<const uint4*>(X + (int64_t)gm * K + k0 + col) : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&sA[r][col]) = v;
             }
-            sB[r][col]     = v0;
-            sB[r][col + 1] = v1;
+        } else {
+            #pragma unroll
+            for (int idx = tid * 2; idx < 64 * 64; idx += 256) {
+                int r = idx >> 6;
+                int col = idx & 63;
+                int gm = bm + r;
+                int gk = k0 + col;
+                sA[r][col]     = (gm < M && gk < K)     ? X[(int64_t)gm * K + gk]     : __float2bfloat16(0.0f);
+                sA[r][col + 1] = (gm < M && gk + 1 < K) ? X[(int64_t)gm * K + gk + 1] : __float2bfloat16(0.0f);
+            }
+        }
+
+        // --- L2-cached vectorized uint4 load of sB[64][64] (FP8: 2 uint4/thread + PTX cvt!) ---
+        if constexpr (!IS_FP8) {
+            const __nv_bfloat16* Wb = reinterpret_cast<const __nv_bfloat16*>(W);
+            if (k_aligned8 && k0 + 64 <= K) {
+                #pragma unroll
+                for (int pass = 0; pass < 4; ++pass) {
+                    int idx = pass * 128 + tid;
+                    int r = idx >> 3;
+                    int col = (idx & 7) << 3;
+                    int gn = bn + r;
+                    uint4 v = (gn < N) ? *reinterpret_cast<const uint4*>(Wb + (int64_t)gn * K + k0 + col) : make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(&sB[r][col]) = v;
+                }
+            } else {
+                #pragma unroll
+                for (int idx = tid * 2; idx < 64 * 64; idx += 256) {
+                    int r = idx >> 6;
+                    int col = idx & 63;
+                    int gn = bn + r;
+                    int gk = k0 + col;
+                    sB[r][col]     = (gn < N && gk < K)     ? Wb[(int64_t)gn * K + gk]     : __float2bfloat16(0.0f);
+                    sB[r][col + 1] = (gn < N && gk + 1 < K) ? Wb[(int64_t)gn * K + gk + 1] : __float2bfloat16(0.0f);
+                }
+            }
+        } else {
+            const uint8_t* W8 = reinterpret_cast<const uint8_t*>(W);
+            if (k_aligned16 && k0 + 64 <= K) {
+                // 64 rows x 4 uint4 (16 FP8 bytes each) = 256 uint4 = 2 loads/thread!
+                #pragma unroll
+                for (int pass = 0; pass < 2; ++pass) {
+                    int idx = pass * 128 + tid; // 0..255
+                    int r = idx >> 2;           // 0..63
+                    int col = (idx & 3) << 4;   // 0, 16, 32, 48
+                    int gn = bn + r;
+                    if (gn < N) {
+                        uint4 wv = *reinterpret_cast<const uint4*>(W8 + (int64_t)gn * K + k0 + col);
+                        const uint16_t* wp16 = reinterpret_cast<const uint16_t*>(&wv);
+                        __nv_bfloat162 out0[4], out1[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            out0[j] = __float22bfloat162_rn(bc_fp8x2_to_f32x2(wp16[j]));
+                            out1[j] = __float22bfloat162_rn(bc_fp8x2_to_f32x2(wp16[j + 4]));
+                        }
+                        *reinterpret_cast<uint4*>(&sB[r][col])     = *reinterpret_cast<const uint4*>(out0);
+                        *reinterpret_cast<uint4*>(&sB[r][col + 8]) = *reinterpret_cast<const uint4*>(out1);
+                    } else {
+                        *reinterpret_cast<uint4*>(&sB[r][col])     = make_uint4(0, 0, 0, 0);
+                        *reinterpret_cast<uint4*>(&sB[r][col + 8]) = make_uint4(0, 0, 0, 0);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int idx = tid * 2; idx < 64 * 64; idx += 256) {
+                    int r = idx >> 6;
+                    int col = idx & 63;
+                    int gn = bn + r;
+                    int gk = k0 + col;
+                    sB[r][col]     = (gn < N && gk < K)     ? __float2bfloat16_rn(bc_fp8_e4m3_to_f32(W8[(int64_t)gn * K + gk]))     : __float2bfloat16(0.0f);
+                    sB[r][col + 1] = (gn < N && gk + 1 < K) ? __float2bfloat16_rn(bc_fp8_e4m3_to_f32(W8[(int64_t)gn * K + gk + 1])) : __float2bfloat16(0.0f);
+                }
+            }
         }
         __syncthreads();
 
-        // Two k-steps of 16
+        // Four k-steps of 16 using Blackwell Tensor Core m16n8k16
         #pragma unroll
-        for (int kk = 0; kk < 32; kk += 16) {
+        for (int kk = 0; kk < 64; kk += 16) {
             uint32_t a[2][4];
             #pragma unroll
             for (int im = 0; im < 2; ++im) {
@@ -259,7 +296,7 @@ __global__ void bc_gemm_mma_kernel(
                 uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[nr][c1]);
                 #pragma unroll
                 for (int im = 0; im < 2; ++im) {
-                    mma_m16n8k16_bf16(
+                    bc_mma_m16n8k16_bf16(
                         c[im][in][0], c[im][in][1], c[im][in][2], c[im][in][3],
                         a[im][0], a[im][1], a[im][2], a[im][3], b0, b1);
                 }
@@ -330,7 +367,7 @@ static int32_t dispatch_linear(
         int blocks = (N + 3) / 4;
         bc_gemv_small_kernel<8, IS_FP8, OUT_F32, APPLY_ACT><<<blocks, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
     } else {
-        dim3 grid((N + 63) / 64, (M + 63) / 64);
+        dim3 grid((M + 63) / 64, (N + 63) / 64);
         bc_gemm_mma_kernel<IS_FP8, OUT_F32, APPLY_ACT><<<grid, 128, 0, st>>>(X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs);
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;

@@ -175,39 +175,52 @@ __global__ void bc_indexer_score_kernel(
     int32_t pos0,
     int32_t max_len
 ) {
-    // Grid: ((max_len + 3) / 4, M), Block: 128 (4 warps = 4 key positions per block)
-    int32_t tok = (int32_t)blockIdx.y;
+    // Grid: ((max_len + 3) / 4, (M + 3) / 4), Block: 128 (4 warps = 4 key positions, 4 query tokens/warp!)
+    int32_t tok0 = (int32_t)blockIdx.y * 4;
     int32_t s = (int32_t)blockIdx.x * 4 + (int32_t)(threadIdx.x >> 5);
     int lane = (int)(threadIdx.x & 31);
-    if (tok >= M || s >= max_len) return;
+    if (tok0 >= M || s >= max_len) return;
 
-    int32_t seq_len = pos0 + tok + 1;
-    if (s >= seq_len) {
-        if (lane == 0) scores_out[(int64_t)tok * max_len + s] = -INFINITY;
+    int32_t t_cnt = (M - tok0 < 4) ? (M - tok0) : 4;
+    int32_t max_seq = pos0 + tok0 + t_cnt;
+    if (s >= max_seq) {
+        if (lane == 0) {
+            for (int32_t tm = 0; tm < t_cnt; ++tm) {
+                scores_out[(int64_t)(tok0 + tm) * max_len + s] = -INFINITY;
+            }
+        }
         return;
     }
 
+    // Load 4 FP8 bytes of K once and reuse across all 4 query tokens (hardware cvt.rn.f16x2.e4m3x2!)
     const uint8_t* k_row = idx_k_cache + (int64_t)s * BC_IDX_ROW_BYTES;
     float k_scale = *reinterpret_cast<const float*>(k_row + 128);
-    float kv[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) kv[j] = bc_fp8_e4m3_to_f32(k_row[lane * 4 + j]);
+    uint32_t kp = *reinterpret_cast<const uint32_t*>(k_row + lane * 4);
+    float2 k01 = bc_fp8x2_to_f32x2((uint16_t)(kp & 0xFFFFu));
+    float2 k23 = bc_fp8x2_to_f32x2((uint16_t)(kp >> 16));
 
-    float total = 0.0f;
-    const uint8_t* q_tok = q_fp8 + (int64_t)tok * BC_IDX_N_HEADS * BC_IDX_HEAD_DIM;
-    const float* w_tok = w_eff + (int64_t)tok * BC_IDX_N_HEADS;
+    for (int32_t tm = 0; tm < t_cnt; ++tm) {
+        int32_t tok = tok0 + tm;
+        if (s >= pos0 + tok + 1) {
+            if (lane == 0) scores_out[(int64_t)tok * max_len + s] = -INFINITY;
+            continue;
+        }
+        float total = 0.0f;
+        const uint8_t* q_tok = q_fp8 + (int64_t)tok * BC_IDX_N_HEADS * BC_IDX_HEAD_DIM;
+        const float* w_tok = w_eff + (int64_t)tok * BC_IDX_N_HEADS;
 
-    #pragma unroll
-    for (int h = 0; h < BC_IDX_N_HEADS; ++h) {
-        const uint8_t* qh = q_tok + h * BC_IDX_HEAD_DIM + lane * 4;
-        float d = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 4; ++j) d = fmaf(bc_fp8_e4m3_to_f32(qh[j]), kv[j], d);
-        float dot = bc_warp_sum(d);
-        if (dot > 0.0f) total = fmaf(w_tok[h], dot, total);
-    }
-    if (lane == 0) {
-        scores_out[(int64_t)tok * max_len + s] = total * k_scale;
+        for (int h = 0; h < BC_IDX_N_HEADS; ++h) {
+            uint32_t qp = *reinterpret_cast<const uint32_t*>(q_tok + h * BC_IDX_HEAD_DIM + lane * 4);
+            float2 q01 = bc_fp8x2_to_f32x2((uint16_t)(qp & 0xFFFFu));
+            float2 q23 = bc_fp8x2_to_f32x2((uint16_t)(qp >> 16));
+            float d = fmaf(q01.x, k01.x, fmaf(q01.y, k01.y, fmaf(q23.x, k23.x, q23.y * k23.y)));
+            float dot = bc_warp_sum(d);
+            if (dot > 0.0f) total = fmaf(w_tok[h], dot, total);
+        }
+        if (lane == 0) {
+            scores_out[(int64_t)tok * max_len + s] = total * k_scale;
+        }
     }
 }
 
@@ -244,12 +257,10 @@ __global__ void bc_indexer_select_topk_kernel(
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_rem;
-    __shared__ uint32_t s_out_cnt;
 
     if (tid == 0) {
         s_prefix = 0u;
         s_rem = (uint32_t)topk;
-        s_out_cnt = 0u;
     }
     __syncthreads();
 
@@ -285,22 +296,85 @@ __global__ void bc_indexer_select_topk_kernel(
     }
 
     uint32_t thresh = s_prefix;
-    // Pass 1: emit strictly greater than threshold
-    for (int32_t i = tid; i < seq_len; i += blockDim.x) {
-        uint32_t k = bc_f32_to_ordered_u32(srow[i]);
-        if (k > thresh) {
-            uint32_t pos = atomicAdd(&s_out_cnt, 1u);
-            if ((int32_t)pos < topk) out_idx[pos] = i;
-        }
+
+    // Zero-atomic deterministic exact top-K emission in strict ascending index order [0..seq_len-1]!
+    // Guarantees 100% bit-exact cross-rank TP4 & prefix-cache determinism + coalesced KV reads.
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ uint32_t s_weq[8];
+    __shared__ uint32_t s_eq_rem;
+    __shared__ uint32_t s_eq_chunk;
+    __shared__ uint32_t s_kp_chunk;
+    __shared__ uint32_t s_out_base;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    uint32_t lane_mask = (1u << lane) - 1u;
+
+    uint32_t local_gt = 0u;
+    for (int32_t i = tid; i < seq_len; i += 256) {
+        if (bc_f32_to_ordered_u32(srow[i]) > thresh) local_gt += 1u;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) local_gt += __shfl_xor_sync(0xFFFFFFFFu, local_gt, off);
+    if (lane == 0) s_wcnt[warp] = local_gt;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t gt_tot = 0u;
+        for (int w = 0; w < 8; ++w) gt_tot += s_wcnt[w];
+        s_eq_rem = (gt_tot < (uint32_t)topk) ? ((uint32_t)topk - gt_tot) : 0u;
+        s_out_base = 0u;
     }
     __syncthreads();
-    // Pass 2: emit equal to threshold up to exact topk count
-    for (int32_t i = tid; i < seq_len; i += blockDim.x) {
-        uint32_t k = bc_f32_to_ordered_u32(srow[i]);
-        if (k == thresh) {
-            uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+
+    for (int32_t base = 0; base < seq_len; base += 256) {
+        int32_t i = base + tid;
+        bool is_gt = false;
+        bool is_eq = false;
+        if (i < seq_len) {
+            uint32_t k = bc_f32_to_ordered_u32(srow[i]);
+            is_gt = (k > thresh);
+            is_eq = (k == thresh);
+        }
+        uint32_t m_eq = __ballot_sync(0xFFFFFFFFu, is_eq);
+        uint32_t w_eq_rank = __popc(m_eq & lane_mask);
+        if (lane == 0) s_weq[warp] = __popc(m_eq);
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            for (int w = 0; w < 8; ++w) {
+                uint32_t c = s_weq[w];
+                s_weq[w] = acc;
+                acc += c;
+            }
+            s_eq_chunk = acc;
+        }
+        __syncthreads();
+
+        bool keep = is_gt || (is_eq && (s_weq[warp] + w_eq_rank) < s_eq_rem);
+        uint32_t m_kp = __ballot_sync(0xFFFFFFFFu, keep);
+        uint32_t w_kp_rank = __popc(m_kp & lane_mask);
+        if (lane == 0) s_wcnt[warp] = __popc(m_kp);
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            for (int w = 0; w < 8; ++w) {
+                uint32_t c = s_wcnt[w];
+                s_wcnt[w] = acc;
+                acc += c;
+            }
+            s_kp_chunk = acc;
+        }
+        __syncthreads();
+
+        if (keep) {
+            uint32_t pos = s_out_base + s_wcnt[warp] + w_kp_rank;
             if ((int32_t)pos < topk) out_idx[pos] = i;
         }
+        __syncthreads();
+        if (tid == 0) {
+            s_out_base += s_kp_chunk;
+            s_eq_rem = (s_eq_rem > s_eq_chunk) ? (s_eq_rem - s_eq_chunk) : 0u;
+        }
+        __syncthreads();
     }
     if (tid == 0) valid_counts[tok] = topk;
 }
@@ -502,6 +576,119 @@ __global__ void bc_sparse_mqa_fp8_direct_kernel(
     }
 }
 
+// 8-Warp Shared-KV Sparse MQA Prefill Kernel (M > 4, n_heads <= 8):
+// All 8 local Q heads share ONE single 528-byte KV row load into shared memory (8x less KV DRAM!)
+// while preserving bit-exact per-head online FP32 softmax math!
+__global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
+    const __nv_bfloat16* __restrict__ q_buf,
+    const uint8_t* __restrict__ kv_cache,
+    const int32_t* __restrict__ topk_indices,
+    const int32_t* __restrict__ valid_counts,
+    __nv_bfloat16* __restrict__ out_buf,
+    int32_t M,
+    int32_t n_heads,
+    int32_t q_row_stride,
+    int32_t topk,
+    float sm_scale
+) {
+    constexpr int TILE_K = 16;
+    __shared__ alignas(16) uint8_t s_kv[TILE_K][BC_MQA_FP8_ROW_BYTES];
+
+    const int32_t tok = (int32_t)blockIdx.x;
+    if (tok >= M) return;
+    const int tid = (int)threadIdx.x;   // 0..255
+    const int warp = tid >> 5;          // 0..7 -> Q head h
+    const int lane = tid & 31;
+
+    const int32_t vc = valid_counts[tok];
+    const int32_t* idx_row = topk_indices + (int64_t)tok * topk;
+
+    float q0[4], q1[4];
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (warp < n_heads) {
+        const __nv_bfloat16* qh = q_buf + (int64_t)tok * q_row_stride + warp * BC_MQA_HEAD_DIM;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            q0[j] = __bfloat162float(qh[lane * 4 + j]);
+            q1[j] = __bfloat162float(qh[128 + lane * 4 + j]);
+        }
+    }
+
+    float e_max = -INFINITY;
+    float e_sum = 0.0f;
+
+    // 528 bytes = 33 x 16B uint4! 16 rows x 33 uint4 = 528 uint4 -> ~2 uint4 loads per thread!
+    for (int32_t i0 = 0; i0 < vc; i0 += TILE_K) {
+        int32_t tile_n = (vc - i0 < TILE_K) ? (vc - i0) : TILE_K;
+        int32_t total_u4 = tile_n * 33;
+        for (int32_t u = tid; u < total_u4; u += 256) {
+            int32_t r = u / 33;
+            int32_t c = u - r * 33;
+            int32_t kv_pos = idx_row[i0 + r];
+            uint4 val = (kv_pos >= 0)
+                ? *reinterpret_cast<const uint4*>(kv_cache + (int64_t)kv_pos * BC_MQA_FP8_ROW_BYTES + c * 16)
+                : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(s_kv[r] + c * 16) = val;
+        }
+        __syncthreads();
+
+        if (warp < n_heads) {
+            for (int32_t r = 0; r < tile_n; ++r) {
+                int32_t kv_pos = idx_row[i0 + r];
+                if (kv_pos < 0) continue;
+                const uint8_t* row = s_kv[r];
+                const float* scales = reinterpret_cast<const float*>(row + 512);
+                float sk0 = scales[0], sk1 = scales[1], sv0 = scales[2], sv1 = scales[3];
+
+                uint32_t kp0 = *reinterpret_cast<const uint32_t*>(row + lane * 4);
+                uint32_t kp1 = *reinterpret_cast<const uint32_t*>(row + 128 + lane * 4);
+                float2 k0a = bc_fp8x2_to_f32x2((uint16_t)(kp0 & 0xFFFFu));
+                float2 k0b = bc_fp8x2_to_f32x2((uint16_t)(kp0 >> 16));
+                float2 k1a = bc_fp8x2_to_f32x2((uint16_t)(kp1 & 0xFFFFu));
+                float2 k1b = bc_fp8x2_to_f32x2((uint16_t)(kp1 >> 16));
+                float d0 = fmaf(q0[0], k0a.x, fmaf(q0[1], k0a.y, fmaf(q0[2], k0b.x, q0[3] * k0b.y)));
+                float d1 = fmaf(q1[0], k1a.x, fmaf(q1[1], k1a.y, fmaf(q1[2], k1b.x, q1[3] * k1b.y)));
+                float qk = (bc_warp_sum(d0) * sk0 + bc_warp_sum(d1) * sk1) * sm_scale;
+
+                float n_max = fmaxf(e_max, qk);
+                float alpha = (e_max == -INFINITY) ? 0.0f : expf(e_max - n_max);
+                float p = expf(qk - n_max);
+                e_sum = e_sum * alpha + p;
+                e_max = n_max;
+
+                float p0 = p * sv0;
+                float p1 = p * sv1;
+                uint32_t vp0 = *reinterpret_cast<const uint32_t*>(row + 256 + lane * 4);
+                uint32_t vp1 = *reinterpret_cast<const uint32_t*>(row + 384 + lane * 4);
+                float2 v0a = bc_fp8x2_to_f32x2((uint16_t)(vp0 & 0xFFFFu));
+                float2 v0b = bc_fp8x2_to_f32x2((uint16_t)(vp0 >> 16));
+                float2 v1a = bc_fp8x2_to_f32x2((uint16_t)(vp1 & 0xFFFFu));
+                float2 v1b = bc_fp8x2_to_f32x2((uint16_t)(vp1 >> 16));
+                acc0[0] = fmaf(p0, v0a.x, acc0[0] * alpha);
+                acc0[1] = fmaf(p0, v0a.y, acc0[1] * alpha);
+                acc0[2] = fmaf(p0, v0b.x, acc0[2] * alpha);
+                acc0[3] = fmaf(p0, v0b.y, acc0[3] * alpha);
+                acc1[0] = fmaf(p1, v1a.x, acc1[0] * alpha);
+                acc1[1] = fmaf(p1, v1a.y, acc1[1] * alpha);
+                acc1[2] = fmaf(p1, v1b.x, acc1[2] * alpha);
+                acc1[3] = fmaf(p1, v1b.y, acc1[3] * alpha);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp < n_heads) {
+        __nv_bfloat16* out_h = out_buf + ((int64_t)tok * n_heads + warp) * BC_MQA_HEAD_DIM;
+        float inv_sum = (e_sum > 0.0f) ? (1.0f / e_sum) : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out_h[lane * 4 + j]       = __float2bfloat16_rn(acc0[j] * inv_sum);
+            out_h[128 + lane * 4 + j] = __float2bfloat16_rn(acc1[j] * inv_sum);
+        }
+    }
+}
+
 extern "C" {
 
 int32_t bc_mqa_fp8_kv_write(
@@ -538,7 +725,7 @@ int32_t bc_indexer_topk(
         bc_indexer_q_prep_kernel<<<qgrid, 32, 0, st>>>(
             (const __nv_bfloat16*)d_q_bf16, (const __nv_bfloat16*)d_kw_bf16,
             (uint8_t*)d_q_fp8_scratch, (float*)d_weff_scratch, m, kw_row_stride);
-        dim3 sgrid((max_len + 3) / 4, m);
+        dim3 sgrid((max_len + 3) / 4, (m + 3) / 4);
         bc_indexer_score_kernel<<<sgrid, 128, 0, st>>>(
             (const uint8_t*)d_q_fp8_scratch, (const float*)d_weff_scratch,
             (const uint8_t*)d_idx_k_cache_u8, (float*)d_scores_scratch, m, pos0, max_len);
@@ -562,7 +749,12 @@ int32_t bc_sparse_mqa_fp8_fwd(
     if (m <= 4 && max_valid_hint > 1024 && d_mid_out_f32 != 0 && d_mid_lse_f32 != 0) {
         n_splits = 8;
     }
-    if (n_splits == 1) {
+    if (m > 4 && n_heads <= 8) {
+        bc_sparse_mqa_fp8_prefill_sharedkv_kernel<<<m, 256, 0, st>>>(
+            (const __nv_bfloat16*)d_q_bf16, (const uint8_t*)d_kv_cache_u8,
+            (const int32_t*)d_topk_indices_i32, (const int32_t*)d_valid_counts_i32,
+            (__nv_bfloat16*)d_out_bf16, m, n_heads, q_row_stride, topk, SM_SCALE);
+    } else if (n_splits == 1) {
         dim3 grid(n_heads, m);
         bc_sparse_mqa_fp8_direct_kernel<<<grid, 32, 0, st>>>(
             (const __nv_bfloat16*)d_q_bf16, (const uint8_t*)d_kv_cache_u8,

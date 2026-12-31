@@ -7,14 +7,26 @@
 #include <math.h>
 #include <stdint.h>
 
-// Exact OCP MXFP4 E2M1 decode (branchless register lookup)
+// Exact OCP MXFP4 (E2M1 x UE8M0) -> BF16 bit pattern (zero-LUT, branchless!).
+// Valid for all e_sf in [2, 250] (exact power-of-2 exponent shift; 100% bit-exact!).
+__device__ __forceinline__ uint16_t bc_e2m1_ue8m0_to_bf16_fast(uint32_t nib, uint32_t base_exp) {
+    uint32_t m = nib & 7u;
+    uint32_t sign = (nib & 8u) << 12;
+    uint32_t adj = (m == 1u) ? 0u : (m << 6);
+    uint32_t mag = (m == 0u) ? 0u : (base_exp + adj);
+    return (uint16_t)(sign | mag);
+}
+
+// Exact OCP MXFP4 E2M1 decode (zero constant-cache LUT, pure register ALU!)
 __device__ __forceinline__ float bc_e2m1_to_f32(uint32_t nib) {
-    // nib & 0x7: 0->0, 1->0.5, 2->1.0, 3->1.5, 4->2.0, 5->3.0, 6->4.0, 7->6.0
-    static constexpr float LUT[16] = {
-        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    return LUT[nib & 0xFu];
+    uint32_t bf16 = bc_e2m1_ue8m0_to_bf16_fast(nib, 0x3F00u);
+    return __uint_as_float(bf16 << 16);
+}
+
+__device__ __forceinline__ float2 bc_fp8x2_to_f32x2(uint16_t packed2) {
+    uint32_t h2_bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed2));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2_bits));
 }
 
 // Exact UE8M0 exponent byte -> float32 power-of-two scale (OCP MX spec)
@@ -78,4 +90,17 @@ __device__ __forceinline__ uint8_t bc_f32_to_fp8_e4m3(float v) {
     float c = fminf(fmaxf(v, -448.0f), 448.0f);
     __nv_fp8_e4m3 f(c);
     return f.__x;
+}
+
+__device__ __forceinline__ void bc_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
 }
