@@ -760,6 +760,12 @@ pub fn forward_chunk(
             assert BlFabric.allreduce_bf16(buf.update, m.to_i64() * H.to_i64(), stream) == 0
         }
 
+        // On decode, hide two small exchanges behind independent compute.
+        // Larger prefill batches use one fused reduce-scatter + all-gather.
+        let overlap = partition && m <= 256
+        if overlap {
+            assert BlFabric.begin_bf16(buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0
+        }
         // The shared expert consumes the post-attention read. Routed
         // experts have already consumed the *pre*-attention shortcut.
         if spec.ffn_kind != FFN_NONE {
@@ -771,16 +777,19 @@ pub fn forward_chunk(
             assert BlCuda.linear(buf.dense_h, blk.dense_w2, blk.dense_w2_sc, buf.update, m, H, dense_i_l) == 0
             assert BlFabric.allreduce_bf16(buf.update, m.to_i64() * H.to_i64(), stream) == 0
         } else if spec.ffn_kind == FFN_MOE {
-            // Shared expert (reads post-attention streams) + Routed Latent MXFP4 Shortcut MoE (reads pre-attention sc_in)
-            // Compute BOTH partial outputs before ONE fused RoCEv2 AllReduce (saves 36 barriers/step!)
             assert BlCuda.linear_clamped_relu2(buf.x_in, blk.sh_w1, blk.sh_w1_sc, buf.sh_h, m, moe_i_l, H, CLAMP_SCALE) == 0
             assert BlCuda.linear(buf.sh_h, blk.sh_w2, blk.sh_w2_sc, buf.shared_out, m, H, moe_i_l) == 0
 
-            // Single fused AllReduce for shared_out [M, 5632] + lat_out [M, 1536]!
-            assert BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),
-                                             buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0
+            if overlap {
+                assert BlFabric.finish_bf16() == 0
+                assert BlFabric.begin_bf16(buf.shared_out, m.to_i64() * H.to_i64(), stream) == 0
+            } else {
+                assert BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),
+                                                buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0
+            }
             assert BlCuda.rmsnorm(buf.lat_out, 0, blk.latent_norm, NORM_EPS, m, MOE_LATENT, buf.lat_in) == 0
             assert BlCuda.linear(buf.lat_in, blk.up_proj, blk.up_proj_sc, buf.update, m, H, MOE_LATENT) == 0
+            if overlap { assert BlFabric.finish_bf16() == 0 }
         }
 
         let write = if spec.ffn_kind == FFN_NONE { blk.attn_write_logit } else { blk.ffn_write_logit }
