@@ -8,6 +8,28 @@ PACK_DIR="\$HOME/model-lab-data/models/nemochonk-tp4"
 
 cmd="${1:-all}"
 
+# A single wait with multiple PIDs reports only the last command's status.
+# Check senders first: if one fails, its receiver can be waiting for another
+# file. Close only this script's remaining transfer jobs before returning.
+wait_for_transfers() {
+  local pid rc peer
+  for pid in "$@"; do
+    if wait "$pid"; then
+      continue
+    else
+      rc=$?
+    fi
+    echo "TP4 transfer job $pid failed (status $rc)" >&2
+    for peer in $(jobs -pr); do
+      if ! kill -TERM "$peer" 2>/dev/null && kill -0 "$peer" 2>/dev/null; then
+        echo "Failed to stop transfer job $peer" >&2
+      fi
+    done
+    wait
+    return "$rc"
+  done
+}
+
 run_shard() {
   echo "=== [1/2] Sharding 258.3 GB checkpoint -> 4 TP4 packs on magnolia ==="
   ssh -o BatchMode=yes magnolia 'bash -s' <<'EOF'
@@ -40,7 +62,7 @@ run_distribute() {
   (ssh -o BatchMode=yes magnolia 'python3 ~/bloodchonk/scripts/ring_cp.py --send --ip 10.202.0.1 --port 29621 ~/model-lab-data/models/nemochonk-tp4/rank2.json ~/model-lab-data/models/nemochonk-tp4/rank2.bcw') &
   S_C=$!
 
-  wait $S_W $P_W $S_C $P_C
+  wait_for_transfers "$S_W" "$S_C" "$P_W" "$P_C"
   echo "Wave 1 complete (willow=rank0, cypress=rank2)!"
 
   # Wave 2: magnolia -> maple (rank3) relayed in-memory through cypress 200GbE (10.202.0.1 -> 10.203.0.2)!
@@ -71,8 +93,9 @@ srv.close()
 PY') &
   P_R=$!
   sleep 1
-  ssh -o BatchMode=yes magnolia 'python3 ~/bloodchonk/scripts/ring_cp.py --send --ip 10.202.0.1 --port 29623 ~/model-lab-data/models/nemochonk-tp4/rank3.json ~/model-lab-data/models/nemochonk-tp4/rank3.bcw'
-  wait $P_R $P_M
+  ssh -o BatchMode=yes magnolia 'python3 ~/bloodchonk/scripts/ring_cp.py --send --ip 10.202.0.1 --port 29623 ~/model-lab-data/models/nemochonk-tp4/rank3.json ~/model-lab-data/models/nemochonk-tp4/rank3.bcw' &
+  S_M=$!
+  wait_for_transfers "$S_M" "$P_R" "$P_M"
   echo "Wave 2 complete (maple=rank3)! All 4 Sparks have their TP4 packs!"
 }
 
