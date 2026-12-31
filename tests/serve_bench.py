@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Serial, repeatable SSE workloads. Record wall clock independently of server timing."""
 import argparse
+from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
@@ -173,17 +174,18 @@ def message_reuse():
             yield f"{idx}-{group}-{i}", rows, 96, None
 
 
+@contextmanager
 def open_chat(url, body):
     parsed = urllib.parse.urlsplit(url)
     cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    conn = cls(parsed.netloc, timeout=600)
     data = json.dumps(body)
-    t0 = time.perf_counter()
-    conn.request("POST", parsed.path + "/chat/completions", data, {"Content-Type": "application/json"})
-    response = conn.getresponse()
-    if response.status != 200:
-        raise RuntimeError((response.status, response.read()[:512]))
-    return response, t0
+    with closing(cls(parsed.netloc, timeout=600)) as conn:
+        t0 = time.perf_counter()
+        conn.request("POST", parsed.path + "/chat/completions", data, {"Content-Type": "application/json"})
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError((response.status, response.read()[:512]))
+            yield response, t0
 
 
 def turnover(url, text):
@@ -191,8 +193,8 @@ def turnover(url, text):
     # non-streaming usage so a valid empty piece cannot mask a failed run.
     body = dict(model="nemochonk-flash-422b", messages=[{"role": "user", "content": text}],
                 stream=False, max_tokens=1, temperature=0)
-    response, _ = open_chat(url, body)
-    data = json.load(response)
+    with open_chat(url, body) as (response, _):
+        data = json.load(response)
     if data["usage"]["completion_tokens"] != 1 or data["choices"][0]["finish_reason"] not in ("stop", "length"):
         raise RuntimeError("incomplete turnover request")
 
@@ -202,7 +204,11 @@ def request(url, messages, count, expected=None, effort=None):
                 max_tokens=count, temperature=0)
     if effort is not None:
         body["reasoning_effort"] = effort
-    response, t0 = open_chat(url, body)
+    with open_chat(url, body) as (response, t0):
+        return read_stream(response, t0, count, expected)
+
+
+def read_stream(response, t0, count, expected):
     first = {}
     metadata = None
     finish = None
@@ -232,7 +238,6 @@ def request(url, messages, count, expected=None, effort=None):
                     first[field] = round(1000 * (time.perf_counter() - t0), 3)
                 pieces.append([field, delta[field]])
     end = time.perf_counter()
-    conn.close()
     if not done or not pieces or finish not in ("stop", "length"):
         raise RuntimeError("No visible tokens or incomplete SSE stream")
     if expected is not None:
