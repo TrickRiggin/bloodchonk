@@ -108,6 +108,31 @@ class Check:
             print(label, "ref/candidate us", *timings, flush=True)
 
 
+def shortcut(c):
+    # Check both packed strides and both result types. Each rank has
+    # different weights, with the same layout and FP8 row scales.
+    lib.bc_project_shortcut.argtypes = [C.c_uint64]*5 + [C.c_int32]
+    k = 5632
+    for m in range(1, 9):
+        x = c.put(bfloat((m, k)))
+        gate = c.put(bfloat((128, k)))
+        down = c.put(rng.integers(0, 256, (384, k), dtype=np.uint8) & 0xfe)
+        scale = c.put(rng.random(384, dtype=np.float32))
+        out = c.put(np.zeros(m * (128*4 + 384*2), dtype=np.uint8))
+        latent = out + m * 128 * 4
+
+        def run(impl):
+            if impl is lib:
+                c.call(impl, "bc_project_shortcut", x, gate, down, scale, out, m)
+            else:
+                c.call(impl, "bc_linear_f32", x, gate, 0, out, m, 128, k)
+                c.call(impl, "bc_linear", x, down, scale, latent, m, 384, k)
+
+        c.compare(f"shortcut m={m}", run,
+                  [(out, (m, 128), np.float32), (latent, (m, 384), np.uint16)], 100)
+        c.release()
+
+
 def attention(c, full):
     for m, length in ([(m, n) for m in (1, 2, 3, 4) for n in
                        (0, 1, 3, 7, 16, 63, 127, 257, 512, 1023, 1024, 1025, 2047, 2048)] +
@@ -607,9 +632,11 @@ if __name__ == "__main__":
     parser.add_argument("reference", type=Path)
     parser.add_argument("--time", action="store_true")
     parser.add_argument("--full", action="store_true", help="also use model-sized projection weights")
-    parser.add_argument("--only", choices=["dense", "experts", "attention", "indexer", "gdp", "greedy", "verify", "wide", "suffix", "tails"])
+    parser.add_argument("--only", choices=["dense", "shortcut", "experts", "attention", "indexer", "gdp", "greedy", "verify", "wide", "suffix", "tails"])
     args = parser.parse_args()
     check = Check(args.reference, args.time)
+    if args.only in (None, "shortcut"):
+        shortcut(check)
     if args.only in (None, "attention"):
         attention(check, args.full)
     if args.only in (None, "dense"):

@@ -16,7 +16,8 @@ extern "C" cudaStream_t bc_get_stream();
 // (bc_fp8x2_to_f32x2 is in bc_common.cuh)
 
 template<int M, bool IS_FP8, bool OUT_F32, bool APPLY_ACT, bool TILED = false>
-__global__ void bc_gemv_small_kernel(
+__device__ __forceinline__ void bc_gemv_row(
+    int32_t block,
     const __nv_bfloat16* __restrict__ X,
     const void* __restrict__ W,
     const float* __restrict__ W_scale,
@@ -26,7 +27,6 @@ __global__ void bc_gemv_small_kernel(
     float clamp_scale,
     float inv_clamp_scale
 ) {
-    const int32_t block = TILED ? blockIdx.y : blockIdx.x;
     const int32_t row = (block * blockDim.x + threadIdx.x) >> 5;
     if constexpr (TILED) {
         X += (int64_t)blockIdx.x * M * K;
@@ -142,6 +142,55 @@ __global__ void bc_gemv_small_kernel(
             }
         }
     }
+}
+
+template<int M, bool IS_FP8, bool OUT_F32, bool APPLY_ACT, bool TILED = false>
+__global__ void bc_gemv_small_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const void* __restrict__ W,
+    const float* __restrict__ W_scale,
+    void* __restrict__ Y,
+    int32_t N,
+    int32_t K,
+    float clamp_scale,
+    float inv_clamp_scale
+) {
+    bc_gemv_row<M, IS_FP8, OUT_F32, APPLY_ACT, TILED>(
+        TILED ? blockIdx.y : blockIdx.x, X, W, W_scale, Y, N, K, clamp_scale, inv_clamp_scale);
+}
+
+// The gate and latent projection share their input. Submit both small
+// grids together, preserving the FP32 router and the FP8 row scales.
+template<int M>
+__global__ void bc_shortcut_gemv(const __nv_bfloat16* x, const void* gate,
+                                 const void* down, const float* scale, uint8_t* y) {
+    int split = 128 / (blockDim.x / 32);
+    if (blockIdx.x < split) {
+        bc_gemv_row<M, false, true, false>(blockIdx.x, x, gate, nullptr, y, 128, 5632, 0, 0);
+    } else {
+        bc_gemv_row<M, true, false, false>(blockIdx.x - split, x, down, scale, y + M*128*4, 384, 5632, 0, 0);
+    }
+}
+
+extern "C" int32_t bc_project_shortcut(uint64_t x, uint64_t gate, uint64_t down,
+                                      uint64_t scale, uint64_t y, int32_t m) {
+    if (!scale || m < 1 || m > 8 || bc_wide_suffix) return -1;
+    constexpr int threads = 128;
+    auto launch = [&](auto size) {
+        bc_shortcut_gemv<decltype(size)::value><<<512 / (threads / 32), threads, 0, bc_get_stream()>>>(
+            (const __nv_bfloat16*)x, (const void*)gate, (const void*)down, (const float*)scale, (uint8_t*)y);
+    };
+    switch (m) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 // ============================================================================

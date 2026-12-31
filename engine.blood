@@ -717,8 +717,18 @@ pub fn forward_chunk(
                 let stride = if scale == 0 { 2u64 } else { 1u64 }
                 let gate_w = blk.gate_w + (w.rank * gates * H).to_u64() * 2
                 let down = blk.down_proj + off * H.to_u64() * stride
-                assert BlCuda.linear_f32(buf.sc_in, gate_w, 0, slot, m, gates, H) == 0
-                assert BlCuda.linear(buf.sc_in, down, scale, slot + (exchanged * gates).to_u64() * 4, m, latent, H) == 0
+                if save_gdp_snap && m <= 8 && scale != 0 {
+                    // One warp writes one result. Stage the scattered stores
+                    // in device scratch and copy one contiguous strip into
+                    // the mapped send slot before the mixer starts.
+                    let bytes = (m * (gates * 4 + latent * 2)).to_u64()
+                    assert bytes <= (m * MOE_LATENT).to_u64() * 2
+                    assert BlCuda.project_shortcut(buf.sc_in, gate_w, down, scale, buf.lat_in, m) == 0
+                    assert BlCuda.copy_d2d(slot, buf.lat_in, bytes) == 0
+                } else {
+                    assert BlCuda.linear_f32(buf.sc_in, gate_w, 0, slot, m, gates, H) == 0
+                    assert BlCuda.linear(buf.sc_in, down, scale, slot + (exchanged * gates).to_u64() * 4, m, latent, H) == 0
+                }
             }
             if pending_input != 0 {
                 gather_transition(pending_input, buf.x_in, exchanged, stream)
