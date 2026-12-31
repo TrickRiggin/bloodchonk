@@ -1,0 +1,108 @@
+namespace bloodchonk
+
+// Typed FFI bindings to BloodChonk's zero-spill Blackwell sm_121a CUDA kernel library.
+// Blood owns all GPU device pointers as opaque u64 handles — zero std.Unsafe required.
+
+pub extern service BlCuda {
+    // Lifecycle & timing
+    fn init(device_id: i32) -> i32 = "bc_init"
+    fn stream_handle() -> u64 = "bc_stream_handle"
+    fn gpu_info(mut major: i32, mut minor: i32, mut free_bytes: u64, mut total_bytes: u64) -> i32 = "bc_gpu_info"
+    fn sync() -> i32 = "bc_sync"
+    fn timer_ns() -> u64 = "bc_timer_ns"
+
+    // Device memory
+    fn alloc(bytes: u64) -> u64 = "bc_alloc"
+    fn free(dptr: u64) -> i32 = "bc_free"
+    fn zero(dptr: u64, bytes: u64) -> i32 = "bc_zero"
+    fn copy_d2d(dst: u64, src: u64, bytes: u64) -> i32 = "bc_copy_d2d"
+    fn fill_i64(dptr: u64, val: i64, count: i64) -> i32 = "bc_fill_i64"
+    fn fill_i32(dptr: u64, val: i32, count: i64) -> i32 = "bc_fill_i32"
+    fn upload_u8(dptr: u64, @ptr src: [u8], bytes: u64) -> i32 = "bc_upload_u8"
+    fn upload_i32(dptr: u64, @ptr src: [i32], count: i64) -> i32 = "bc_upload_i32"
+    fn upload_i64(dptr: u64, @ptr src: [i64], count: i64) -> i32 = "bc_upload_i64"
+    fn upload_f32(dptr: u64, @ptr src: [f32], count: i64) -> i32 = "bc_upload_f32"
+    fn download_u8(@ptr mut dst: [u8], dptr: u64, bytes: u64) -> i32 = "bc_download_u8"
+    fn download_f32(@ptr mut dst: [f32], dptr: u64, count: i64) -> i32 = "bc_download_f32"
+    fn download_i32(@ptr mut dst: [i32], dptr: u64, count: i64) -> i32 = "bc_download_i32"
+    fn download_i64(@ptr mut dst: [i64], dptr: u64, count: i64) -> i32 = "bc_download_i64"
+
+    // Mmap streaming & weight quant
+    fn mmap_open(path: std.ffi.CStr, mut out_size: u64) -> u64 = "bc_mmap_open"
+    fn mmap_close(handle: u64) -> i32 = "bc_mmap_close"
+    fn mmap_read_bytes(handle: u64, offset: u64, @ptr mut dst: [u8], len: u64) -> i32 = "bc_mmap_read_bytes"
+    fn mmap_upload_raw(handle: u64, file_offset: u64, dst_dptr: u64, bytes: u64) -> i32 = "bc_mmap_upload_raw"
+    fn bf16_to_fp8_rows(src_bf16: u64, dst_fp8: u64, dst_scale_f32: u64, rows: i32, cols: i32) -> i32 = "bc_bf16_to_fp8_rows"
+
+    // CUDA Graphs
+    fn graph_begin() -> i32 = "bc_graph_begin"
+    fn graph_end() -> u64 = "bc_graph_end"
+    fn graph_launch(graph_exec: u64) -> i32 = "bc_graph_launch"
+    fn graph_destroy(graph_exec: u64) -> i32 = "bc_graph_destroy"
+
+    // Debug sums
+    fn debug_sum_bf16(dptr: u64, n: i64) -> f64 = "bc_debug_sum_bf16"
+    fn debug_sum_f32(dptr: u64, n: i64) -> f64 = "bc_debug_sum_f32"
+
+    // Wide Residuals, Norms, Embed
+    fn embed_wide_init(d_tokens_i64: u64, m: i32, h: i32, d_embed_bf16: u64, d_streams_bf16: u64) -> i32 = "bc_embed_wide_init"
+    fn embed_single(d_tokens_i64: u64, m: i32, h: i32, d_embed_bf16: u64, d_out_bf16: u64) -> i32 = "bc_embed_single"
+    fn wide_write(d_streams_bf16: u64, d_update_bf16: u64, d_extra_bf16: u64,
+                  d_write_logit_f32: u64, d_ret_logit_f32: u64, max_forget: f32, m: i32, h: i32) -> i32 = "bc_wide_write"
+    fn wide_read_rmsnorm(d_streams_bf16: u64, d_read_logit_f32: u64, d_norm_w_bf16: u64,
+                         eps: f32, m: i32, h: i32, d_out_bf16: u64) -> i32 = "bc_wide_read_rmsnorm"
+    fn rmsnorm(d_x_bf16: u64, d_res_bf16: u64, d_w_bf16: u64, eps: f32, m: i32, h: i32, d_out_bf16: u64) -> i32 = "bc_rmsnorm"
+    fn layernorm(d_x_bf16: u64, d_w_bf16: u64, d_b_bf16: u64, eps: f32, m: i32, h: i32, d_out_bf16: u64) -> i32 = "bc_layernorm"
+    fn add_bf16(d_a: u64, d_b: u64, d_out: u64, n: i64) -> i32 = "bc_add_bf16"
+    fn concat2_bf16(d_a: u64, d_b: u64, d_out: u64, m: i32, h: i32) -> i32 = "bc_concat2_bf16"
+
+    // Dense Linear (BF16 + FP8), ClampedReLU2, Router, LM Head Argmax
+    fn linear(d_x_bf16: u64, d_w: u64, d_w_scale_f32: u64, d_y_bf16: u64, m: i32, n: i32, k: i32) -> i32 = "bc_linear"
+    fn linear_f32(d_x_bf16: u64, d_w: u64, d_w_scale_f32: u64, d_y_f32: u64, m: i32, n: i32, k: i32) -> i32 = "bc_linear_f32"
+    fn linear_clamped_relu2(d_x_bf16: u64, d_w: u64, d_w_scale_f32: u64, d_y_bf16: u64,
+                            m: i32, n: i32, k: i32, clamp_scale: f32) -> i32 = "bc_linear_clamped_relu2"
+    fn clamped_relu2(d_x_bf16: u64, d_y_bf16: u64, n: i64, clamp_scale: f32) -> i32 = "bc_clamped_relu2"
+    fn router_topk(d_x_bf16: u64, d_gate_w_bf16: u64, d_bias_f32: u64,
+                   d_logits_scratch_f32: u64, d_out_ids_i32: u64, d_out_wts_f32: u64,
+                   m: i32, h: i32, num_experts: i32, topk: i32, routed_scale: f32) -> i32 = "bc_router_topk"
+    fn argmax_local_f32(d_logits_f32: u64, m: i32, local_vocab: i32, vocab_offset: i32,
+                        d_out_max_f32: u64, d_out_id_i32: u64) -> i32 = "bc_argmax_local_f32"
+
+    // GDP Linear Attention (num_householder=3)
+    fn gdp_conv1d_silu(d_qkv_bf16: u64, d_conv_w_bf16: u64, d_conv_state_bf16: u64,
+                       m: i32, conv_dim: i32, row_stride: i32) -> i32 = "bc_gdp_conv1d_silu"
+    fn gdp_conv1d_silu_snap(d_qkv_bf16: u64, d_conv_w_bf16: u64, d_conv_state_bf16: u64, d_conv_snap_bf16: u64,
+                            m: i32, conv_dim: i32, row_stride: i32) -> i32 = "bc_gdp_conv1d_silu_snap"
+    fn gdp_delta_rule(d_qkv_bf16: u64, d_decay_beta_bf16: u64,
+                      d_a_log_f32: u64, d_dt_bias_f32: u64,
+                      d_ssm_state_f32: u64, d_out_bf16: u64,
+                      m: i32, n_heads: i32, qkv_row_stride: i32, db_row_stride: i32, lower_bound: f32) -> i32 = "bc_gdp_delta_rule"
+    fn gdp_delta_rule_snap(d_qkv_bf16: u64, d_decay_beta_bf16: u64,
+                           d_a_log_f32: u64, d_dt_bias_f32: u64,
+                           d_ssm_state_f32: u64, d_ssm_snap_f32: u64, d_out_bf16: u64,
+                           m: i32, n_heads: i32, qkv_row_stride: i32, db_row_stride: i32, lower_bound: f32) -> i32 = "bc_gdp_delta_rule_snap"
+    fn rmsnorm_gated(d_x_bf16: u64, d_gate_bf16: u64, d_w_bf16: u64, d_out_bf16: u64,
+                     m: i32, n_heads: i32, head_v_dim: i32, gate_offset: i32, gate_row_stride: i32, eps: f32) -> i32 = "bc_rmsnorm_gated"
+
+    // DSA Lightning Indexer + Sparse MQA FP8 KV Cache
+    fn mqa_fp8_kv_write(d_qkv_bf16: u64, d_kv_cache_u8: u64,
+                        m: i32, pos0: i32, k_offset: i32, v_offset: i32, qkv_row_stride: i32) -> i32 = "bc_mqa_fp8_kv_write"
+    fn indexer_k_write(d_kw_bf16: u64, d_k_norm_w: u64, d_k_norm_b: u64,
+                       d_idx_k_cache_u8: u64, m: i32, pos0: i32, kw_row_stride: i32, eps: f32) -> i32 = "bc_indexer_k_write"
+    fn indexer_topk(d_q_bf16: u64, d_kw_bf16: u64, d_idx_k_cache_u8: u64,
+                    d_q_fp8_scratch: u64, d_weff_scratch: u64, d_scores_scratch: u64,
+                    d_topk_indices_i32: u64, d_valid_counts_i32: u64,
+                    m: i32, pos0: i32, kw_row_stride: i32, topk: i32) -> i32 = "bc_indexer_topk"
+    fn sparse_mqa_fp8_fwd(d_q_bf16: u64, d_kv_cache_u8: u64,
+                          d_topk_indices_i32: u64, d_valid_counts_i32: u64,
+                          d_mid_out_f32: u64, d_mid_lse_f32: u64, d_out_bf16: u64,
+                          m: i32, n_heads: i32, q_row_stride: i32, topk: i32, max_valid_hint: i32) -> i32 = "bc_sparse_mqa_fp8_fwd"
+
+    // Native MXFP4 Latent MoE
+    fn moe_mxfp4_up(d_x_latent_bf16: u64, d_topk_ids_i32: u64,
+                    d_w1_u8: u64, d_w1_sf_u8: u64, d_out_act_bf16: u64,
+                    m: i32, topk: i32, n_local: i32, k_latent: i32, clamp_scale: f32) -> i32 = "bc_moe_mxfp4_up"
+    fn moe_mxfp4_down_accum(d_act_bf16: u64, d_topk_ids_i32: u64, d_topk_wts_f32: u64,
+                            d_w2_u8: u64, d_w2_sf_u8: u64, d_out_lat_bf16: u64,
+                            m: i32, topk: i32, n_latent: i32, k_local: i32) -> i32 = "bc_moe_mxfp4_down_accum"
+}

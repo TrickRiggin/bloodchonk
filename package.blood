@@ -1,0 +1,11 @@
+Package {
+    name: "bloodchonk",
+    entry: "bloodchonk.main",
+    ffi: Ffi {
+        symbols: ["bc_*"],
+        linux: Link {
+            libs: ["bloodchonk_cuda", "ibverbs"],
+            lib_dirs: ["cuda/build"],
+        },
+    },
+}

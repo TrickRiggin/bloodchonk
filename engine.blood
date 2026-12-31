@@ -1,0 +1,445 @@
+namespace bloodchonk
+
+// BloodChonk 52-Block Hybrid Mistral 5 Flash TP4 Forward Engine + Built-in MTP-3 Sequential Drafter.
+// Runs:
+//   - 40x Gated Delta Product (3-Householder) blocks
+//   - 12x DSA Lightning Indexer + Sparse MQA FP8 KV blocks
+//   - 36x Shortcut Latent Native MXFP4 MoE (512 experts, top-10, scale=3.16) + Shared Expert
+//   -  4x Dense ClampedReLU2(16.0) FFNs
+//   -  3-stream Wide Residuals (max_forget=0.1)
+//   -  1-layer built-in MTP-3 sequential speculative drafter (Sparse MQA + Latent MXFP4 MoE)
+
+pub struct KvState {
+    pub max_ctx: i32
+    pub tp_size: i32
+    // 40 GDP rolling conv states [3, conv_dim_local] BF16 + FP32 SSM states [10, 64, 128]
+    pub gdp_conv: Vec<u64>
+    pub gdp_ssm: Vec<u64>
+    // Snapshots for MTP-3 speculative rollback (4 per-token slots per GDP layer)
+    pub gdp_conv_snap: Vec<u64>
+    pub gdp_ssm_snap: Vec<u64>
+    // 12 DSA FP8 KV caches [max_ctx, 528] U8 + 12 Indexer K caches [max_ctx, 132] U8
+    pub dsa_kv: Vec<u64>
+    pub idx_k: Vec<u64>
+    // 1 MTP DSA FP8 KV cache + Indexer K cache
+    pub mtp_kv: u64
+    pub mtp_idx_k: u64
+}
+
+pub struct WorkBufs {
+    pub max_m: i32
+    pub max_ctx: i32
+    pub tp_size: i32
+    pub d_tokens: u64       // [M] I64
+    pub streams: u64        // [M, 3, H] BF16
+    pub x_in: u64           // [M, H] BF16
+    pub sc_in: u64          // [M, H] BF16 (pre-attention MoE shortcut read)
+    pub update: u64         // [M, H] BF16
+    pub shared_out: u64     // [M, H] BF16
+    pub final_h: u64        // [M, H] BF16 (saved for MTP!)
+
+    // GDP scratch
+    pub gdp_qkv: u64        // [M, qkvg_local] BF16
+    pub gdp_db: u64         // [M, heads_local * 4] BF16
+    pub gdp_out: u64        // [M, heads_local * 64] BF16
+    pub gdp_normed: u64     // [M, heads_local * 64] BF16
+
+    // DSA + Indexer scratch
+    pub dsa_qkv: u64        // [M, q_local + 512] BF16
+    pub dsa_out: u64        // [M, q_local] BF16
+    pub idx_qn: u64         // [M, H] BF16
+    pub idx_q: u64          // [M, 1024] BF16
+    pub idx_kw: u64         // [M, 136] BF16
+    pub idx_q_fp8: u64      // [M, 8 * 128] U8
+    pub idx_weff: u64       // [M, 8] F32
+    pub idx_scores: u64     // [M, max_ctx] F32
+    pub topk_idx: u64       // [M, 2048] I32
+    pub valid_cnt: u64      // [M] I32
+    pub mid_o: u64          // [M, heads_local, 8, 256] F32
+    pub mid_l: u64          // [M, heads_local, 8] F32
+
+    // Dense & MoE scratch
+    pub dense_h: u64        // [M, dense_inter_local] BF16
+    pub sh_h: u64           // [M, moe_inter_local] BF16
+    pub router_lg: u64      // [M, 512] F32
+    pub exp_ids: u64        // [M, 10] I32
+    pub exp_wts: u64        // [M, 10] F32
+    pub lat_in: u64         // [M, 1536] BF16
+    pub lat_out: u64        // [M, 1536] BF16
+    pub moe_act: u64        // [M, 10, moe_inter_local] BF16
+
+    // LM Head + MTP scratch
+    pub logits: u64         // [M, vocab_local] F32
+    pub loc_max: u64        // [M] F32
+    pub loc_id: u64         // [M] I32
+    pub mtp_emb: u64        // [M, H] BF16
+    pub mtp_ne: u64         // [M, H] BF16
+    pub mtp_nh: u64         // [M, H] BF16
+    pub mtp_cat: u64        // [M, 2*H] BF16
+    pub mtp_res: u64        // [M, H] BF16
+    pub mtp_h: u64          // [M, H] BF16
+    pub allocs: Vec<u64>
+}
+
+priv fn alloc_track(bytes: u64, mut allocs: Vec<u64>) -> u64 needs { BlCuda } {
+    let p = BlCuda.alloc(bytes)
+    allocs.push(p)
+    p
+}
+
+pub fn create_kv_state(max_ctx: i32, tp_size: i32, with_mtp_bak: bool) -> KvState needs { BlCuda } {
+    let gdp_h_l = GDP_HEADS_GLOBAL / tp_size
+    let conv_dim_l = gdp_h_l * (GDP_QK_DIM + GDP_NUM_H * GDP_QK_DIM + GDP_NUM_H * GDP_V_DIM)
+    let conv_bytes = 3u64 * conv_dim_l.to_u64() * 2
+    let ssm_bytes  = gdp_h_l.to_u64() * 64 * 128 * 4
+
+    let gdp_conv: Vec<u64> = []
+    let gdp_ssm: Vec<u64> = []
+    let gdp_conv_snap: Vec<u64> = []
+    let gdp_ssm_snap: Vec<u64> = []
+    for _ in 0..N_GDP.to_u64() {
+        let c = BlCuda.alloc(conv_bytes); let _ = BlCuda.zero(c, conv_bytes); gdp_conv.push(c)
+        let s = BlCuda.alloc(ssm_bytes);  let _ = BlCuda.zero(s, ssm_bytes);  gdp_ssm.push(s)
+        if with_mtp_bak {
+            let cs = BlCuda.alloc(conv_bytes * 4); gdp_conv_snap.push(cs)
+            let ss = BlCuda.alloc(ssm_bytes * 4);  gdp_ssm_snap.push(ss)
+        }
+    }
+
+    let kv_bytes = max_ctx.to_u64() * DSA_FP8_ROW_BYTES.to_u64()
+    let ik_bytes = max_ctx.to_u64() * IDX_ROW_BYTES.to_u64()
+    let dsa_kv: Vec<u64> = []
+    let idx_k: Vec<u64> = []
+    for _ in 0..N_DSA.to_u64() {
+        let k = BlCuda.alloc(kv_bytes); let _ = BlCuda.zero(k, kv_bytes); dsa_kv.push(k)
+        let i = BlCuda.alloc(ik_bytes); let _ = BlCuda.zero(i, ik_bytes); idx_k.push(i)
+    }
+
+    let mtp_kv = BlCuda.alloc(kv_bytes); let _ = BlCuda.zero(mtp_kv, kv_bytes)
+    let mtp_ik = BlCuda.alloc(ik_bytes); let _ = BlCuda.zero(mtp_ik, ik_bytes)
+
+    KvState {
+        max_ctx: max_ctx, tp_size: tp_size,
+        gdp_conv: gdp_conv, gdp_ssm: gdp_ssm,
+        gdp_conv_snap: gdp_conv_snap, gdp_ssm_snap: gdp_ssm_snap,
+        dsa_kv: dsa_kv, idx_k: idx_k,
+        mtp_kv: mtp_kv, mtp_idx_k: mtp_ik,
+    }
+}
+
+pub fn reset_kv_state(st: KvState) needs { BlCuda } {
+    let gdp_h_l = GDP_HEADS_GLOBAL / st.tp_size
+    let conv_dim_l = gdp_h_l * (GDP_QK_DIM + GDP_NUM_H * GDP_QK_DIM + GDP_NUM_H * GDP_V_DIM)
+    let conv_bytes = 3u64 * conv_dim_l.to_u64() * 2
+    let ssm_bytes  = gdp_h_l.to_u64() * 64 * 128 * 4
+    for i in 0..N_GDP.to_u64() {
+        let _ = BlCuda.zero(st.gdp_conv[i], conv_bytes)
+        let _ = BlCuda.zero(st.gdp_ssm[i], ssm_bytes)
+    }
+}
+
+// Instant zero-replay rollback of all 40 GDP layers to exact post-token slot k (0..3)
+pub fn rollback_gdp_to_slot(st: KvState, slot_k: i32) needs { BlCuda } {
+    let gdp_h_l = GDP_HEADS_GLOBAL / st.tp_size
+    let conv_dim_l = gdp_h_l * (GDP_QK_DIM + GDP_NUM_H * GDP_QK_DIM + GDP_NUM_H * GDP_V_DIM)
+    let conv_bytes = 3u64 * conv_dim_l.to_u64() * 2
+    let ssm_bytes  = gdp_h_l.to_u64() * 64 * 128 * 4
+    let su = slot_k.to_u64()
+    for i in 0..N_GDP.to_u64() {
+        let _ = BlCuda.copy_d2d(st.gdp_conv[i], st.gdp_conv_snap[i] + su * conv_bytes, conv_bytes)
+        let _ = BlCuda.copy_d2d(st.gdp_ssm[i],  st.gdp_ssm_snap[i]  + su * ssm_bytes,  ssm_bytes)
+    }
+}
+
+pub fn free_kv_state(st: KvState) needs { BlCuda } {
+    for p in st.gdp_conv { let _ = BlCuda.free(p) }
+    for p in st.gdp_ssm { let _ = BlCuda.free(p) }
+    for p in st.gdp_conv_snap { let _ = BlCuda.free(p) }
+    for p in st.gdp_ssm_snap { let _ = BlCuda.free(p) }
+    for p in st.dsa_kv { let _ = BlCuda.free(p) }
+    for p in st.idx_k { let _ = BlCuda.free(p) }
+    let _ = BlCuda.free(st.mtp_kv)
+    let _ = BlCuda.free(st.mtp_idx_k)
+}
+
+pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs needs { BlCuda } {
+    let allocs: Vec<u64> = []
+    let mu = max_m.to_u64()
+    let hu = H.to_u64()
+    let gdp_h_l = (GDP_HEADS_GLOBAL / tp_size).to_u64()
+    let dsa_h_l = (DSA_HEADS_GLOBAL / tp_size).to_u64()
+    let dense_i_l = (DENSE_INTER_GLOBAL / tp_size).to_u64()
+    let moe_i_l = (MOE_INTER_GLOBAL / tp_size).to_u64()
+    let vocab_l = (VOCAB / tp_size).to_u64()
+    let qkvg_l = gdp_h_l * (128 + 384 + 192 + 64)
+    let dsa_q_l = dsa_h_l * 256
+
+    WorkBufs {
+        max_m: max_m, max_ctx: max_ctx, tp_size: tp_size,
+        d_tokens:   alloc_track(mu * 8, mut allocs),
+        streams:    alloc_track(mu * 3 * hu * 2, mut allocs),
+        x_in:       alloc_track(mu * hu * 2, mut allocs),
+        sc_in:      alloc_track(mu * hu * 2, mut allocs),
+        update:     alloc_track(mu * hu * 2, mut allocs),
+        shared_out: alloc_track(mu * hu * 2, mut allocs),
+        final_h:    alloc_track(mu * hu * 2, mut allocs),
+
+        gdp_qkv:    alloc_track(mu * qkvg_l * 2, mut allocs),
+        gdp_db:     alloc_track(mu * gdp_h_l * 4 * 2, mut allocs),
+        gdp_out:    alloc_track(mu * gdp_h_l * 64 * 2, mut allocs),
+        gdp_normed: alloc_track(mu * gdp_h_l * 64 * 2, mut allocs),
+
+        dsa_qkv:    alloc_track(mu * (dsa_q_l + 512) * 2, mut allocs),
+        dsa_out:    alloc_track(mu * dsa_q_l * 2, mut allocs),
+        idx_qn:     alloc_track(mu * hu * 2, mut allocs),
+        idx_q:      alloc_track(mu * 1024 * 2, mut allocs),
+        idx_kw:     alloc_track(mu * 136 * 2, mut allocs),
+        idx_q_fp8:  alloc_track(mu * 1024, mut allocs),
+        idx_weff:   alloc_track(mu * 8 * 4, mut allocs),
+        idx_scores: alloc_track(mu * max_ctx.to_u64() * 4, mut allocs),
+        topk_idx:   alloc_track(mu * 2048 * 4, mut allocs),
+        valid_cnt:  alloc_track(mu * 4, mut allocs),
+        mid_o:      alloc_track(mu * dsa_h_l * 8 * 256 * 4, mut allocs),
+        mid_l:      alloc_track(mu * dsa_h_l * 8 * 4, mut allocs),
+
+        dense_h:    alloc_track(mu * dense_i_l * 2, mut allocs),
+        sh_h:       alloc_track(mu * moe_i_l * 2, mut allocs),
+        router_lg:  alloc_track(mu * 512 * 4, mut allocs),
+        exp_ids:    alloc_track(mu * 10 * 4, mut allocs),
+        exp_wts:    alloc_track(mu * 10 * 4, mut allocs),
+        lat_in:     alloc_track(mu * 1536 * 2, mut allocs),
+        lat_out:    alloc_track(mu * 1536 * 2, mut allocs),
+        moe_act:    alloc_track(mu * 10 * moe_i_l * 2, mut allocs),
+
+        logits:     alloc_track(mu * vocab_l * 4, mut allocs),
+        loc_max:    alloc_track(mu * 4, mut allocs),
+        loc_id:     alloc_track(mu * 4, mut allocs),
+        mtp_emb:    alloc_track(mu * hu * 2, mut allocs),
+        mtp_ne:     alloc_track(mu * hu * 2, mut allocs),
+        mtp_nh:     alloc_track(mu * hu * 2, mut allocs),
+        mtp_cat:    alloc_track(mu * 2 * hu * 2, mut allocs),
+        mtp_res:    alloc_track(mu * hu * 2, mut allocs),
+        mtp_h:      alloc_track(mu * hu * 2, mut allocs),
+        allocs:     allocs,
+    }
+}
+
+pub fn free_work_bufs(b: WorkBufs) needs { BlCuda } {
+    for p in b.allocs { let _ = BlCuda.free(p) }
+}
+
+// Forward pass through all 52 Mistral 5 Flash blocks + final readout + TP4 vocab-sharded lm_head.
+// Saves final post-norm hidden state in `buf.final_h` (used by MTP-3 drafter).
+// Returns greedy argmax token IDs [m] synchronized across all 4 Sparks!
+pub fn forward_step_greedy(
+    w: ModelWeights, st: KvState, buf: WorkBufs, plan: Vec<BlockSpec>,
+    tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool
+) -> Vec<i32> needs { BlCuda, BlFabric } {
+    let m = tokens.len().to_i32()
+    let stream = BlCuda.stream_handle()
+    let tp = w.tp_size
+    let gdp_h_l = GDP_HEADS_GLOBAL / tp
+    let dsa_h_l = DSA_HEADS_GLOBAL / tp
+    let dense_i_l = DENSE_INTER_GLOBAL / tp
+    let moe_i_l = MOE_INTER_GLOBAL / tp
+    let vocab_l = VOCAB / tp
+
+    let q_gdp_l = gdp_h_l * 128
+    let conv_dim_l = gdp_h_l * (128 + 384 + 192)
+    let qkvg_l = conv_dim_l + gdp_h_l * 64
+    let gdp_out_l = gdp_h_l * 64
+    let dsa_q_l = dsa_h_l * 256
+    let dsa_qkv_l = dsa_q_l + 512
+
+    let _ = BlCuda.upload_i64(buf.d_tokens, tokens, m.to_i64())
+    let _ = BlCuda.embed_wide_init(buf.d_tokens, m, H, w.embed, buf.streams)
+
+    for spec in plan {
+        let blk = w.blocks[spec.block_idx.to_u64()]
+
+        // Shortcut MoE reads PRE-attention residual streams (shortcut_moe_pos1=true)
+        if spec.ffn_kind == FFN_MOE {
+            let _ = BlCuda.wide_read_rmsnorm(buf.streams, blk.sc_read_logit, blk.sc_norm, NORM_EPS, m, H, buf.sc_in)
+        }
+
+        // Mixer input read
+        let _ = BlCuda.wide_read_rmsnorm(buf.streams, blk.attn_read_logit, blk.attn_norm, NORM_EPS, m, H, buf.x_in)
+
+        if spec.is_gdp {
+            let gi = spec.gdp_idx.to_u64()
+            let _ = BlCuda.linear(buf.x_in, blk.gdp_wqkv_gate, blk.gdp_wqkv_gate_sc, buf.gdp_qkv, m, qkvg_l, H)
+            let _ = BlCuda.linear(buf.x_in, blk.gdp_w_decay_beta, 0, buf.gdp_db, m, gdp_h_l * 4, H)
+            if save_gdp_snap {
+                let _ = BlCuda.gdp_conv1d_silu_snap(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], st.gdp_conv_snap[gi], m, conv_dim_l, qkvg_l)
+                let _ = BlCuda.gdp_delta_rule_snap(buf.gdp_qkv, buf.gdp_db, blk.gdp_a_log, blk.gdp_dt_bias,
+                                                   st.gdp_ssm[gi], st.gdp_ssm_snap[gi], buf.gdp_out, m, gdp_h_l, qkvg_l, gdp_h_l * 4, DECAY_LOWER_BOUND)
+            } else {
+                let _ = BlCuda.gdp_conv1d_silu(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], m, conv_dim_l, qkvg_l)
+                let _ = BlCuda.gdp_delta_rule(buf.gdp_qkv, buf.gdp_db, blk.gdp_a_log, blk.gdp_dt_bias,
+                                              st.gdp_ssm[gi], buf.gdp_out, m, gdp_h_l, qkvg_l, gdp_h_l * 4, DECAY_LOWER_BOUND)
+            }
+            let _ = BlCuda.rmsnorm_gated(buf.gdp_out, buf.gdp_qkv, blk.gdp_o_norm, buf.gdp_normed,
+                                         m, gdp_h_l, 64, conv_dim_l, qkvg_l, NORM_EPS)
+            let _ = BlCuda.linear(buf.gdp_normed, blk.gdp_wo, blk.gdp_wo_sc, buf.update, m, H, gdp_out_l)
+            let _ = BlFabric.allreduce_bf16(buf.update, m.to_i64() * H.to_i64(), stream)
+        } else {
+            let di = spec.dsa_idx.to_u64()
+            let _ = BlCuda.linear(buf.x_in, blk.dsa_qkv, blk.dsa_qkv_sc, buf.dsa_qkv, m, dsa_qkv_l, H)
+            let _ = BlCuda.mqa_fp8_kv_write(buf.dsa_qkv, st.dsa_kv[di], m, pos0, dsa_q_l, dsa_q_l + 256, dsa_qkv_l)
+            // DSA Lightning Indexer
+            let _ = BlCuda.layernorm(buf.x_in, blk.idx_q_norm_w, blk.idx_q_norm_b, IDX_EPS, m, H, buf.idx_qn)
+            let _ = BlCuda.linear(buf.idx_qn, blk.idx_wq_b, blk.idx_wq_b_sc, buf.idx_q, m, 1024, H)
+            let _ = BlCuda.linear(buf.x_in, blk.idx_wk_weights, 0, buf.idx_kw, m, 136, H)
+            let _ = BlCuda.indexer_k_write(buf.idx_kw, blk.idx_k_norm_w, blk.idx_k_norm_b, st.idx_k[di], m, pos0, 136, IDX_EPS)
+            let _ = BlCuda.indexer_topk(buf.idx_q, buf.idx_kw, st.idx_k[di],
+                                        buf.idx_q_fp8, buf.idx_weff, buf.idx_scores,
+                                        buf.topk_idx, buf.valid_cnt, m, pos0, 136, IDX_TOPK)
+            let hint = if pos0 + m < IDX_TOPK { pos0 + m } else { IDX_TOPK }
+            let _ = BlCuda.sparse_mqa_fp8_fwd(buf.dsa_qkv, st.dsa_kv[di], buf.topk_idx, buf.valid_cnt,
+                                              buf.mid_o, buf.mid_l, buf.dsa_out, m, dsa_h_l, dsa_qkv_l, IDX_TOPK, hint)
+            let _ = BlCuda.linear(buf.dsa_out, blk.dsa_wo, blk.dsa_wo_sc, buf.update, m, H, dsa_q_l)
+            let _ = BlFabric.allreduce_bf16(buf.update, m.to_i64() * H.to_i64(), stream)
+        }
+
+        // Write mixer update into 3 wide residual streams
+        let _ = BlCuda.wide_write(buf.streams, buf.update, 0, blk.attn_write_logit, blk.attn_ret_logit, MAX_FORGET, m, H)
+
+        if spec.ffn_kind == FFN_DENSE {
+            let _ = BlCuda.wide_read_rmsnorm(buf.streams, blk.ffn_read_logit, blk.ffn_norm, NORM_EPS, m, H, buf.x_in)
+            let _ = BlCuda.linear_clamped_relu2(buf.x_in, blk.dense_w1, blk.dense_w1_sc, buf.dense_h, m, dense_i_l, H, CLAMP_SCALE)
+            let _ = BlCuda.linear(buf.dense_h, blk.dense_w2, blk.dense_w2_sc, buf.update, m, H, dense_i_l)
+            let _ = BlFabric.allreduce_bf16(buf.update, m.to_i64() * H.to_i64(), stream)
+            let _ = BlCuda.wide_write(buf.streams, buf.update, 0, blk.ffn_write_logit, blk.ffn_ret_logit, MAX_FORGET, m, H)
+        } else if spec.ffn_kind == FFN_MOE {
+            // Shared expert (reads post-attention streams) + Routed Latent MXFP4 Shortcut MoE (reads pre-attention sc_in)
+            // Compute BOTH partial outputs before ONE fused RoCEv2 AllReduce (saves 36 barriers/step!)
+            let _ = BlCuda.wide_read_rmsnorm(buf.streams, blk.ffn_read_logit, blk.ffn_norm, NORM_EPS, m, H, buf.x_in)
+            let _ = BlCuda.linear_clamped_relu2(buf.x_in, blk.sh_w1, blk.sh_w1_sc, buf.sh_h, m, moe_i_l, H, CLAMP_SCALE)
+            let _ = BlCuda.linear(buf.sh_h, blk.sh_w2, blk.sh_w2_sc, buf.shared_out, m, H, moe_i_l)
+
+            let _ = BlCuda.router_topk(buf.sc_in, blk.gate_w, blk.router_bias, buf.router_lg,
+                                       buf.exp_ids, buf.exp_wts, m, H, MOE_EXPERTS, MOE_TOPK, ROUTED_SCALE)
+            let _ = BlCuda.linear(buf.sc_in, blk.down_proj, blk.down_proj_sc, buf.lat_in, m, MOE_LATENT, H)
+            let _ = BlCuda.moe_mxfp4_up(buf.lat_in, buf.exp_ids, blk.exp_w1_u8, blk.exp_w1_sf,
+                                        buf.moe_act, m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE)
+            let _ = BlCuda.moe_mxfp4_down_accum(buf.moe_act, buf.exp_ids, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                                                buf.lat_out, m, MOE_TOPK, MOE_LATENT, moe_i_l)
+            // Single fused AllReduce for shared_out [M, 5632] + lat_out [M, 1536]!
+            let _ = BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),
+                                             buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream)
+            let _ = BlCuda.rmsnorm(buf.lat_out, 0, blk.latent_norm, NORM_EPS, m, MOE_LATENT, buf.lat_in)
+            let _ = BlCuda.linear(buf.lat_in, blk.up_proj, blk.up_proj_sc, buf.update, m, H, MOE_LATENT)
+
+            // Write routed + shared together into 3 wide residual streams
+            let _ = BlCuda.wide_write(buf.streams, buf.update, buf.shared_out, blk.ffn_write_logit, blk.ffn_ret_logit, MAX_FORGET, m, H)
+        }
+    }
+
+    // Final readout -> post-norm hidden state [M, H]
+    let _ = BlCuda.wide_read_rmsnorm(buf.streams, w.wide_readout_logit, w.final_norm, NORM_EPS, m, H, buf.final_h)
+
+    // For prefill chunks we only need the last token's logits; for decode / spec verify we compute all m!
+    let lm_m: i32 = if compute_all_logits { m } else { 1 }
+    let lm_in: u64 = if compute_all_logits {
+        buf.final_h
+    } else {
+        buf.final_h + ((m - 1).to_u64() * H.to_u64() * 2)
+    }
+
+    let _ = BlCuda.linear_f32(lm_in, w.lm_head, w.lm_head_sc, buf.logits, lm_m, vocab_l, H)
+    let _ = BlCuda.argmax_local_f32(buf.logits, lm_m, vocab_l, w.rank * vocab_l, buf.loc_max, buf.loc_id)
+
+    let out_ids: Vec<i32> = Vec.filled(lm_m.to_u64(), 0)
+    let _ = BlFabric.allgather_argmax(buf.loc_max, buf.loc_id, lm_m, mut out_ids, stream)
+    out_ids
+}
+
+// Built-in Mistral 5 Sequential MTP-3 step (1 Sparse MQA + Latent MXFP4 MoE layer).
+// Takes next token_id [m] and previous hidden_state d_prev_h [m, H] at sequence position pos0.
+// Writes new MTP hidden state to buf.mtp_h [m, H] and returns predicted next greedy token IDs [m].
+pub fn mtp_step_greedy(
+    w: ModelWeights, st: KvState, buf: WorkBufs,
+    tokens: Vec<i64>, d_prev_h: u64, pos0: i32, compute_logits: bool
+) -> Vec<i32> needs { BlCuda, BlFabric } {
+    let m = tokens.len().to_i32()
+    let stream = BlCuda.stream_handle()
+    let tp = w.tp_size
+    let dsa_h_l = DSA_HEADS_GLOBAL / tp
+    let moe_i_l = MOE_INTER_GLOBAL / tp
+    let vocab_l = VOCAB / tp
+    let dsa_q_l = dsa_h_l * 256
+    let dsa_qkv_l = dsa_q_l + 512
+    let mtp = w.mtp
+
+    // 1. Megatron norm_strategy: norm_e(embed(tok)) + norm_h(prev_h) -> concat [M, 2H] -> TP4 RowParallel mtp_linear
+    let _ = BlCuda.upload_i64(buf.d_tokens, tokens, m.to_i64())
+    let _ = BlCuda.embed_single(buf.d_tokens, m, H, w.embed, buf.mtp_emb)
+    let _ = BlCuda.rmsnorm(buf.mtp_emb, 0, mtp.norm_e, NORM_EPS, m, H, buf.mtp_ne)
+    let _ = BlCuda.rmsnorm(d_prev_h, 0, mtp.norm_h, NORM_EPS, m, H, buf.mtp_nh)
+    let _ = BlCuda.concat2_bf16(buf.mtp_ne, buf.mtp_nh, buf.mtp_cat, m, H)
+
+    // Slice [M, 2H] for this TP rank: col_slice = (2H) / tp
+    // Note: when m == 1, offset is rank * col_slice * 2! For m > 1, run per-row or TP=1/4 helper:
+    let col_l = (2 * H) / tp
+    if m == 1 {
+        let slice_ptr = buf.mtp_cat + (w.rank * col_l).to_u64() * 2
+        let _ = BlCuda.linear(slice_ptr, mtp.linear, mtp.linear_sc, buf.mtp_res, 1, H, col_l)
+    } else {
+        // Pack [m, col_l] contiguous into buf.gdp_qkv scratch
+        for row in 0..m.to_u64() {
+            let src = buf.mtp_cat + (row * (2 * H).to_u64() + (w.rank * col_l).to_u64()) * 2
+            let dst = buf.gdp_qkv + row * col_l.to_u64() * 2
+            let _ = BlCuda.copy_d2d(dst, src, col_l.to_u64() * 2)
+        }
+        let _ = BlCuda.linear(buf.gdp_qkv, mtp.linear, mtp.linear_sc, buf.mtp_res, m, H, col_l)
+    }
+    let _ = BlFabric.allreduce_bf16(buf.mtp_res, m.to_i64() * H.to_i64(), stream)
+
+    // 2. Single-residual Sparse MQA + DSA Indexer
+    let _ = BlCuda.rmsnorm(buf.mtp_res, 0, mtp.attn_norm, NORM_EPS, m, H, buf.x_in)
+    let _ = BlCuda.linear(buf.x_in, mtp.dsa_qkv, mtp.dsa_qkv_sc, buf.dsa_qkv, m, dsa_qkv_l, H)
+    let _ = BlCuda.mqa_fp8_kv_write(buf.dsa_qkv, st.mtp_kv, m, pos0, dsa_q_l, dsa_q_l + 256, dsa_qkv_l)
+    let _ = BlCuda.layernorm(buf.x_in, mtp.idx_q_norm_w, mtp.idx_q_norm_b, IDX_EPS, m, H, buf.idx_qn)
+    let _ = BlCuda.linear(buf.idx_qn, mtp.idx_wq_b, mtp.idx_wq_b_sc, buf.idx_q, m, 1024, H)
+    let _ = BlCuda.linear(buf.x_in, mtp.idx_wk_weights, 0, buf.idx_kw, m, 136, H)
+    let _ = BlCuda.indexer_k_write(buf.idx_kw, mtp.idx_k_norm_w, mtp.idx_k_norm_b, st.mtp_idx_k, m, pos0, 136, IDX_EPS)
+    let _ = BlCuda.indexer_topk(buf.idx_q, buf.idx_kw, st.mtp_idx_k,
+                                buf.idx_q_fp8, buf.idx_weff, buf.idx_scores,
+                                buf.topk_idx, buf.valid_cnt, m, pos0, 136, IDX_TOPK)
+    let hint = if pos0 + m < IDX_TOPK { pos0 + m } else { IDX_TOPK }
+    let _ = BlCuda.sparse_mqa_fp8_fwd(buf.dsa_qkv, st.mtp_kv, buf.topk_idx, buf.valid_cnt,
+                                      buf.mid_o, buf.mid_l, buf.dsa_out, m, dsa_h_l, dsa_qkv_l, IDX_TOPK, hint)
+    let _ = BlCuda.linear(buf.dsa_out, mtp.dsa_wo, mtp.dsa_wo_sc, buf.update, m, H, dsa_q_l)
+    let _ = BlFabric.allreduce_bf16(buf.update, m.to_i64() * H.to_i64(), stream)
+
+    // 3. Post-attention residual add + norm -> Latent MXFP4 MoE + Shared (fused single AllReduce!)
+    let _ = BlCuda.rmsnorm(buf.update, buf.mtp_res, mtp.ffn_norm, NORM_EPS, m, H, buf.x_in)
+    let _ = BlCuda.linear_clamped_relu2(buf.x_in, mtp.sh_w1, mtp.sh_w1_sc, buf.sh_h, m, moe_i_l, H, CLAMP_SCALE)
+    let _ = BlCuda.linear(buf.sh_h, mtp.sh_w2, mtp.sh_w2_sc, buf.shared_out, m, H, moe_i_l)
+
+    let _ = BlCuda.router_topk(buf.x_in, mtp.gate_w, mtp.router_bias, buf.router_lg,
+                               buf.exp_ids, buf.exp_wts, m, H, MOE_EXPERTS, MOE_TOPK, ROUTED_SCALE)
+    let _ = BlCuda.linear(buf.x_in, mtp.down_proj, mtp.down_proj_sc, buf.lat_in, m, MOE_LATENT, H)
+    let _ = BlCuda.moe_mxfp4_up(buf.lat_in, buf.exp_ids, mtp.exp_w1_u8, mtp.exp_w1_sf,
+                                buf.moe_act, m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE)
+    let _ = BlCuda.moe_mxfp4_down_accum(buf.moe_act, buf.exp_ids, buf.exp_wts, mtp.exp_w2_u8, mtp.exp_w2_sf,
+                                        buf.lat_out, m, MOE_TOPK, MOE_LATENT, moe_i_l)
+    let _ = BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),
+                                     buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream)
+    let _ = BlCuda.rmsnorm(buf.lat_out, 0, mtp.latent_norm, NORM_EPS, m, MOE_LATENT, buf.lat_in)
+    let _ = BlCuda.linear(buf.lat_in, mtp.up_proj, mtp.up_proj_sc, buf.update, m, H, MOE_LATENT)
+    let _ = BlCuda.add_bf16(buf.update, buf.shared_out, buf.update, m.to_i64() * H.to_i64())
+
+    // 4. Final MTP residual + norm -> buf.mtp_h
+    let _ = BlCuda.rmsnorm(buf.update, buf.mtp_res, mtp.norm, NORM_EPS, m, H, buf.mtp_h)
+
+    if !compute_logits {
+        let empty: Vec<i32> = []
+        return empty
+    }
+    let _ = BlCuda.linear_f32(buf.mtp_h, w.lm_head, w.lm_head_sc, buf.logits, m, vocab_l, H)
+    let _ = BlCuda.argmax_local_f32(buf.logits, m, vocab_l, w.rank * vocab_l, buf.loc_max, buf.loc_id)
+    let out_ids: Vec<i32> = Vec.filled(m.to_u64(), 0)
+    let _ = BlFabric.allgather_argmax(buf.loc_max, buf.loc_id, m, mut out_ids, stream)
+    out_ids
+}

@@ -1,0 +1,557 @@
+namespace bloodchonk
+
+// Native Blood manifest parser + mmap GPU loader for rank{r}.bcw / rank{r}.json.
+// Supports both native BF16 dense weights (exact parity) and on-load per-row FP8 dense
+// quantization (--fp8, ~1.8x faster M=1 decode) while keeping routed MXFP4 experts native U8.
+
+pub struct LoadError {
+    pub msg: str
+}
+
+@derive(Copy)
+pub struct TensorEntry {
+    pub offset: u64
+    pub bytes: u64
+}
+
+@derive(Copy)
+pub struct BlockWeights {
+    pub is_gdp: bool
+    pub ffn_kind: i32
+
+    // Wide residual + pre-mixer norm
+    pub attn_read_logit: u64   // [3] F32
+    pub attn_write_logit: u64  // [3] F32
+    pub attn_ret_logit: u64    // [3] F32
+    pub attn_norm: u64         // [H] BF16
+
+    // GDP mixer (when is_gdp == true)
+    pub gdp_wqkv_gate: u64
+    pub gdp_wqkv_gate_sc: u64  // 0 if BF16, else [rows] F32
+    pub gdp_w_decay_beta: u64  // always BF16
+    pub gdp_conv1d: u64        // BF16 [conv_dim, 4]
+    pub gdp_a_log: u64         // F32 [local_heads]
+    pub gdp_dt_bias: u64       // F32 [local_heads]
+    pub gdp_o_norm: u64        // BF16 [local_heads*64]
+    pub gdp_wo: u64
+    pub gdp_wo_sc: u64
+
+    // DSA Sparse MQA + Lightning Indexer (when is_gdp == false)
+    pub dsa_qkv: u64
+    pub dsa_qkv_sc: u64
+    pub dsa_wo: u64
+    pub dsa_wo_sc: u64
+    pub idx_q_norm_w: u64
+    pub idx_q_norm_b: u64
+    pub idx_wq_b: u64
+    pub idx_wq_b_sc: u64
+    pub idx_wk_weights: u64    // always BF16 [136, H]
+    pub idx_k_norm_w: u64
+    pub idx_k_norm_b: u64
+
+    // FFN wide residual + norm (when ffn_kind != FFN_NONE)
+    pub ffn_read_logit: u64
+    pub ffn_write_logit: u64
+    pub ffn_ret_logit: u64
+    pub ffn_norm: u64
+
+    // Dense FFN (when ffn_kind == FFN_DENSE)
+    pub dense_w1: u64
+    pub dense_w1_sc: u64
+    pub dense_w2: u64
+    pub dense_w2_sc: u64
+
+    // Latent Shortcut MXFP4 MoE (when ffn_kind == FFN_MOE)
+    pub sc_read_logit: u64
+    pub sc_norm: u64
+    pub gate_w: u64            // always BF16 (FP32 compute)
+    pub router_bias: u64       // F32 [512]
+    pub down_proj: u64
+    pub down_proj_sc: u64
+    pub latent_norm: u64
+    pub up_proj: u64
+    pub up_proj_sc: u64
+    pub sh_w1: u64
+    pub sh_w1_sc: u64
+    pub sh_w2: u64
+    pub sh_w2_sc: u64
+    pub exp_w1_u8: u64
+    pub exp_w1_sf: u64
+    pub exp_w2_u8: u64
+    pub exp_w2_sf: u64
+}
+
+@derive(Copy)
+pub struct MtpWeights {
+    pub loaded: bool
+    pub norm_e: u64
+    pub norm_h: u64
+    pub norm: u64
+    pub linear: u64
+    pub linear_sc: u64
+    pub attn_norm: u64
+    pub dsa_qkv: u64
+    pub dsa_qkv_sc: u64
+    pub dsa_wo: u64
+    pub dsa_wo_sc: u64
+    pub idx_q_norm_w: u64
+    pub idx_q_norm_b: u64
+    pub idx_wq_b: u64
+    pub idx_wq_b_sc: u64
+    pub idx_wk_weights: u64
+    pub idx_k_norm_w: u64
+    pub idx_k_norm_b: u64
+    pub ffn_norm: u64
+    pub gate_w: u64
+    pub router_bias: u64
+    pub down_proj: u64
+    pub down_proj_sc: u64
+    pub latent_norm: u64
+    pub up_proj: u64
+    pub up_proj_sc: u64
+    pub sh_w1: u64
+    pub sh_w1_sc: u64
+    pub sh_w2: u64
+    pub sh_w2_sc: u64
+    pub exp_w1_u8: u64
+    pub exp_w1_sf: u64
+    pub exp_w2_u8: u64
+    pub exp_w2_sf: u64
+}
+
+pub struct ModelWeights {
+    pub tp_size: i32
+    pub rank: i32
+    pub dense_fp8: bool
+    pub total_vram_bytes: u64
+    pub embed: u64
+    pub wide_readout_logit: u64
+    pub final_norm: u64
+    pub lm_head: u64
+    pub lm_head_sc: u64
+    pub blocks: Vec<BlockWeights>
+    pub mtp: MtpWeights
+    pub allocs: Vec<u64>
+}
+
+// --- Minimal fast JSON manifest parser for rank{r}.json ---
+
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < b.len() {
+        let ch = b[p]
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { p += 1 } else { return p }
+    }
+    p
+}
+
+priv fn parse_str(b: [u8], pos: u64, mut next_pos: u64) -> str fails { LoadError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() || b[p] != 34 { fail LoadError { msg: "manifest: expected quote at $p" } }
+    p += 1
+    let start = p
+    while p < b.len() && b[p] != 34 {
+        if b[p] == 92 { p += 2 } else { p += 1 }
+    }
+    if p >= b.len() { fail LoadError { msg: "manifest: unterminated string" } }
+    let s = std.text.from_utf8_slice(b[start..p]) catch {
+        _ => fail LoadError { msg: "manifest: invalid utf8" }
+    }
+    next_pos = p + 1
+    s
+}
+
+priv fn parse_u64_val(b: [u8], pos: u64, mut next_pos: u64) -> u64 fails { LoadError } {
+    let p = skip_ws(b, pos)
+    let acc: u64 = 0
+    let any = false
+    while p < b.len() && b[p] >= 48 && b[p] <= 57 {
+        acc = acc * 10 + (b[p] - 48).to_u64()
+        p += 1
+        any = true
+    }
+    if !any { fail LoadError { msg: "manifest: expected uint at $p" } }
+    next_pos = p
+    acc
+}
+
+priv fn skip_json_value(b: [u8], pos: u64) -> u64 fails { LoadError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() { return p }
+    let ch = b[p]
+    if ch == 34 {
+        let np: u64 = 0
+        let _ = parse_str(b, p, mut np)?
+        return np
+    }
+    if ch == 91 || ch == 123 {
+        let open = ch
+        let close: u8 = if ch == 91 { 93 } else { 125 }
+        let depth: i32 = 1
+        p += 1
+        while p < b.len() && depth > 0 {
+            if b[p] == 34 {
+                let np: u64 = 0
+                let _ = parse_str(b, p, mut np)?
+                p = np
+            } else {
+                if b[p] == open { depth += 1 }
+                else if b[p] == close { depth -= 1 }
+                p += 1
+            }
+        }
+        return p
+    }
+    while p < b.len() && b[p] != 44 && b[p] != 125 && b[p] != 93 && b[p] != 32 && b[p] != 10 && b[p] != 13 {
+        p += 1
+    }
+    p
+}
+
+priv fn parse_manifest_json(raw: [u8]) -> Map<str, TensorEntry> fails { LoadError } {
+    let map: Map<str, TensorEntry> = Map.new()
+    let p = skip_ws(raw, 0)
+    if p >= raw.len() || raw[p] != 123 { fail LoadError { msg: "manifest: expected '{'" } }
+    p += 1
+    while p < raw.len() {
+        p = skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 125 { break }
+        let np: u64 = 0
+        let top_key = parse_str(raw, p, mut np)?
+        p = skip_ws(raw, np)
+        if p >= raw.len() || raw[p] != 58 { fail LoadError { msg: "manifest: expected ':'" } }
+        p = skip_ws(raw, p + 1)
+        if top_key == "tensors" {
+            if p >= raw.len() || raw[p] != 123 { fail LoadError { msg: "manifest: tensors not object" } }
+            p += 1
+            while p < raw.len() {
+                p = skip_ws(raw, p)
+                if p < raw.len() && raw[p] == 125 { p += 1; break }
+                let kp: u64 = 0
+                let tname = parse_str(raw, p, mut kp)?
+                p = skip_ws(raw, kp)
+                if p >= raw.len() || raw[p] != 58 { fail LoadError { msg: "manifest: expected ':' for $tname" } }
+                p = skip_ws(raw, p + 1)
+                if p >= raw.len() || raw[p] != 123 { fail LoadError { msg: "manifest: expected '{' for $tname" } }
+                p += 1
+                let off: u64 = 0
+                let nbytes: u64 = 0
+                while p < raw.len() {
+                    p = skip_ws(raw, p)
+                    if p < raw.len() && raw[p] == 125 { p += 1; break }
+                    let fp: u64 = 0
+                    let field = parse_str(raw, p, mut fp)?
+                    p = skip_ws(raw, fp)
+                    if p >= raw.len() || raw[p] != 58 { fail LoadError { msg: "manifest: expected ':'" } }
+                    p = skip_ws(raw, p + 1)
+                    if field == "offset" {
+                        let vp: u64 = 0
+                        off = parse_u64_val(raw, p, mut vp)?
+                        p = vp
+                    } else if field == "bytes" {
+                        let vp: u64 = 0
+                        nbytes = parse_u64_val(raw, p, mut vp)?
+                        p = vp
+                    } else {
+                        p = skip_json_value(raw, p)?
+                    }
+                    p = skip_ws(raw, p)
+                    if p < raw.len() && raw[p] == 44 { p += 1 }
+                }
+                map.insert(move tname, TensorEntry { offset: off, bytes: nbytes })
+                p = skip_ws(raw, p)
+                if p < raw.len() && raw[p] == 44 { p += 1 }
+            }
+        } else {
+            p = skip_json_value(raw, p)?
+        }
+        p = skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 44 { p += 1 }
+    }
+    map
+}
+
+priv fn load_raw_tensor(
+    mm: u64, map: Map<str, TensorEntry>, name: str,
+    mut allocs: Vec<u64>, mut total_bytes: u64
+) -> u64 needs { BlCuda } fails { LoadError } {
+    let e = map.get(name) catch {
+        _ => fail LoadError { msg: "missing tensor in pack: $name" }
+    }
+    let ptr = BlCuda.alloc(e.bytes)
+    if ptr == 0 { fail LoadError { msg: "OOM allocating $name (${e.bytes} B)" } }
+    if BlCuda.mmap_upload_raw(mm, e.offset, ptr, e.bytes) != 0 {
+        let _ = BlCuda.free(ptr)
+        fail LoadError { msg: "mmap upload failed for $name" }
+    }
+    allocs.push(ptr)
+    total_bytes += e.bytes
+    ptr
+}
+
+priv fn load_linear_tensor(
+    mm: u64, map: Map<str, TensorEntry>, name: str,
+    rows: i32, cols: i32, dense_fp8: bool,
+    mut allocs: Vec<u64>, mut total_bytes: u64,
+    mut out_scale: u64
+) -> u64 needs { BlCuda } fails { LoadError } {
+    let e = map.get(name) catch {
+        _ => fail LoadError { msg: "missing linear tensor: $name" }
+    }
+    if !dense_fp8 {
+        out_scale = 0
+        return load_raw_tensor(mm, map, name, mut allocs, mut total_bytes)?
+    }
+    // Stream BF16 -> temp GPU buffer -> quantize to per-row FP8 E4M3FN -> free BF16 temp!
+    let tmp = BlCuda.alloc(e.bytes)
+    if tmp == 0 { fail LoadError { msg: "OOM temp BF16 for $name" } }
+    if BlCuda.mmap_upload_raw(mm, e.offset, tmp, e.bytes) != 0 {
+        let _ = BlCuda.free(tmp)
+        fail LoadError { msg: "mmap upload failed for $name" }
+    }
+    let fp8_bytes = rows.to_u64() * cols.to_u64()
+    let sc_bytes  = rows.to_u64() * 4
+    let p_fp8 = BlCuda.alloc(fp8_bytes)
+    let p_sc  = BlCuda.alloc(sc_bytes)
+    if p_fp8 == 0 || p_sc == 0 {
+        let _ = BlCuda.free(tmp)
+        fail LoadError { msg: "OOM FP8 for $name" }
+    }
+    if BlCuda.bf16_to_fp8_rows(tmp, p_fp8, p_sc, rows, cols) != 0 {
+        let _ = BlCuda.free(tmp)
+        fail LoadError { msg: "bf16_to_fp8_rows failed for $name" }
+    }
+    let _ = BlCuda.sync()
+    let _ = BlCuda.free(tmp)
+    allocs.push(p_fp8)
+    allocs.push(p_sc)
+    total_bytes += fp8_bytes + sc_bytes
+    out_scale = p_sc
+    p_fp8
+}
+
+pub fn load_rank_weights(
+    pack_dir: str, rank: i32, tp_size: i32, dense_fp8: bool, load_mtp: bool
+) -> ModelWeights needs { BlCuda, std.sys.Stdio } fails { LoadError, std.sys.IoError } {
+    let json_path = "$pack_dir/rank$rank.json"
+    let bin_path  = "$pack_dir/rank$rank.bcw"
+
+    // Read rank{r}.json via mmap_open + mmap_read_bytes (zero extra file API needed)
+    let jsize: u64 = 0
+    let jmm: u64 = 0
+    provide { std.mem.Arena } {
+        let cj = std.ffi.CStr.from_str(json_path) catch {
+            _ => fail LoadError { msg: "bad json_path" }
+        }
+        jmm = BlCuda.mmap_open(cj, mut jsize)
+    }
+    if jmm == 0 { fail LoadError { msg: "cannot open $json_path" } }
+    let jbuf: Vec<u8> = Vec.filled(jsize, 0)
+    if BlCuda.mmap_read_bytes(jmm, 0, mut jbuf, jsize) != 0 {
+        let _ = BlCuda.mmap_close(jmm)
+        fail LoadError { msg: "failed reading $json_path" }
+    }
+    let _ = BlCuda.mmap_close(jmm)
+    let map = parse_manifest_json(jbuf)?
+
+    let bsize: u64 = 0
+    let mm: u64 = 0
+    provide { std.mem.Arena } {
+        let cb = std.ffi.CStr.from_str(bin_path) catch {
+            _ => fail LoadError { msg: "bad bin_path" }
+        }
+        mm = BlCuda.mmap_open(cb, mut bsize)
+    }
+    if mm == 0 { fail LoadError { msg: "cannot open $bin_path" } }
+
+    let allocs: Vec<u64> = []
+    let total_bytes: u64 = 0
+
+    let vocab_l = VOCAB / tp_size
+    let gdp_h_l = GDP_HEADS_GLOBAL / tp_size
+    let dsa_h_l = DSA_HEADS_GLOBAL / tp_size
+    let dense_i_l = DENSE_INTER_GLOBAL / tp_size
+    let moe_i_l = MOE_INTER_GLOBAL / tp_size
+
+    let embed = load_raw_tensor(mm, map, "tok_embeddings", mut allocs, mut total_bytes)?
+    let readout = load_raw_tensor(mm, map, "wide_readout_logit", mut allocs, mut total_bytes)?
+    let fnorm = load_raw_tensor(mm, map, "final_norm", mut allocs, mut total_bytes)?
+    let lm_sc: u64 = 0
+    let lm_head = load_linear_tensor(mm, map, "lm_head", vocab_l, H, dense_fp8, mut allocs, mut total_bytes, mut lm_sc)?
+
+    let plan = build_block_plan()
+    let blocks: Vec<BlockWeights> = []
+    for spec in plan {
+        let b = spec.block_idx
+        let p = "b$b"
+        let bw = BlockWeights {
+            is_gdp: spec.is_gdp, ffn_kind: spec.ffn_kind,
+            attn_read_logit: 0, attn_write_logit: 0, attn_ret_logit: 0, attn_norm: 0,
+            gdp_wqkv_gate: 0, gdp_wqkv_gate_sc: 0, gdp_w_decay_beta: 0, gdp_conv1d: 0,
+            gdp_a_log: 0, gdp_dt_bias: 0, gdp_o_norm: 0, gdp_wo: 0, gdp_wo_sc: 0,
+            dsa_qkv: 0, dsa_qkv_sc: 0, dsa_wo: 0, dsa_wo_sc: 0,
+            idx_q_norm_w: 0, idx_q_norm_b: 0, idx_wq_b: 0, idx_wq_b_sc: 0,
+            idx_wk_weights: 0, idx_k_norm_w: 0, idx_k_norm_b: 0,
+            ffn_read_logit: 0, ffn_write_logit: 0, ffn_ret_logit: 0, ffn_norm: 0,
+            dense_w1: 0, dense_w1_sc: 0, dense_w2: 0, dense_w2_sc: 0,
+            sc_read_logit: 0, sc_norm: 0, gate_w: 0, router_bias: 0,
+            down_proj: 0, down_proj_sc: 0, latent_norm: 0, up_proj: 0, up_proj_sc: 0,
+            sh_w1: 0, sh_w1_sc: 0, sh_w2: 0, sh_w2_sc: 0,
+            exp_w1_u8: 0, exp_w1_sf: 0, exp_w2_u8: 0, exp_w2_sf: 0,
+        }
+        bw.attn_read_logit  = load_raw_tensor(mm, map, "$p.attn_read_logit", mut allocs, mut total_bytes)?
+        bw.attn_write_logit = load_raw_tensor(mm, map, "$p.attn_write_logit", mut allocs, mut total_bytes)?
+        bw.attn_ret_logit   = load_raw_tensor(mm, map, "$p.attn_ret_logit", mut allocs, mut total_bytes)?
+        bw.attn_norm        = load_raw_tensor(mm, map, "$p.attn_norm", mut allocs, mut total_bytes)?
+
+        if spec.is_gdp {
+            let qkvg_rows = gdp_h_l * (GDP_QK_DIM + GDP_NUM_H * GDP_QK_DIM + GDP_NUM_H * GDP_V_DIM + GDP_V_DIM)
+            let out_l = gdp_h_l * GDP_V_DIM
+            let sc1: u64 = 0
+            bw.gdp_wqkv_gate = load_linear_tensor(mm, map, "$p.gdp_wqkv_gate", qkvg_rows, H, dense_fp8, mut allocs, mut total_bytes, mut sc1)?
+            bw.gdp_wqkv_gate_sc = sc1
+            bw.gdp_w_decay_beta = load_raw_tensor(mm, map, "$p.gdp_w_decay_beta", mut allocs, mut total_bytes)?
+            bw.gdp_conv1d       = load_raw_tensor(mm, map, "$p.gdp_conv1d", mut allocs, mut total_bytes)?
+            bw.gdp_a_log        = load_raw_tensor(mm, map, "$p.gdp_a_log", mut allocs, mut total_bytes)?
+            bw.gdp_dt_bias      = load_raw_tensor(mm, map, "$p.gdp_dt_bias", mut allocs, mut total_bytes)?
+            bw.gdp_o_norm       = load_raw_tensor(mm, map, "$p.gdp_o_norm", mut allocs, mut total_bytes)?
+            let sc2: u64 = 0
+            bw.gdp_wo = load_linear_tensor(mm, map, "$p.gdp_wo", H, out_l, dense_fp8, mut allocs, mut total_bytes, mut sc2)?
+            bw.gdp_wo_sc = sc2
+        } else {
+            let q_l = dsa_h_l * DSA_HEAD_DIM
+            let sc1: u64 = 0
+            bw.dsa_qkv = load_linear_tensor(mm, map, "$p.dsa_qkv", q_l + 512, H, dense_fp8, mut allocs, mut total_bytes, mut sc1)?
+            bw.dsa_qkv_sc = sc1
+            let sc2: u64 = 0
+            bw.dsa_wo = load_linear_tensor(mm, map, "$p.dsa_wo", H, q_l, dense_fp8, mut allocs, mut total_bytes, mut sc2)?
+            bw.dsa_wo_sc = sc2
+            bw.idx_q_norm_w = load_raw_tensor(mm, map, "$p.idx_q_norm_w", mut allocs, mut total_bytes)?
+            bw.idx_q_norm_b = load_raw_tensor(mm, map, "$p.idx_q_norm_b", mut allocs, mut total_bytes)?
+            let sc3: u64 = 0
+            bw.idx_wq_b = load_linear_tensor(mm, map, "$p.idx_wq_b", 1024, H, dense_fp8, mut allocs, mut total_bytes, mut sc3)?
+            bw.idx_wq_b_sc = sc3
+            bw.idx_wk_weights = load_raw_tensor(mm, map, "$p.idx_wk_weights", mut allocs, mut total_bytes)?
+            bw.idx_k_norm_w   = load_raw_tensor(mm, map, "$p.idx_k_norm_w", mut allocs, mut total_bytes)?
+            bw.idx_k_norm_b   = load_raw_tensor(mm, map, "$p.idx_k_norm_b", mut allocs, mut total_bytes)?
+        }
+
+        if spec.ffn_kind == FFN_DENSE {
+            bw.ffn_read_logit  = load_raw_tensor(mm, map, "$p.ffn_read_logit", mut allocs, mut total_bytes)?
+            bw.ffn_write_logit = load_raw_tensor(mm, map, "$p.ffn_write_logit", mut allocs, mut total_bytes)?
+            bw.ffn_ret_logit   = load_raw_tensor(mm, map, "$p.ffn_ret_logit", mut allocs, mut total_bytes)?
+            bw.ffn_norm        = load_raw_tensor(mm, map, "$p.ffn_norm", mut allocs, mut total_bytes)?
+            let sc1: u64 = 0
+            bw.dense_w1 = load_linear_tensor(mm, map, "$p.dense_w1", dense_i_l, H, dense_fp8, mut allocs, mut total_bytes, mut sc1)?
+            bw.dense_w1_sc = sc1
+            let sc2: u64 = 0
+            bw.dense_w2 = load_linear_tensor(mm, map, "$p.dense_w2", H, dense_i_l, dense_fp8, mut allocs, mut total_bytes, mut sc2)?
+            bw.dense_w2_sc = sc2
+        } else if spec.ffn_kind == FFN_MOE {
+            bw.ffn_read_logit  = load_raw_tensor(mm, map, "$p.ffn_read_logit", mut allocs, mut total_bytes)?
+            bw.ffn_write_logit = load_raw_tensor(mm, map, "$p.ffn_write_logit", mut allocs, mut total_bytes)?
+            bw.ffn_ret_logit   = load_raw_tensor(mm, map, "$p.ffn_ret_logit", mut allocs, mut total_bytes)?
+            bw.ffn_norm        = load_raw_tensor(mm, map, "$p.ffn_norm", mut allocs, mut total_bytes)?
+            bw.sc_read_logit   = load_raw_tensor(mm, map, "$p.sc_read_logit", mut allocs, mut total_bytes)?
+            bw.sc_norm         = load_raw_tensor(mm, map, "$p.sc_norm", mut allocs, mut total_bytes)?
+            bw.gate_w          = load_raw_tensor(mm, map, "$p.gate_w", mut allocs, mut total_bytes)?
+            bw.router_bias     = load_raw_tensor(mm, map, "$p.router_bias", mut allocs, mut total_bytes)?
+            let sc_d: u64 = 0
+            bw.down_proj = load_linear_tensor(mm, map, "$p.down_proj", MOE_LATENT, H, dense_fp8, mut allocs, mut total_bytes, mut sc_d)?
+            bw.down_proj_sc = sc_d
+            bw.latent_norm = load_raw_tensor(mm, map, "$p.latent_norm", mut allocs, mut total_bytes)?
+            let sc_u: u64 = 0
+            bw.up_proj = load_linear_tensor(mm, map, "$p.up_proj", H, MOE_LATENT, dense_fp8, mut allocs, mut total_bytes, mut sc_u)?
+            bw.up_proj_sc = sc_u
+            let sc_s1: u64 = 0
+            bw.sh_w1 = load_linear_tensor(mm, map, "$p.sh_w1", moe_i_l, H, dense_fp8, mut allocs, mut total_bytes, mut sc_s1)?
+            bw.sh_w1_sc = sc_s1
+            let sc_s2: u64 = 0
+            bw.sh_w2 = load_linear_tensor(mm, map, "$p.sh_w2", H, moe_i_l, dense_fp8, mut allocs, mut total_bytes, mut sc_s2)?
+            bw.sh_w2_sc = sc_s2
+            bw.exp_w1_u8 = load_raw_tensor(mm, map, "$p.exp_w1_u8", mut allocs, mut total_bytes)?
+            bw.exp_w1_sf = load_raw_tensor(mm, map, "$p.exp_w1_sf", mut allocs, mut total_bytes)?
+            bw.exp_w2_u8 = load_raw_tensor(mm, map, "$p.exp_w2_u8", mut allocs, mut total_bytes)?
+            bw.exp_w2_sf = load_raw_tensor(mm, map, "$p.exp_w2_sf", mut allocs, mut total_bytes)?
+        }
+        blocks.push(bw)
+    }
+
+    let mtp = MtpWeights {
+        loaded: false, norm_e: 0, norm_h: 0, norm: 0, linear: 0, linear_sc: 0,
+        attn_norm: 0, dsa_qkv: 0, dsa_qkv_sc: 0, dsa_wo: 0, dsa_wo_sc: 0,
+        idx_q_norm_w: 0, idx_q_norm_b: 0, idx_wq_b: 0, idx_wq_b_sc: 0,
+        idx_wk_weights: 0, idx_k_norm_w: 0, idx_k_norm_b: 0,
+        ffn_norm: 0, gate_w: 0, router_bias: 0, down_proj: 0, down_proj_sc: 0,
+        latent_norm: 0, up_proj: 0, up_proj_sc: 0, sh_w1: 0, sh_w1_sc: 0, sh_w2: 0, sh_w2_sc: 0,
+        exp_w1_u8: 0, exp_w1_sf: 0, exp_w2_u8: 0, exp_w2_sf: 0,
+    }
+    if load_mtp {
+        let q_l = dsa_h_l * DSA_HEAD_DIM
+        mtp.loaded = true
+        mtp.norm_e = load_raw_tensor(mm, map, "mtp.norm_e", mut allocs, mut total_bytes)?
+        mtp.norm_h = load_raw_tensor(mm, map, "mtp.norm_h", mut allocs, mut total_bytes)?
+        mtp.norm   = load_raw_tensor(mm, map, "mtp.norm", mut allocs, mut total_bytes)?
+        let sl: u64 = 0
+        mtp.linear = load_linear_tensor(mm, map, "mtp.linear", H, (2 * H) / tp_size, dense_fp8, mut allocs, mut total_bytes, mut sl)?
+        mtp.linear_sc = sl
+        mtp.attn_norm = load_raw_tensor(mm, map, "mtp.attn_norm", mut allocs, mut total_bytes)?
+        let sq: u64 = 0
+        mtp.dsa_qkv = load_linear_tensor(mm, map, "mtp.dsa_qkv", q_l + 512, H, dense_fp8, mut allocs, mut total_bytes, mut sq)?
+        mtp.dsa_qkv_sc = sq
+        let so: u64 = 0
+        mtp.dsa_wo = load_linear_tensor(mm, map, "mtp.dsa_wo", H, q_l, dense_fp8, mut allocs, mut total_bytes, mut so)?
+        mtp.dsa_wo_sc = so
+        mtp.idx_q_norm_w = load_raw_tensor(mm, map, "mtp.idx_q_norm_w", mut allocs, mut total_bytes)?
+        mtp.idx_q_norm_b = load_raw_tensor(mm, map, "mtp.idx_q_norm_b", mut allocs, mut total_bytes)?
+        let siq: u64 = 0
+        mtp.idx_wq_b = load_linear_tensor(mm, map, "mtp.idx_wq_b", 1024, H, dense_fp8, mut allocs, mut total_bytes, mut siq)?
+        mtp.idx_wq_b_sc = siq
+        mtp.idx_wk_weights = load_raw_tensor(mm, map, "mtp.idx_wk_weights", mut allocs, mut total_bytes)?
+        mtp.idx_k_norm_w   = load_raw_tensor(mm, map, "mtp.idx_k_norm_w", mut allocs, mut total_bytes)?
+        mtp.idx_k_norm_b   = load_raw_tensor(mm, map, "mtp.idx_k_norm_b", mut allocs, mut total_bytes)?
+        mtp.ffn_norm       = load_raw_tensor(mm, map, "mtp.ffn_norm", mut allocs, mut total_bytes)?
+        mtp.gate_w         = load_raw_tensor(mm, map, "mtp.gate_w", mut allocs, mut total_bytes)?
+        mtp.router_bias    = load_raw_tensor(mm, map, "mtp.router_bias", mut allocs, mut total_bytes)?
+        let sd: u64 = 0
+        mtp.down_proj = load_linear_tensor(mm, map, "mtp.down_proj", MOE_LATENT, H, dense_fp8, mut allocs, mut total_bytes, mut sd)?
+        mtp.down_proj_sc = sd
+        mtp.latent_norm = load_raw_tensor(mm, map, "mtp.latent_norm", mut allocs, mut total_bytes)?
+        let su: u64 = 0
+        mtp.up_proj = load_linear_tensor(mm, map, "mtp.up_proj", H, MOE_LATENT, dense_fp8, mut allocs, mut total_bytes, mut su)?
+        mtp.up_proj_sc = su
+        let ss1: u64 = 0
+        mtp.sh_w1 = load_linear_tensor(mm, map, "mtp.sh_w1", moe_i_l, H, dense_fp8, mut allocs, mut total_bytes, mut ss1)?
+        mtp.sh_w1_sc = ss1
+        let ss2: u64 = 0
+        mtp.sh_w2 = load_linear_tensor(mm, map, "mtp.sh_w2", H, moe_i_l, dense_fp8, mut allocs, mut total_bytes, mut ss2)?
+        mtp.sh_w2_sc = ss2
+        mtp.exp_w1_u8 = load_raw_tensor(mm, map, "mtp.exp_w1_u8", mut allocs, mut total_bytes)?
+        mtp.exp_w1_sf = load_raw_tensor(mm, map, "mtp.exp_w1_sf", mut allocs, mut total_bytes)?
+        mtp.exp_w2_u8 = load_raw_tensor(mm, map, "mtp.exp_w2_u8", mut allocs, mut total_bytes)?
+        mtp.exp_w2_sf = load_raw_tensor(mm, map, "mtp.exp_w2_sf", mut allocs, mut total_bytes)?
+    }
+
+    let _ = BlCuda.mmap_close(mm)
+    let _ = BlCuda.sync()
+    ModelWeights {
+        tp_size: tp_size,
+        rank: rank,
+        dense_fp8: dense_fp8,
+        total_vram_bytes: total_bytes,
+        embed: embed,
+        wide_readout_logit: readout,
+        final_norm: fnorm,
+        lm_head: lm_head,
+        lm_head_sc: lm_sc,
+        blocks: blocks,
+        mtp: mtp,
+        allocs: allocs,
+    }
+}
+
+pub fn free_weights(w: ModelWeights) needs { BlCuda } {
+    for p in w.allocs {
+        let _ = BlCuda.free(p)
+    }
+}

@@ -1,0 +1,430 @@
+// BloodChonk — Mistral 5 Gated Delta Product (GDP, num_householder=3) sm_121a CUDA kernels.
+// Exact equations verified against vLLM gdp.py, gdp_log_decay.py, fused_recurrent.py, layernorm.py.
+
+#include "bc_common.cuh"
+
+extern "C" cudaStream_t bc_get_stream();
+
+// ============================================================================
+// 1. Causal Depthwise Conv1d (width=4) + SiLU
+//    Operates in-place on the first `conv_dim` columns of `qkv_buf [M, row_stride]`.
+//    conv_state: [3, conv_dim] BF16 (holds last 3 raw pre-conv inputs: row 0=t-3, 1=t-2, 2=t-1).
+//    conv_w:     [conv_dim, 4] BF16 (weights for [t-3, t-2, t-1, t]).
+// ============================================================================
+
+__global__ void bc_gdp_conv1d_silu_kernel(
+    __nv_bfloat16* __restrict__ qkv_buf,
+    const __nv_bfloat16* __restrict__ conv_w,
+    __nv_bfloat16* __restrict__ conv_state,
+    int32_t M,
+    int32_t conv_dim,
+    int32_t row_stride
+) {
+    int32_t c = (int32_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+
+    const __nv_bfloat16* w = conv_w + (int64_t)c * 4;
+    float w0 = __bfloat162float(w[0]);
+    float w1 = __bfloat162float(w[1]);
+    float w2 = __bfloat162float(w[2]);
+    float w3 = __bfloat162float(w[3]);
+
+    float s0 = __bfloat162float(conv_state[0 * (int64_t)conv_dim + c]);
+    float s1 = __bfloat162float(conv_state[1 * (int64_t)conv_dim + c]);
+    float s2 = __bfloat162float(conv_state[2 * (int64_t)conv_dim + c]);
+
+    for (int32_t t = 0; t < M; ++t) {
+        int64_t off = (int64_t)t * row_stride + c;
+        float x = __bfloat162float(qkv_buf[off]);
+        float acc = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
+        qkv_buf[off] = __float2bfloat16_rn(bc_silu_f32(acc));
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+    }
+
+    conv_state[0 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s0);
+    conv_state[1 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s1);
+    conv_state[2 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s2);
+}
+
+// Same causal conv1d + SiLU, additionally saving post-token conv state into conv_snap[t, 3, conv_dim]
+__global__ void bc_gdp_conv1d_silu_snap_kernel(
+    __nv_bfloat16* __restrict__ qkv_buf,
+    const __nv_bfloat16* __restrict__ conv_w,
+    __nv_bfloat16* __restrict__ conv_state,
+    __nv_bfloat16* __restrict__ conv_snap,
+    int32_t M,
+    int32_t conv_dim,
+    int32_t row_stride
+) {
+    int32_t c = (int32_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+
+    const __nv_bfloat16* w = conv_w + (int64_t)c * 4;
+    float w0 = __bfloat162float(w[0]);
+    float w1 = __bfloat162float(w[1]);
+    float w2 = __bfloat162float(w[2]);
+    float w3 = __bfloat162float(w[3]);
+
+    float s0 = __bfloat162float(conv_state[0 * (int64_t)conv_dim + c]);
+    float s1 = __bfloat162float(conv_state[1 * (int64_t)conv_dim + c]);
+    float s2 = __bfloat162float(conv_state[2 * (int64_t)conv_dim + c]);
+
+    for (int32_t t = 0; t < M; ++t) {
+        int64_t off = (int64_t)t * row_stride + c;
+        float x = __bfloat162float(qkv_buf[off]);
+        float acc = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
+        qkv_buf[off] = __float2bfloat16_rn(bc_silu_f32(acc));
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+        if (conv_snap) {
+            int64_t base = (int64_t)t * 3 * conv_dim;
+            conv_snap[base + 0 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s0);
+            conv_snap[base + 1 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s1);
+            conv_snap[base + 2 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s2);
+        }
+    }
+
+    conv_state[0 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s0);
+    conv_state[1 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s1);
+    conv_state[2 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s2);
+}
+
+// ============================================================================
+// 2. Register-Resident 3-Householder Gated Delta Product Recurrence (K=128, V=64)
+//    Grid: (n_heads, 16), Block: 128 threads (4 warps = 4 v-rows per block).
+//    Each warp owns ONE entire 128-element row S[h, v_row, 0..127] in 4 FP32 regs!
+//    State layout: ssm_state [n_heads, 64, 128] FP32.
+//
+//    Matches vLLM fused_recurrent_gated_delta_rule + _expand_householder_updates:
+//      q_n = q / sqrt(sum(q^2) + 1e-6) * (128^-0.5)
+//      g   = max(-exp(A_log[h]) * softplus(decay[t, h] + dt_bias[h]), lower_bound)
+//      S  *= exp(g)
+//      for u in 0..2:
+//        k_n = k[u] / sqrt(sum(k[u]^2) + 1e-6)
+//        v_pred = sum_k(S[v, k] * k_n[k])
+//        beta_u = sigmoid(beta_logit[t, h, u])
+//        S[v, k] += ((v[u, v_row] - v_pred) * beta_u) * k_n[k]
+//      out[t, h, v_row] = sum_k(S[v, k] * q_n[k])
+// ============================================================================
+
+__global__ void bc_gdp_delta_rule_kernel(
+    const __nv_bfloat16* __restrict__ qkv_buf,
+    const __nv_bfloat16* __restrict__ decay_beta_buf,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_state,
+    __nv_bfloat16* __restrict__ out_buf,
+    int32_t M,
+    int32_t n_heads,
+    int32_t qkv_row_stride,
+    int32_t db_row_stride,
+    float decay_lower_bound
+) {
+    constexpr int K_DIM = 128;
+    constexpr int V_DIM = 64;
+    constexpr int NUM_H = 3;
+    constexpr float Q_SCALE = 0.08838834764831845f; // 128^-0.5
+
+    const int h = (int)blockIdx.x;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int v_row = (int)blockIdx.y * 4 + warp;
+    if (h >= n_heads || v_row >= V_DIM) return;
+
+    // Offsets inside qkv_buf row: [q(H*128) | k(H*3*128) | v(H*3*64) | gate(H*64)]
+    const int q_base = h * K_DIM;
+    const int k_base = n_heads * K_DIM + h * (NUM_H * K_DIM);
+    const int v_base = n_heads * K_DIM + n_heads * (NUM_H * K_DIM) + h * (NUM_H * V_DIM);
+
+    // Load 4 state floats for S[h, v_row, lane*4 .. lane*4+3]
+    float* s_ptr = ssm_state + ((int64_t)h * V_DIM + v_row) * K_DIM + lane * 4;
+    float4 sv = *reinterpret_cast<const float4*>(s_ptr);
+    float s0 = sv.x, s1 = sv.y, s2 = sv.z, s3 = sv.w;
+
+    const float neg_exp_a = -expf(a_log[h]);
+    const float bias_h = dt_bias[h];
+
+    for (int32_t t = 0; t < M; ++t) {
+        const __nv_bfloat16* row = qkv_buf + (int64_t)t * qkv_row_stride;
+        const __nv_bfloat16* db  = decay_beta_buf + (int64_t)t * db_row_stride;
+
+        // 1. Decay on Householder step 0 only
+        float d_logit = __bfloat162float(db[h]);
+        float g = neg_exp_a * bc_softplus_f32(d_logit + bias_h);
+        if (g < decay_lower_bound) g = decay_lower_bound;
+        float eg = expf(g);
+        s0 *= eg; s1 *= eg; s2 *= eg; s3 *= eg;
+
+        // 2. Three sequential Householder delta-rule updates
+        #pragma unroll
+        for (int u = 0; u < NUM_H; ++u) {
+            const __nv_bfloat16* kp = row + k_base + u * K_DIM + lane * 4;
+            float k0 = __bfloat162float(kp[0]);
+            float k1 = __bfloat162float(kp[1]);
+            float k2 = __bfloat162float(kp[2]);
+            float k3 = __bfloat162float(kp[3]);
+
+            float k_sq = bc_warp_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+            float inv_kn = rsqrtf(k_sq + 1e-6f);
+            k0 *= inv_kn; k1 *= inv_kn; k2 *= inv_kn; k3 *= inv_kn;
+
+            float v_pred = bc_warp_sum(fmaf(s0, k0, fmaf(s1, k1, fmaf(s2, k2, s3 * k3))));
+            float v_cur = __bfloat162float(row[v_base + u * V_DIM + v_row]);
+            float beta_logit = __bfloat162float(db[n_heads + h * NUM_H + u]);
+            float beta_u = bc_sigmoid_f32(beta_logit);
+            float delta = (v_cur - v_pred) * beta_u;
+
+            s0 = fmaf(delta, k0, s0);
+            s1 = fmaf(delta, k1, s1);
+            s2 = fmaf(delta, k2, s2);
+            s3 = fmaf(delta, k3, s3);
+        }
+
+        // 3. Query readout after final Householder update
+        const __nv_bfloat16* qp = row + q_base + lane * 4;
+        float q0 = __bfloat162float(qp[0]);
+        float q1 = __bfloat162float(qp[1]);
+        float q2 = __bfloat162float(qp[2]);
+        float q3 = __bfloat162float(qp[3]);
+        float q_sq = bc_warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+        float q_mult = rsqrtf(q_sq + 1e-6f) * Q_SCALE;
+        q0 *= q_mult; q1 *= q_mult; q2 *= q_mult; q3 *= q_mult;
+
+        float o_val = bc_warp_sum(fmaf(s0, q0, fmaf(s1, q1, fmaf(s2, q2, s3 * q3))));
+        if (lane == 0) {
+            out_buf[(int64_t)t * (n_heads * V_DIM) + h * V_DIM + v_row] = __float2bfloat16_rn(o_val);
+        }
+    }
+
+    // Store updated FP32 state back once per chunk
+    *reinterpret_cast<float4*>(s_ptr) = make_float4(s0, s1, s2, s3);
+}
+
+// Same 3-Householder GDP recurrence, additionally writing post-token FP32 state into ssm_snap[t, n_heads, 64, 128]
+__global__ void bc_gdp_delta_rule_snap_kernel(
+    const __nv_bfloat16* __restrict__ qkv_buf,
+    const __nv_bfloat16* __restrict__ decay_beta_buf,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_state,
+    float* __restrict__ ssm_snap,
+    __nv_bfloat16* __restrict__ out_buf,
+    int32_t M,
+    int32_t n_heads,
+    int32_t qkv_row_stride,
+    int32_t db_row_stride,
+    float decay_lower_bound
+) {
+    constexpr int K_DIM = 128;
+    constexpr int V_DIM = 64;
+    constexpr int NUM_H = 3;
+    constexpr float Q_SCALE = 0.08838834764831845f;
+
+    const int h = (int)blockIdx.x;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int v_row = (int)blockIdx.y * 4 + warp;
+    if (h >= n_heads || v_row >= V_DIM) return;
+
+    const int q_base = h * K_DIM;
+    const int k_base = n_heads * K_DIM + h * (NUM_H * K_DIM);
+    const int v_base = n_heads * K_DIM + n_heads * (NUM_H * K_DIM) + h * (NUM_H * V_DIM);
+
+    const int64_t state_stride = (int64_t)n_heads * V_DIM * K_DIM;
+    const int64_t elem_off = ((int64_t)h * V_DIM + v_row) * K_DIM + lane * 4;
+    float* s_ptr = ssm_state + elem_off;
+    float4 sv = *reinterpret_cast<const float4*>(s_ptr);
+    float s0 = sv.x, s1 = sv.y, s2 = sv.z, s3 = sv.w;
+
+    const float neg_exp_a = -expf(a_log[h]);
+    const float bias_h = dt_bias[h];
+
+    for (int32_t t = 0; t < M; ++t) {
+        const __nv_bfloat16* row = qkv_buf + (int64_t)t * qkv_row_stride;
+        const __nv_bfloat16* db  = decay_beta_buf + (int64_t)t * db_row_stride;
+
+        float d_logit = __bfloat162float(db[h]);
+        float g = neg_exp_a * bc_softplus_f32(d_logit + bias_h);
+        if (g < decay_lower_bound) g = decay_lower_bound;
+        float eg = expf(g);
+        s0 *= eg; s1 *= eg; s2 *= eg; s3 *= eg;
+
+        #pragma unroll
+        for (int u = 0; u < NUM_H; ++u) {
+            const __nv_bfloat16* kp = row + k_base + u * K_DIM + lane * 4;
+            float k0 = __bfloat162float(kp[0]);
+            float k1 = __bfloat162float(kp[1]);
+            float k2 = __bfloat162float(kp[2]);
+            float k3 = __bfloat162float(kp[3]);
+
+            float k_sq = bc_warp_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+            float inv_kn = rsqrtf(k_sq + 1e-6f);
+            k0 *= inv_kn; k1 *= inv_kn; k2 *= inv_kn; k3 *= inv_kn;
+
+            float v_pred = bc_warp_sum(fmaf(s0, k0, fmaf(s1, k1, fmaf(s2, k2, s3 * k3))));
+            float v_cur = __bfloat162float(row[v_base + u * V_DIM + v_row]);
+            float beta_logit = __bfloat162float(db[n_heads + h * NUM_H + u]);
+            float beta_u = bc_sigmoid_f32(beta_logit);
+            float delta = (v_cur - v_pred) * beta_u;
+
+            s0 = fmaf(delta, k0, s0);
+            s1 = fmaf(delta, k1, s1);
+            s2 = fmaf(delta, k2, s2);
+            s3 = fmaf(delta, k3, s3);
+        }
+
+        if (ssm_snap) {
+            *reinterpret_cast<float4*>(ssm_snap + (int64_t)t * state_stride + elem_off) = make_float4(s0, s1, s2, s3);
+        }
+
+        const __nv_bfloat16* qp = row + q_base + lane * 4;
+        float q0 = __bfloat162float(qp[0]);
+        float q1 = __bfloat162float(qp[1]);
+        float q2 = __bfloat162float(qp[2]);
+        float q3 = __bfloat162float(qp[3]);
+        float q_sq = bc_warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+        float q_mult = rsqrtf(q_sq + 1e-6f) * Q_SCALE;
+        q0 *= q_mult; q1 *= q_mult; q2 *= q_mult; q3 *= q_mult;
+
+        float o_val = bc_warp_sum(fmaf(s0, q0, fmaf(s1, q1, fmaf(s2, q2, s3 * q3))));
+        if (lane == 0) {
+            out_buf[(int64_t)t * (n_heads * V_DIM) + h * V_DIM + v_row] = __float2bfloat16_rn(o_val);
+        }
+    }
+
+    *reinterpret_cast<float4*>(s_ptr) = make_float4(s0, s1, s2, s3);
+}
+
+// ============================================================================
+// 3. Exact RMSNormGated (norm_before_gate=False, activation="silu", group_size=64)
+//    Matches vLLM MistralGDPAttention o_norm:
+//      xg = x * silu(gate)
+//      out = rms_norm_per_group_64(xg, weight, eps)
+//    Reads gate directly from qkv_buf at offset `gate_offset` with `qkv_row_stride`!
+// ============================================================================
+
+__global__ void bc_rmsnorm_gated_kernel(
+    const __nv_bfloat16* __restrict__ x_buf,
+    const __nv_bfloat16* __restrict__ gate_buf,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out_buf,
+    int32_t M,
+    int32_t n_heads,
+    int32_t head_v_dim,
+    int32_t gate_offset,
+    int32_t gate_row_stride,
+    float eps
+) {
+    // 1 warp handles 1 (token, head) group of 64 elements (2 elems/lane)
+    const int32_t flat_group = (int32_t)blockIdx.x * 4 + (int32_t)(threadIdx.x >> 5);
+    const int32_t lane = threadIdx.x & 31;
+    if (flat_group >= M * n_heads) return;
+
+    const int32_t t = flat_group / n_heads;
+    const int32_t h = flat_group % n_heads;
+    const int32_t out_dim = n_heads * head_v_dim;
+    const int32_t h_off = h * head_v_dim;
+
+    const __nv_bfloat16* xp = x_buf + (int64_t)t * out_dim + h_off;
+    const __nv_bfloat16* gp = gate_buf + (int64_t)t * gate_row_stride + gate_offset + h_off;
+    const __nv_bfloat16* wp = weight + h_off;
+    __nv_bfloat16* op = out_buf + (int64_t)t * out_dim + h_off;
+
+    // head_v_dim == 64 -> each lane holds 2 elements
+    int c0 = lane;
+    int c1 = lane + 32;
+    float v0 = (c0 < head_v_dim) ? (__bfloat162float(xp[c0]) * bc_silu_f32(__bfloat162float(gp[c0]))) : 0.0f;
+    float v1 = (c1 < head_v_dim) ? (__bfloat162float(xp[c1]) * bc_silu_f32(__bfloat162float(gp[c1]))) : 0.0f;
+
+    float sq = bc_warp_sum(v0 * v0 + v1 * v1);
+    float inv_rms = rsqrtf(sq / (float)head_v_dim + eps);
+
+    if (c0 < head_v_dim) op[c0] = __float2bfloat16_rn(v0 * inv_rms * __bfloat162float(wp[c0]));
+    if (c1 < head_v_dim) op[c1] = __float2bfloat16_rn(v1 * inv_rms * __bfloat162float(wp[c1]));
+}
+
+extern "C" {
+
+int32_t bc_gdp_conv1d_silu(
+    uint64_t d_qkv_bf16, uint64_t d_conv_w_bf16, uint64_t d_conv_state_bf16,
+    int32_t m, int32_t conv_dim, int32_t row_stride
+) {
+    int blocks = (conv_dim + 255) / 256;
+    bc_gdp_conv1d_silu_kernel<<<blocks, 256, 0, bc_get_stream()>>>(
+        (__nv_bfloat16*)d_qkv_bf16,
+        (const __nv_bfloat16*)d_conv_w_bf16,
+        (__nv_bfloat16*)d_conv_state_bf16,
+        m, conv_dim, row_stride);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int32_t bc_gdp_delta_rule(
+    uint64_t d_qkv_bf16, uint64_t d_decay_beta_bf16,
+    uint64_t d_a_log_f32, uint64_t d_dt_bias_f32,
+    uint64_t d_ssm_state_f32, uint64_t d_out_bf16,
+    int32_t m, int32_t n_heads, int32_t qkv_row_stride, int32_t db_row_stride, float lower_bound
+) {
+    dim3 grid(n_heads, 16); // 16 * 4 warps = 64 v_rows per head
+    bc_gdp_delta_rule_kernel<<<grid, 128, 0, bc_get_stream()>>>(
+        (const __nv_bfloat16*)d_qkv_bf16,
+        (const __nv_bfloat16*)d_decay_beta_bf16,
+        (const float*)d_a_log_f32,
+        (const float*)d_dt_bias_f32,
+        (float*)d_ssm_state_f32,
+        (__nv_bfloat16*)d_out_bf16,
+        m, n_heads, qkv_row_stride, db_row_stride, lower_bound);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int32_t bc_rmsnorm_gated(
+    uint64_t d_x_bf16, uint64_t d_gate_bf16, uint64_t d_w_bf16, uint64_t d_out_bf16,
+    int32_t m, int32_t n_heads, int32_t head_v_dim, int32_t gate_offset, int32_t gate_row_stride, float eps
+) {
+    int total_groups = m * n_heads;
+    int blocks = (total_groups + 3) / 4;
+    bc_rmsnorm_gated_kernel<<<blocks, 128, 0, bc_get_stream()>>>(
+        (const __nv_bfloat16*)d_x_bf16,
+        (const __nv_bfloat16*)d_gate_bf16,
+        (const __nv_bfloat16*)d_w_bf16,
+        (__nv_bfloat16*)d_out_bf16,
+        m, n_heads, head_v_dim, gate_offset, gate_row_stride, eps);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int32_t bc_gdp_conv1d_silu_snap(
+    uint64_t d_qkv_bf16, uint64_t d_conv_w_bf16, uint64_t d_conv_state_bf16, uint64_t d_conv_snap_bf16,
+    int32_t m, int32_t conv_dim, int32_t row_stride
+) {
+    int blocks = (conv_dim + 255) / 256;
+    bc_gdp_conv1d_silu_snap_kernel<<<blocks, 256, 0, bc_get_stream()>>>(
+        (__nv_bfloat16*)d_qkv_bf16,
+        (const __nv_bfloat16*)d_conv_w_bf16,
+        (__nv_bfloat16*)d_conv_state_bf16,
+        (__nv_bfloat16*)d_conv_snap_bf16,
+        m, conv_dim, row_stride);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int32_t bc_gdp_delta_rule_snap(
+    uint64_t d_qkv_bf16, uint64_t d_decay_beta_bf16,
+    uint64_t d_a_log_f32, uint64_t d_dt_bias_f32,
+    uint64_t d_ssm_state_f32, uint64_t d_ssm_snap_f32, uint64_t d_out_bf16,
+    int32_t m, int32_t n_heads, int32_t qkv_row_stride, int32_t db_row_stride, float lower_bound
+) {
+    dim3 grid(n_heads, 16);
+    bc_gdp_delta_rule_snap_kernel<<<grid, 128, 0, bc_get_stream()>>>(
+        (const __nv_bfloat16*)d_qkv_bf16,
+        (const __nv_bfloat16*)d_decay_beta_bf16,
+        (const float*)d_a_log_f32,
+        (const float*)d_dt_bias_f32,
+        (float*)d_ssm_state_f32,
+        (float*)d_ssm_snap_f32,
+        (__nv_bfloat16*)d_out_bf16,
+        m, n_heads, qkv_row_stride, db_row_stride, lower_bound);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+} // extern "C"

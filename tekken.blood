@@ -1,0 +1,470 @@
+namespace bloodchonk
+
+// Native Blood 0.0.28 Tekken v15 Tokenizer (262,144 vocab: 1,000 special + 261,144 Tiktoken byte-BPE).
+// Zero Python, zero external dependencies: parses tekken.json natively via Blood, decodes base64
+// byte tokens, builds an O(1) open-addressed byte-slice hash table, and implements the exact
+// Tiktoken byte_pair_merge algorithm + Mistral v15 chat template.
+
+pub const TEKKEN_SPECIAL_OFFSET: i32 = 1000
+priv const HT_BITS: u64 = 19
+priv const HT_SIZE: u64 = 524288 // 1 << 19 (> 2x 261,144 -> <50% load factor)
+priv const HT_MASK: u64 = 524287
+
+pub struct TekkenTokenizer {
+    pub num_special: i32
+    pub vocab_bytes: Vec<Vec<u8>>     // [261144] raw bytes for token ID = 1000 + rank
+    pub special_strs: Vec<str>        // named special tokens (for encode splitting)
+    pub special_ids: Vec<i32>         // matching IDs (< 1000)
+    pub id_to_special: Vec<str>       // [1000] special token strings
+    pub ht_rank: Vec<i32>             // [524288] open-addressed hash table: slot -> rank (-1 empty)
+}
+
+pub struct ChatMsg {
+    pub role: str
+    pub content: str
+}
+
+priv fn b64_val(c: u8) -> i32 {
+    if c >= 65 && c <= 90 { return (c - 65).to_i32() }        // 'A'-'Z'
+    if c >= 97 && c <= 122 { return (c - 97 + 26).to_i32() }  // 'a'-'z'
+    if c >= 48 && c <= 57 { return (c - 48 + 52).to_i32() }   // '0'-'9'
+    if c == 43 { return 62 }                                   // '+'
+    if c == 47 { return 63 }                                   // '/'
+    -1
+}
+
+priv fn decode_base64_slice(raw: [u8], s: u64, e: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc: u32 = 0
+    let bits: i32 = 0
+    let p = s
+    while p < e {
+        let ch = raw[p]
+        if ch == 61 { break } // '=' padding
+        let v = b64_val(ch)
+        if v >= 0 {
+            acc = (acc << 6) | v.to_u32()
+            bits += 6
+            if bits >= 8 {
+                bits -= 8
+                out.push(((acc >> bits.to_u32()) & 255u32).to_u8())
+            }
+        }
+        p += 1
+    }
+    out
+}
+
+priv fn fnv1a_slice(b: [u8], s: u64, e: u64) -> u64 {
+    let h: u64 = 5381u64
+    let i = s
+    while i < e {
+        // Mask top 8 bits before * 131 so u64 multiplication is provably overflow-free
+        h = ((h & 0x00FFFFFFFFFFFFFFu64) * 131u64) ^ b[i].to_u64()
+        i += 1
+    }
+    // Final avalanche mix (pure bit shifts + xor, zero overflow)
+    h = h ^ (h >> 33)
+    h = h ^ (h >> 17)
+    h
+}
+
+priv fn bytes_eq_slice(v: Vec<u8>, b: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if v.len() != n { return false }
+    let i: u64 = 0
+    while i < n {
+        if v[i] != b[s + i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ht_lookup(tok: TekkenTokenizer, b: [u8], s: u64, e: u64) -> i32 {
+    let slot = fnv1a_slice(b, s, e) & HT_MASK
+    while true {
+        let r = tok.ht_rank[slot]
+        if r < 0 { return -1 }
+        if bytes_eq_slice(tok.vocab_bytes[r.to_u64()], b, s, e) {
+            return r
+        }
+        slot = (slot + 1) & HT_MASK
+    }
+    -1
+}
+
+// Fast JSON byte-scanner specifically for tekken.json ("vocab" and "special_tokens" arrays)
+priv fn tk_skip_ws(b: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < b.len() {
+        let c = b[p]
+        if c == 32 || c == 9 || c == 10 || c == 13 { p += 1 } else { return p }
+    }
+    p
+}
+
+priv fn tk_scan_str_bounds(b: [u8], pos: u64, mut s_out: u64, mut e_out: u64) -> u64 fails { LoadError } {
+    let p = tk_skip_ws(b, pos)
+    if p >= b.len() || b[p] != 34 { fail LoadError { msg: "tekken: expected '\"' at $p" } }
+    p += 1
+    s_out = p
+    while p < b.len() && b[p] != 34 {
+        if b[p] == 92 { p += 2 } else { p += 1 }
+    }
+    if p >= b.len() { fail LoadError { msg: "tekken: unterminated string" } }
+    e_out = p
+    p + 1
+}
+
+priv fn tk_parse_u64(b: [u8], pos: u64, mut next_p: u64) -> u64 fails { LoadError } {
+    let p = tk_skip_ws(b, pos)
+    let acc: u64 = 0
+    while p < b.len() && b[p] >= 48 && b[p] <= 57 {
+        acc = acc * 10 + (b[p] - 48).to_u64()
+        p += 1
+    }
+    next_p = p
+    acc
+}
+
+priv fn tk_skip_val(b: [u8], pos: u64) -> u64 fails { LoadError } {
+    let p = tk_skip_ws(b, pos)
+    if p >= b.len() { return p }
+    let c = b[p]
+    if c == 34 {
+        let s: u64 = 0; let e: u64 = 0
+        return tk_scan_str_bounds(b, p, mut s, mut e)?
+    }
+    if c == 91 || c == 123 {
+        let open = c
+        let close: u8 = if c == 91 { 93 } else { 125 }
+        let d: i32 = 1
+        p += 1
+        while p < b.len() && d > 0 {
+            if b[p] == 34 {
+                let s: u64 = 0; let e: u64 = 0
+                p = tk_scan_str_bounds(b, p, mut s, mut e)?
+            } else {
+                if b[p] == open { d += 1 }
+                else if b[p] == close { d -= 1 }
+                p += 1
+            }
+        }
+        return p
+    }
+    while p < b.len() && b[p] != 44 && b[p] != 125 && b[p] != 93 && b[p] != 32 && b[p] != 10 && b[p] != 13 {
+        p += 1
+    }
+    p
+}
+
+priv fn slice_eq_ascii(b: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if e - s != lb.len() { return false }
+    let i: u64 = 0
+    while i < lb.len() {
+        if b[s + i] != lb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn load_tekken(path: str) -> TekkenTokenizer needs { BlCuda } fails { LoadError } {
+    let fsize: u64 = 0
+    let mm: u64 = 0
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch {
+            _ => fail LoadError { msg: "bad tekken path" }
+        }
+        mm = BlCuda.mmap_open(cp, mut fsize)
+    }
+    if mm == 0 { fail LoadError { msg: "cannot open $path" } }
+    let raw: Vec<u8> = Vec.filled(fsize, 0)
+    if BlCuda.mmap_read_bytes(mm, 0, mut raw, fsize) != 0 {
+        let _ = BlCuda.mmap_close(mm)
+        fail LoadError { msg: "failed reading $path" }
+    }
+    let _ = BlCuda.mmap_close(mm)
+
+    let vocab_bytes: Vec<Vec<u8>> = []
+    let ht_rank: Vec<i32> = Vec.filled(HT_SIZE, -1)
+    let id_to_special: Vec<str> = Vec.filled(TEKKEN_SPECIAL_OFFSET.to_u64(), "")
+    let special_strs: Vec<str> = []
+    let special_ids: Vec<i32> = []
+
+    let p = tk_skip_ws(raw, 0)
+    if p >= raw.len() || raw[p] != 123 { fail LoadError { msg: "tekken: expected '{'" } }
+    p += 1
+    while p < raw.len() {
+        p = tk_skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 125 { break }
+        let ks: u64 = 0; let ke: u64 = 0
+        p = tk_scan_str_bounds(raw, p, mut ks, mut ke)?
+        p = tk_skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 58 { p += 1 }
+        p = tk_skip_ws(raw, p)
+
+        if slice_eq_ascii(raw, ks, ke, "vocab") {
+            if p >= raw.len() || raw[p] != 91 { fail LoadError { msg: "tekken: vocab not array" } }
+            p += 1
+            while p < raw.len() {
+                p = tk_skip_ws(raw, p)
+                if p < raw.len() && raw[p] == 93 { p += 1; break }
+                if raw[p] != 123 { fail LoadError { msg: "tekken: vocab elem not obj" } }
+                p += 1
+                let rank: i32 = -1
+                let bs: u64 = 0; let be: u64 = 0
+                while p < raw.len() {
+                    p = tk_skip_ws(raw, p)
+                    if p < raw.len() && raw[p] == 125 { p += 1; break }
+                    let fs: u64 = 0; let fe: u64 = 0
+                    p = tk_scan_str_bounds(raw, p, mut fs, mut fe)?
+                    p = tk_skip_ws(raw, p)
+                    if p < raw.len() && raw[p] == 58 { p += 1 }
+                    if slice_eq_ascii(raw, fs, fe, "rank") {
+                        let np: u64 = 0
+                        rank = tk_parse_u64(raw, p, mut np)?.to_i32()
+                        p = np
+                    } else if slice_eq_ascii(raw, fs, fe, "token_bytes") {
+                        p = tk_scan_str_bounds(raw, p, mut bs, mut be)?
+                    } else {
+                        p = tk_skip_val(raw, p)?
+                    }
+                    p = tk_skip_ws(raw, p)
+                    if p < raw.len() && raw[p] == 44 { p += 1 }
+                }
+                if rank >= 0 {
+                    let dec = decode_base64_slice(raw, bs, be)
+                    let h = fnv1a_slice(dec, 0, dec.len()) & HT_MASK
+                    while ht_rank[h] >= 0 { h = (h + 1) & HT_MASK }
+                    ht_rank[h] = rank
+                    vocab_bytes.push(move dec)
+                }
+                p = tk_skip_ws(raw, p)
+                if p < raw.len() && raw[p] == 44 { p += 1 }
+            }
+        } else if slice_eq_ascii(raw, ks, ke, "special_tokens") {
+            if p >= raw.len() || raw[p] != 91 { fail LoadError { msg: "tekken: special_tokens not array" } }
+            p += 1
+            while p < raw.len() {
+                p = tk_skip_ws(raw, p)
+                if p < raw.len() && raw[p] == 93 { p += 1; break }
+                if raw[p] != 123 { fail LoadError { msg: "tekken: special elem not obj" } }
+                p += 1
+                let rank: i32 = -1
+                let ts: u64 = 0; let te: u64 = 0
+                while p < raw.len() {
+                    p = tk_skip_ws(raw, p)
+                    if p < raw.len() && raw[p] == 125 { p += 1; break }
+                    let fs: u64 = 0; let fe: u64 = 0
+                    p = tk_scan_str_bounds(raw, p, mut fs, mut fe)?
+                    p = tk_skip_ws(raw, p)
+                    if p < raw.len() && raw[p] == 58 { p += 1 }
+                    if slice_eq_ascii(raw, fs, fe, "rank") {
+                        let np: u64 = 0
+                        rank = tk_parse_u64(raw, p, mut np)?.to_i32()
+                        p = np
+                    } else if slice_eq_ascii(raw, fs, fe, "token_str") {
+                        p = tk_scan_str_bounds(raw, p, mut ts, mut te)?
+                    } else {
+                        p = tk_skip_val(raw, p)?
+                    }
+                    p = tk_skip_ws(raw, p)
+                    if p < raw.len() && raw[p] == 44 { p += 1 }
+                }
+                if rank >= 0 && rank < TEKKEN_SPECIAL_OFFSET && te > ts {
+                    let s = std.text.from_utf8_slice(raw[ts..te]) catch { _ => "" }
+                    id_to_special[rank.to_u64()] = s.clone()
+                    if !s.starts_with("<SPECIAL_") {
+                        special_strs.push(s)
+                        special_ids.push(rank)
+                    }
+                }
+                p = tk_skip_ws(raw, p)
+                if p < raw.len() && raw[p] == 44 { p += 1 }
+            }
+        } else {
+            p = tk_skip_val(raw, p)?
+        }
+        p = tk_skip_ws(raw, p)
+        if p < raw.len() && raw[p] == 44 { p += 1 }
+    }
+
+    TekkenTokenizer {
+        num_special: TEKKEN_SPECIAL_OFFSET,
+        vocab_bytes: vocab_bytes,
+        special_strs: special_strs,
+        special_ids: special_ids,
+        id_to_special: id_to_special,
+        ht_rank: ht_rank,
+    }
+}
+
+// --- Exact Tiktoken byte_pair_merge over a byte piece [s..e) ---
+
+priv fn encode_piece_bpe(tok: TekkenTokenizer, b: [u8], s: u64, e: u64, mut out: Vec<i64>) {
+    let n = e - s
+    if n == 0 { return }
+    // Fast path: whole piece is a single vocab entry
+    let whole = ht_lookup(tok, b, s, e)
+    if whole >= 0 {
+        out.push((TEKKEN_SPECIAL_OFFSET + whole).to_i64())
+        return
+    }
+    if n == 1 {
+        let r = ht_lookup(tok, b, s, e)
+        if r >= 0 { out.push((TEKKEN_SPECIAL_OFFSET + r).to_i64()) }
+        return
+    }
+
+    // Parts represented as boundary offsets: parts[i] .. parts[i+1]
+    let parts: Vec<u64> = []
+    let i: u64 = 0
+    while i <= n {
+        parts.push(s + i)
+        i += 1
+    }
+
+    while parts.len() > 2 {
+        let best_rank: i32 = 2147483647
+        let best_idx: i64 = -1
+        let lim = parts.len() - 2
+        let k: u64 = 0
+        while k < lim {
+            let r = ht_lookup(tok, b, parts[k], parts[k + 2])
+            if r >= 0 && r < best_rank {
+                best_rank = r
+                best_idx = k.to_i64()
+            }
+            k += 1
+        }
+        if best_idx < 0 { break }
+        // Remove parts[best_idx + 1]
+        let rm = (best_idx + 1).to_u64()
+        let next_parts: Vec<u64> = []
+        let j: u64 = 0
+        while j < parts.len() {
+            if j != rm { next_parts.push(parts[j]) }
+            j += 1
+        }
+        parts = move next_parts
+    }
+
+    let m = parts.len() - 1
+    let j: u64 = 0
+    while j < m {
+        let r = ht_lookup(tok, b, parts[j], parts[j + 1])
+        if r >= 0 {
+            out.push((TEKKEN_SPECIAL_OFFSET + r).to_i64())
+        }
+        j += 1
+    }
+}
+
+priv fn is_ascii_upper(c: u8) -> bool { c >= 65 && c <= 90 }
+priv fn is_ascii_lower(c: u8) -> bool { (c >= 97 && c <= 122) || c >= 128 }
+priv fn is_ascii_letter(c: u8) -> bool { is_ascii_upper(c) || is_ascii_lower(c) }
+priv fn is_ascii_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn is_ascii_ws(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+priv fn is_nl(c: u8) -> bool { c == 10 || c == 13 }
+
+// Tekken v15 pre-tokenizer matching official tekken.json pattern:
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}]*[\p{Ll}]+ | [^\r\n\p{L}\p{N}]?[\p{Lu}]+[\p{Ll}]*
+//   | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
+//   |  ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+pub fn encode_plain_text(tok: TekkenTokenizer, text: str, mut out: Vec<i64>) {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let p: u64 = 0
+    while p < n {
+        let start = p
+        let c = b[p]
+        if is_ascii_letter(c) {
+            while p < n && is_ascii_upper(b[p]) { p += 1 }
+            while p < n && is_ascii_lower(b[p]) { p += 1 }
+        } else if !is_nl(c) && !is_ascii_digit(c) && p + 1 < n && is_ascii_letter(b[p + 1]) {
+            // Optional single leading non-letter/non-digit/non-newline attached to word (e.g. " word", "'t", "(foo", ".py")
+            p += 1
+            while p < n && is_ascii_upper(b[p]) { p += 1 }
+            while p < n && is_ascii_lower(b[p]) { p += 1 }
+        } else if is_ascii_digit(c) {
+            // Right-aligned 3-digit groups: e.g. 2026 -> "2", "026"; 422 -> "422"
+            let d_end = p
+            while d_end < n && is_ascii_digit(b[d_end]) { d_end += 1 }
+            let rem = d_end - p
+            let take = rem % 3
+            if take == 0 { take = 3 }
+            p += take
+        } else if (c == 32 && p + 1 < n && !is_ascii_ws(b[p + 1]) && !is_ascii_letter(b[p + 1]) && !is_ascii_digit(b[p + 1]))
+                  || (!is_ascii_ws(c) && !is_ascii_letter(c) && !is_ascii_digit(c)) {
+            if c == 32 { p += 1 }
+            while p < n && !is_ascii_ws(b[p]) && !is_ascii_letter(b[p]) && !is_ascii_digit(b[p]) { p += 1 }
+            while p < n && (is_nl(b[p]) || b[p] == 47) { p += 1 }
+        } else {
+            // Whitespace / newline run
+            let ws_end = p
+            let last_nl: i64 = -1
+            while ws_end < n && is_ascii_ws(b[ws_end]) {
+                if is_nl(b[ws_end]) { last_nl = ws_end.to_i64() }
+                ws_end += 1
+            }
+            if last_nl >= 0 {
+                p = (last_nl + 1).to_u64()
+            } else if ws_end - p > 1 && ws_end < n {
+                // \s+(?!\S): leave the final space for the next word/punct token
+                p = ws_end - 1
+            } else {
+                p = ws_end
+            }
+        }
+        encode_piece_bpe(tok, b, start, p, mut out)
+    }
+}
+
+// Format Mistral v15 chat prompt into exact Tekken token IDs:
+// <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][INST]user[/INST]assistant</s>[INST]user2[/INST]
+pub fn encode_chat_messages(tok: TekkenTokenizer, msgs: Vec<ChatMsg>) -> Vec<i64> {
+    let out: Vec<i64> = [BOS_TOKEN]
+    for msg in msgs {
+        if msg.role == "system" {
+            out.push(SYS_START)
+            encode_plain_text(tok, msg.content, mut out)
+            out.push(SYS_END)
+        } else if msg.role == "user" {
+            out.push(INST_START)
+            encode_plain_text(tok, msg.content, mut out)
+            out.push(INST_END)
+        } else if msg.role == "assistant" {
+            encode_plain_text(tok, msg.content, mut out)
+            out.push(EOS_TOKEN)
+        }
+    }
+    out
+}
+
+pub fn decode_token_bytes(tok: TekkenTokenizer, id: i32, include_special: bool) -> Vec<u8> {
+    if id < 0 { return [] }
+    if id < TEKKEN_SPECIAL_OFFSET {
+        if !include_special { return [] }
+        let s = tok.id_to_special[id.to_u64()]
+        let sb = std.bytes.of_str(s)
+        let out: Vec<u8> = []
+        for i in 0..sb.len() { out.push(sb[i]) }
+        return out
+    }
+    let idx = (id - TEKKEN_SPECIAL_OFFSET).to_u64()
+    if idx >= tok.vocab_bytes.len() { return [] }
+    let src = tok.vocab_bytes[idx]
+    let out: Vec<u8> = []
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn decode_tokens_str(tok: TekkenTokenizer, ids: Vec<i32>, include_special: bool) -> str {
+    let buf: Vec<u8> = []
+    for id in ids {
+        let piece = decode_token_bytes(tok, id, include_special)
+        for b in piece { buf.push(b) }
+    }
+    std.text.from_utf8_slice(buf[0..buf.len()]) catch { _ => "" }
+}

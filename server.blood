@@ -1,0 +1,497 @@
+namespace bloodchonk
+
+// Native Blood 0.0.28 4-Spark Distributed OpenAI HTTP/1.1 + SSE Streaming Server (`bloodchonk serve`).
+// Rank 0 (willow) serves HTTP on host:port, tokenizes via native tekken.blood, broadcasts each
+// request's prompt tokens & settings to Ranks 1..3 over RoCEv2 (BlFabric.bcast_i32), runs lockstep
+// TP4 generation (plain M=1 or built-in MTP-3 speculative decoding!), splits [THINK]/[/THINK] into
+// delta.reasoning_content vs delta.content, and streams SSE chunks live with zero Python!
+
+priv const CMD_STOP: i32 = 0
+priv const CMD_RUN: i32 = 1
+
+priv struct HttpReq {
+    pub method: str
+    pub path: str
+    pub body: std.bytes.Bytes
+}
+
+priv struct ChatReq {
+    pub model: str
+    pub msgs: Vec<ChatMsg>
+    pub max_tokens: i32
+    pub stream: bool
+}
+
+priv fn ascii_lo(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn slice_eq_ci(bs: [u8], from: u64, to: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if to < from || (to - from) != nlen { return false }
+    let i: u64 = 0
+    while i < nlen {
+        if ascii_lo(bs[from + i]) != needle_lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_crlf2(bs: [u8]) -> i64 {
+    let n = bs.len()
+    if n < 4 { return -1 }
+    let i: u64 = 0
+    while i + 3 < n {
+        if bs[i] == 13 && bs[i + 1] == 10 && bs[i + 2] == 13 && bs[i + 3] == 10 {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn send_str(fd: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.sys.Net.send(fd, b.view_of()) catch { _ => return false }
+    true
+}
+
+priv fn send_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let hdr = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n"
+    let _ = send_str(fd, hdr)
+    let _ = send_str(fd, body)
+}
+
+priv fn read_http_req(fd: std.os.Fd) -> Option<HttpReq> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let hdr_end: i64 = -1
+    while hdr_end < 0 {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch { _ => return .None }
+        if n == 0 { return .None }
+        hdr_end = find_crlf2(buf.view_of())
+        if buf.len() > 65536 { return .None }
+    }
+    let body_start = (hdr_end + 4).to_u64()
+    let view = buf.view_of()
+
+    let sp1: u64 = 0
+    while sp1 < body_start && view[sp1] != 32 { sp1 += 1 }
+    let sp2 = sp1 + 1
+    while sp2 < body_start && view[sp2] != 32 { sp2 += 1 }
+    let method = std.text.from_utf8_slice(view[0..sp1]) catch { _ => return .None }
+    let path   = std.text.from_utf8_slice(view[(sp1 + 1)..sp2]) catch { _ => return .None }
+
+    let content_len: u64 = 0
+    let cur: u64 = sp2
+    while cur < hdr_end.to_u64() && view[cur] != 10 { cur += 1 }
+    if cur < hdr_end.to_u64() { cur += 1 }
+    while cur < hdr_end.to_u64() {
+        let lend = cur
+        while lend < hdr_end.to_u64() && view[lend] != 10 { lend += 1 }
+        let line_end = if lend > cur && view[lend - 1] == 13 { lend - 1 } else { lend }
+        let colon = cur
+        while colon < line_end && view[colon] != 58 { colon += 1 }
+        if colon < line_end && slice_eq_ci(view, cur, colon, "content-length") {
+            let vs = colon + 1
+            while vs < line_end && view[vs] == 32 { vs += 1 }
+            let cl_str = std.text.from_utf8_slice(view[vs..line_end]) catch { _ => "0" }
+            content_len = std.num.parse_u64(cl_str.trim()) catch { _ => 0 }
+        }
+        cur = if lend < hdr_end.to_u64() { lend + 1 } else { lend }
+    }
+
+    if content_len > 4194304 { return .None }
+    let want = body_start + content_len
+    while buf.len() < want {
+        let rem = want - buf.len()
+        let chunk = if rem > 65536 { 65536 } else { rem }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk) catch { _ => return .None }
+        if n == 0 { break }
+    }
+    let body = std.bytes.Bytes.with_capacity(content_len)
+    if content_len > 0 && buf.len() >= body_start {
+        let avail = buf.len() - body_start
+        let take = if avail < content_len { avail } else { content_len }
+        body.push_bytes(buf.view_range(body_start, body_start + take))
+    }
+    .Some(HttpReq { method: method, path: path, body: body })
+}
+
+priv fn parse_chat_body(body: std.bytes.Bytes, max_ctx: i32) -> Option<ChatReq> {
+    let cur = std.json.Cursor.new(body.view_of())
+    let model = cur.str_or("model", "nemochonk-flash-422b") catch { _ => "nemochonk-flash-422b" }
+    let stream = cur.bool_or("stream", false) catch { _ => false }
+    let mt = cur.i64_or("max_tokens", 512) catch { _ => 512 }
+    let mct = cur.i64_or("max_completion_tokens", mt) catch { _ => mt }
+    let max_t = mct.to_i32()
+    if max_t <= 0 || max_t > max_ctx { max_t = 512 }
+
+    let msgs: Vec<ChatMsg> = []
+    let mc_opt = cur.opt_field("messages") catch { _ => .None }
+    match mc_opt {
+        .Some(mc) => {
+            let ac = mc
+            loop {
+                let el = ac.next_elem() catch { _ => break }
+                match el {
+                    .None => break
+                    .Some(item) => {
+                        let role = item.str_or("role", "user") catch { _ => "user" }
+                        let content = item.str_or("content", "") catch { _ => "" }
+                        if content.is_empty() {
+                            // Support OpenAI content-part arrays: [{"type":"text","text":"..."}]
+                            let cf_opt = item.opt_field("content") catch { _ => .None }
+                            match cf_opt {
+                                .Some(cf) => {
+                                    let pc = cf
+                                    loop {
+                                        let pel = pc.next_elem() catch { _ => break }
+                                        match pel {
+                                            .None => break
+                                            .Some(part) => {
+                                                let t = part.str_or("text", "") catch { _ => "" }
+                                                if !t.is_empty() { content.push(t) }
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        msgs.push(ChatMsg { role: role, content: content })
+                    }
+                }
+            }
+        }
+        .None => {
+            let pr = cur.str_or("prompt", "") catch { _ => "" }
+            if !pr.is_empty() {
+                msgs.push(ChatMsg { role: "user", content: pr })
+            }
+        }
+    }
+    if msgs.len() == 0 { return .None }
+    .Some(ChatReq { model: model, msgs: msgs, max_tokens: max_t, stream: stream })
+}
+
+priv fn make_sse(req_id: str, model: str, delta_json: str, finish: str) -> str {
+    let jid = std.json.encode(req_id)
+    let jmod = std.json.encode(model)
+    "data: {\"id\":$jid,\"object\":\"chat.completion.chunk\",\"created\":1798700000,\"model\":$jmod,\"choices\":[{\"index\":0,\"delta\":$delta_json,\"finish_reason\":$finish}]}\n\n"
+}
+
+// Shared lockstep prefill across all 4 Sparks (zero socket dependency!).
+priv fn lockstep_prefill(
+    w: ModelWeights, st: KvState, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>,
+    prompt: Vec<i64>, use_mtp: bool, d_h_anchor: u64
+) -> i32 needs { BlCuda, BlFabric } {
+    reset_kv_state(st)
+    let n = prompt.len().to_i32()
+    let pos: i32 = 0
+    let seed_tok: i32 = 0
+    let h_row_bytes = H.to_u64() * 2
+    let prev_last_h = BlCuda.alloc(h_row_bytes)
+
+    while pos < n {
+        let rem = n - pos
+        let clen: i32 = if rem > 64 { 64 } else { rem }
+        let chunk: Vec<i64> = []
+        for i in 0..clen.to_u64() { chunk.push(prompt[(pos + i.to_i32()).to_u64()]) }
+        let is_last = (pos + clen >= n)
+        let out = forward_step_greedy(w, st, b_pf, plan, chunk, pos, false, false)
+
+        if use_mtp && w.mtp.loaded {
+            if pos == 0 {
+                if clen > 1 {
+                    let mtp_toks: Vec<i64> = []
+                    for i in 1..clen.to_u64() { mtp_toks.push(chunk[i]) }
+                    let _ = mtp_step_greedy(w, st, b_pf, mtp_toks, b_pf.final_h, 0, false)
+                }
+            } else {
+                let _ = mtp_step_greedy(w, st, b1, [chunk[0]], prev_last_h, pos - 1, false)
+                if clen > 1 {
+                    let mtp_toks: Vec<i64> = []
+                    for i in 1..clen.to_u64() { mtp_toks.push(chunk[i]) }
+                    let _ = mtp_step_greedy(w, st, b_pf, mtp_toks, b_pf.final_h, pos, false)
+                }
+            }
+            let _ = BlCuda.copy_d2d(prev_last_h, b_pf.final_h + (clen - 1).to_u64() * h_row_bytes, h_row_bytes)
+        }
+        if is_last {
+            seed_tok = out[0]
+            let _ = BlCuda.copy_d2d(d_h_anchor, b_pf.final_h + (clen - 1).to_u64() * h_row_bytes, h_row_bytes)
+        }
+        pos += clen
+    }
+    let _ = BlCuda.free(prev_last_h)
+    seed_tok
+}
+
+// One lockstep decode round across all 4 Sparks (either MTP-3 verify [1..4 toks] or plain M=1 [1 tok]).
+priv fn lockstep_decode_round(
+    w: ModelWeights, st: KvState, b1: WorkBufs, b4: WorkBufs, plan: Vec<BlockSpec>,
+    use_mtp: bool, rem_toks: i32, d_h_anchor: u64, d_mtp_in: u64,
+    mut pos: i32, mut cur_tok: i32
+) -> Vec<i32> needs { BlCuda, BlFabric } {
+    let h_row_bytes = H.to_u64() * 2
+    if use_mtp && w.mtp.loaded && rem_toks >= 2 {
+        let d1 = mtp_step_greedy(w, st, b1, [cur_tok.to_i64()], d_h_anchor, pos - 1, true)[0]
+        let _ = BlCuda.copy_d2d(d_mtp_in, b1.mtp_h, h_row_bytes)
+        let d2 = mtp_step_greedy(w, st, b1, [d1.to_i64()], d_mtp_in, pos, true)[0]
+        let _ = BlCuda.copy_d2d(d_mtp_in, b1.mtp_h, h_row_bytes)
+        let d3 = mtp_step_greedy(w, st, b1, [d2.to_i64()], d_mtp_in, pos + 1, true)[0]
+
+        let ver = forward_step_greedy(w, st, b4, plan, [cur_tok.to_i64(), d1.to_i64(), d2.to_i64(), d3.to_i64()], pos, true, true)
+        let k_acc: i32 = 0
+        if ver[0] == d1 {
+            k_acc = 1
+            if ver[1] == d2 {
+                k_acc = 2
+                if ver[2] == d3 { k_acc = 3 }
+            }
+        }
+        if k_acc < 3 { rollback_gdp_to_slot(st, k_acc) }
+
+        if k_acc >= 1 {
+            let stoks: Vec<i64> = []
+            if k_acc >= 1 { stoks.push(d1.to_i64()) }
+            if k_acc >= 2 { stoks.push(d2.to_i64()) }
+            if k_acc >= 3 { stoks.push(d3.to_i64()) }
+            let _ = mtp_step_greedy(w, st, b4, stoks, b4.final_h, pos, false)
+        }
+        let _ = BlCuda.copy_d2d(d_h_anchor, b4.final_h + k_acc.to_u64() * h_row_bytes, h_row_bytes)
+
+        let emit: Vec<i32> = []
+        if k_acc >= 1 { emit.push(d1) }
+        if k_acc >= 2 { emit.push(d2) }
+        if k_acc >= 3 { emit.push(d3) }
+        let bonus = ver[k_acc.to_u64()]
+        emit.push(bonus)
+        pos += k_acc + 1
+        cur_tok = bonus
+        return emit
+    } else {
+        let out = forward_step_greedy(w, st, b1, plan, [cur_tok.to_i64()], pos, true, false)
+        pos += 1
+        cur_tok = out[0]
+        return [cur_tok]
+    }
+}
+
+priv fn emit_tok_rank0(
+    tok: TekkenTokenizer, tid: i32, stream_sse: bool, client: std.os.Fd, req_id: str, model_name: str,
+    mut in_think: bool, mut pending_utf8: Vec<u8>, mut out_reas: str, mut out_cont: str
+) needs { std.sys.Net } {
+    if tid == 34 { in_think = true; pending_utf8 = []; return }
+    if tid == 35 { in_think = false; pending_utf8 = []; return }
+    if tid == EOS_TOKEN.to_i32() { return }
+    let piece = decode_token_bytes(tok, tid, false)
+    if piece.len() == 0 { return }
+    for b in piece { pending_utf8.push(b) }
+    let s = std.text.from_utf8_slice(pending_utf8[0..pending_utf8.len()]) catch { _ => return }
+    pending_utf8 = []
+    if s.is_empty() { return }
+    if in_think {
+        out_reas.push(s)
+        if stream_sse {
+            let jr = std.json.encode(s)
+            let _ = send_str(client, make_sse(req_id, model_name, "{\"reasoning_content\":$jr}", "null"))
+        }
+    } else {
+        out_cont.push(s)
+        if stream_sse {
+            let jc = std.json.encode(s)
+            let _ = send_str(client, make_sse(req_id, model_name, "{\"content\":$jc}", "null"))
+        }
+    }
+}
+
+pub fn cmd_serve(
+    pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, fabric_port: i32,
+    http_host: str, http_port: u16, dense_fp8: bool, use_mtp: bool, max_ctx: i32
+) -> u8
+    needs { std.sys.Stdio, std.sys.Net, BlCuda, BlFabric }
+    fails { std.sys.IoError, LoadError }
+{
+    if BlCuda.init(0) != 0 { fail LoadError { msg: "bc_init failed" } }
+    let frc: i32 = -1
+    provide { std.mem.Arena } {
+        let cip = std.ffi.CStr.from_str(master_ip) catch { _ => fail LoadError { msg: "bad ip" } }
+        frc = BlFabric.init(rank, world, cip, fabric_port)
+    }
+    if frc != 0 { fail LoadError { msg: "bc_fabric_init failed" } }
+
+    let t0 = BlCuda.timer_ns()
+    let w = load_rank_weights(pack_dir, rank, world, dense_fp8, use_mtp)?
+    let tok = if rank == 0 {
+        load_tekken(tekken_path)?
+    } else {
+        TekkenTokenizer {
+            num_special: 0, vocab_bytes: [], special_strs: [], special_ids: [], id_to_special: [], ht_rank: [],
+        }
+    }
+    let _ = BlFabric.barrier()
+    let t1 = BlCuda.timer_ns()
+    let load_s = (t1 - t0).to_f64() / 1000000000.0
+
+    let plan = build_block_plan()
+    let st = create_kv_state(max_ctx, world, use_mtp)
+    let b_pf = create_work_bufs(64, max_ctx, world)
+    let b4 = create_work_bufs(4, max_ctx, world)
+    let b1 = create_work_bufs(1, max_ctx, world)
+    let d_h_anchor = BlCuda.alloc(H.to_u64() * 2)
+    let d_mtp_in   = BlCuda.alloc(H.to_u64() * 2)
+
+    if rank == 0 {
+        let vgib = w.total_vram_bytes.to_f64() / (1024.0 * 1024.0 * 1024.0)
+        std.sys.Stdio.write_out("BloodChonk 422B READY (tp=$world fp8=$dense_fp8 mtp3=$use_mtp ctx=$max_ctx ${vgib}GiB/Spark in ${load_s}s)\n")?
+        std.sys.Stdio.write_out("Listening on http://$http_host:$http_port/v1/chat/completions\n")?
+
+        let addr = std.sys.SocketAddr.parse_ip(http_host, http_port) catch {
+            _ => fail LoadError { msg: "invalid bind address $http_host:$http_port" }
+        }
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
+        let listener = std.sys.Net.listen(addr, opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let req_seq: u64 = 0
+        loop {
+            let client = std.sys.Net.accept(listener) catch { _ => continue }
+            let hreq_opt = read_http_req(client)
+            match hreq_opt {
+                .None => { std.sys.Net.close_quiet(move client); continue }
+                .Some(hreq) => {
+                    if hreq.method == "OPTIONS" {
+                        send_json(client, "200 OK", "{}")
+                        std.sys.Net.close_quiet(move client); continue
+                    }
+                    if hreq.method == "GET" && hreq.path == "/health" {
+                        send_json(client, "200 OK", "{\"status\":\"ok\",\"engine\":\"bloodchonk\",\"model\":\"nemochonk-flash-422b\"}")
+                        std.sys.Net.close_quiet(move client); continue
+                    }
+                    if hreq.method == "GET" && hreq.path == "/v1/models" {
+                        send_json(client, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-flash-422b\",\"object\":\"model\",\"owned_by\":\"bloodchonk\"}]}")
+                        std.sys.Net.close_quiet(move client); continue
+                    }
+                    if hreq.method == "POST" && (hreq.path == "/v1/chat/completions" || hreq.path == "/v1/completions") {
+                        let creq_opt = parse_chat_body(hreq.body, max_ctx)
+                        match creq_opt {
+                            .None => {
+                                send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"invalid chat request\"}}")
+                                std.sys.Net.close_quiet(move client); continue
+                            }
+                            .Some(creq) => {
+                                req_seq += 1
+                                let req_id = "bc-$req_seq"
+                                let prompt = encode_chat_messages(tok, creq.msgs)
+                                let plen = prompt.len().to_i32()
+                                let avail = max_ctx - plen - 8
+                                let max_gen = if creq.max_tokens < avail { creq.max_tokens } else { avail }
+                                if max_gen < 1 { max_gen = 1 }
+
+                                let hdr: Vec<i32> = [CMD_RUN, plen, max_gen, if use_mtp { 1 } else { 0 }]
+                                let _ = BlFabric.bcast_i32(mut hdr, 4, 0)
+                                let p32: Vec<i32> = []
+                                for t in prompt { p32.push(t.to_i32()) }
+                                let _ = BlFabric.bcast_i32(mut p32, plen.to_i64(), 0)
+
+                                if creq.stream {
+                                    let shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                                    let _ = send_str(client, shdr)
+                                    let _ = send_str(client, make_sse(req_id, creq.model, "{\"role\":\"assistant\"}", "null"))
+                                }
+
+                                let tr0 = BlCuda.timer_ns()
+                                let seed = lockstep_prefill(w, st, b1, b_pf, plan, prompt, use_mtp, d_h_anchor)
+                                let all_cont = ""
+                                let all_reas = ""
+                                let in_think = false
+                                let pending_utf8: Vec<u8> = []
+                                let gen_cnt: i32 = 1
+                                let rounds: i32 = 0
+                                let pos = plen
+                                let cur_tok = seed
+                                let hit_eos = (seed == EOS_TOKEN.to_i32())
+                                emit_tok_rank0(tok, seed, creq.stream, client, req_id, creq.model, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
+
+                                while gen_cnt < max_gen && !hit_eos {
+                                    rounds += 1
+                                    let batch = lockstep_decode_round(w, st, b1, b4, plan, use_mtp, max_gen - gen_cnt, d_h_anchor, d_mtp_in, mut pos, mut cur_tok)
+                                    for tid in batch {
+                                        if gen_cnt >= max_gen { break }
+                                        gen_cnt += 1
+                                        if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
+                                        emit_tok_rank0(tok, tid, creq.stream, client, req_id, creq.model, mut in_think, mut pending_utf8, mut all_reas, mut all_cont)
+                                    }
+                                }
+
+                                let tr1 = BlCuda.timer_ns()
+                                let tot_ms = (tr1 - tr0).to_f64() / 1000000.0
+                                let tps = if tot_ms > 0.1 { (gen_cnt.to_f64() * 1000.0) / tot_ms } else { 0.0 }
+                                let mean_acc = if rounds > 0 { gen_cnt.to_f64() / rounds.to_f64() } else { 1.0 }
+
+                                if creq.stream {
+                                    let _ = send_str(client, make_sse(req_id, creq.model, "{}", "\"stop\""))
+                                    let _ = send_str(client, "data: [DONE]\n\n")
+                                } else {
+                                    let jid = std.json.encode(req_id)
+                                    let jmod = std.json.encode(creq.model)
+                                    let jc = std.json.encode(all_cont)
+                                    let msg_j = if !all_reas.is_empty() {
+                                        let jr = std.json.encode(all_reas)
+                                        "{\"role\":\"assistant\",\"content\":$jc,\"reasoning_content\":$jr}"
+                                    } else {
+                                        "{\"role\":\"assistant\",\"content\":$jc}"
+                                    }
+                                    let resp = "{\"id\":$jid,\"object\":\"chat.completion\",\"created\":1798700000,\"model\":$jmod,\"choices\":[{\"index\":0,\"message\":$msg_j,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$plen,\"completion_tokens\":$gen_cnt,\"total_tokens\":${plen + gen_cnt}}}"
+                                    send_json(client, "200 OK", resp)
+                                }
+                                let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
+                                std.sys.Net.close_quiet(move client)
+                                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen gen=$gen_cnt rounds=$rounds acc=${mean_acc} total=${tot_ms}ms (${tps} tok/s)\n")?
+                            }
+                        }
+                    } else {
+                        send_json(client, "404 Not Found", "{\"error\":{\"message\":\"not found\"}}")
+                        std.sys.Net.close_quiet(move client)
+                    }
+                }
+            }
+        }
+    } else {
+        // Worker ranks 1..3: lockstep RoCE loop — zero sockets, zero tokenizer!
+        loop {
+            let hdr: Vec<i32> = Vec.filled(4, 0)
+            if BlFabric.bcast_i32(mut hdr, 4, 0) != 0 { break }
+            if hdr[0] == CMD_STOP { break }
+            let plen = hdr[1]
+            let max_gen = hdr[2]
+            let do_mtp = (hdr[3] != 0)
+            let p32: Vec<i32> = Vec.filled(plen.to_u64(), 0)
+            if BlFabric.bcast_i32(mut p32, plen.to_i64(), 0) != 0 { break }
+            let prompt: Vec<i64> = []
+            for t in p32 { prompt.push(t.to_i64()) }
+
+            let seed = lockstep_prefill(w, st, b1, b_pf, plan, prompt, do_mtp, d_h_anchor)
+            let gen_cnt: i32 = 1
+            let pos = plen
+            let cur_tok = seed
+            let hit_eos = (seed == EOS_TOKEN.to_i32())
+            while gen_cnt < max_gen && !hit_eos {
+                let batch = lockstep_decode_round(w, st, b1, b4, plan, do_mtp, max_gen - gen_cnt, d_h_anchor, d_mtp_in, mut pos, mut cur_tok)
+                for tid in batch {
+                    if gen_cnt >= max_gen { break }
+                    gen_cnt += 1
+                    if tid == EOS_TOKEN.to_i32() { hit_eos = true; break }
+                }
+            }
+        }
+    }
+
+    let _ = BlCuda.free(d_h_anchor)
+    let _ = BlCuda.free(d_mtp_in)
+    free_work_bufs(b1); free_work_bufs(b4); free_work_bufs(b_pf)
+    free_kv_state(st); free_weights(w)
+    let _ = BlFabric.close()
+    0
+}

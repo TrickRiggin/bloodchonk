@@ -1,0 +1,401 @@
+namespace bloodchonk
+
+// BloodChonk CLI — Native Blood 0.0.28 + GB10 sm_121a CUDA + 4-Spark RoCEv2 RDMA engine
+// for mistralai/NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash).
+
+priv fn parse_i64_list(s: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let parts = s.trim().split(",")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            let v = std.num.parse_i64(t) catch { _ => 0 }
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn init_fabric(rank: i32, world: i32, master_ip: str, port: i32) -> i32
+    needs { BlFabric }
+{
+    let rc: i32 = -1
+    provide { std.mem.Arena } {
+        let cip = std.ffi.CStr.from_str(master_ip) catch { _ => return -1 }
+        rc = BlFabric.init(rank, world, cip, port)
+    }
+    rc
+}
+
+priv fn cmd_fabric_test(rank: i32, world: i32, master_ip: str, port: i32) -> u8
+    needs { std.sys.Stdio, BlFabric }
+    fails { std.sys.IoError }
+{
+    if init_fabric(rank, world, master_ip, port) != 0 {
+        std.sys.Stdio.write_out("FABRIC_INIT_FAILED rank=$rank\n")?
+        return 1
+    }
+
+    let bcast: Vec<i32> = Vec.filled(4, 0)
+    if rank == 0 {
+        bcast[0] = 422; bcast[1] = 24; bcast[2] = 5632; bcast[3] = 262144
+    }
+    let brc = BlFabric.bcast_i32(mut bcast, 4, 0)
+    if brc != 0 || bcast[0] != 422 || bcast[1] != 24 || bcast[2] != 5632 || bcast[3] != 262144 {
+        std.sys.Stdio.write_out("BCAST4_FAIL rank=$rank got=${bcast[0]},${bcast[1]},${bcast[2]},${bcast[3]}\n")?
+        let _ = BlFabric.close()
+        return 2
+    }
+    let one: Vec<i32> = [0]
+    if rank == 0 { one[0] = 28 }
+    let brc1 = BlFabric.bcast_i32(mut one, 1, 0)
+    std.sys.Stdio.write_out("BCAST1 rank=$rank rc=$brc1 val=${one[0]}\n")?
+    if brc1 != 0 || one[0] != 28 {
+        let _ = BlFabric.close()
+        return 2
+    }
+
+    let sizes: Vec<i64> = [1536, 5632, 22528, 360448]
+    for s in sizes {
+        let avg_us: f64 = 0.0
+        let max_err: f64 = 999.0
+        let trc = BlFabric.bench_bf16(s, 20, 200, mut avg_us, mut max_err)
+        if trc != 0 || max_err != 0.0 {
+            std.sys.Stdio.write_out("ALLREDUCE_FAIL rank=$rank n=$s rc=$trc max_err=$max_err\n")?
+            let _ = BlFabric.close()
+            return 3
+        }
+        if rank == 0 {
+            std.sys.Stdio.write_out("4SPARK_AR n=$s bytes=${s * 2} max_err=$max_err avg_us=$avg_us\n")?
+        }
+    }
+
+    let _ = BlFabric.barrier()
+    let _ = BlFabric.close()
+    if rank == 0 {
+        std.sys.Stdio.write_out("BLOODCHONK_FABRIC_4SPARK_PASS\n")?
+    }
+    0
+}
+
+priv fn prefill_prompt(
+    w: ModelWeights, st: KvState, b_pf: WorkBufs, b1: WorkBufs, plan: Vec<BlockSpec>,
+    prompt: Vec<i64>, prime_mtp: bool, d_h_anchor: u64
+) -> i32 needs { BlCuda, BlFabric } {
+    let n = prompt.len().to_i32()
+    let pos: i32 = 0
+    let last_tok: i32 = 0
+    let h_row_bytes = H.to_u64() * 2
+    let prev_last_h = BlCuda.alloc(h_row_bytes)
+    while pos < n {
+        let rem = n - pos
+        let clen: i32 = if rem > 64 { 64 } else { rem }
+        let chunk: Vec<i64> = []
+        for i in 0..clen.to_u64() { chunk.push(prompt[(pos + i.to_i32()).to_u64()]) }
+        let is_last = (pos + clen >= n)
+        let out = forward_step_greedy(w, st, b_pf, plan, chunk, pos, false, false)
+        if prime_mtp && w.mtp.loaded {
+            if pos == 0 {
+                if clen > 1 {
+                    let mtp_toks: Vec<i64> = []
+                    for i in 1..clen.to_u64() { mtp_toks.push(chunk[i]) }
+                    let _ = mtp_step_greedy(w, st, b_pf, mtp_toks, b_pf.final_h, 0, false)
+                }
+            } else {
+                let _ = mtp_step_greedy(w, st, b1, [chunk[0]], prev_last_h, pos - 1, false)
+                if clen > 1 {
+                    let mtp_toks: Vec<i64> = []
+                    for i in 1..clen.to_u64() { mtp_toks.push(chunk[i]) }
+                    let _ = mtp_step_greedy(w, st, b_pf, mtp_toks, b_pf.final_h, pos, false)
+                }
+            }
+            let _ = BlCuda.copy_d2d(prev_last_h, b_pf.final_h + (clen - 1).to_u64() * h_row_bytes, h_row_bytes)
+        }
+        if is_last {
+            last_tok = out[0]
+            if d_h_anchor != 0 {
+                let _ = BlCuda.copy_d2d(d_h_anchor, b_pf.final_h + (clen - 1).to_u64() * h_row_bytes, h_row_bytes)
+            }
+        }
+        pos += clen
+    }
+    let _ = BlCuda.free(prev_last_h)
+    last_tok
+}
+
+// Benchmark BOTH plain M=1 greedy AND built-in MTP-3 speculative decoding back-to-back,
+// proving bit-exact greedy token parity between plain M=1 and MTP-3!
+priv fn cmd_bench(
+    pack_dir: str, tekken_path: str, rank: i32, world: i32, master_ip: str, port: i32,
+    prompt_text: str, max_new: i32, dense_fp8: bool, run_mtp: bool, max_ctx: i32
+) -> u8
+    needs { std.sys.Stdio, BlCuda, BlFabric }
+    fails { std.sys.IoError, LoadError }
+{
+    if BlCuda.init(0) != 0 { fail LoadError { msg: "bc_init failed" } }
+    if init_fabric(rank, world, master_ip, port) != 0 { fail LoadError { msg: "bc_fabric_init failed" } }
+
+    let t0 = BlCuda.timer_ns()
+    let w = load_rank_weights(pack_dir, rank, world, dense_fp8, run_mtp)?
+    let tok = if rank == 0 {
+        load_tekken(tekken_path)?
+    } else {
+        TekkenTokenizer {
+            num_special: 0, vocab_bytes: [], special_strs: [], special_ids: [], id_to_special: [], ht_rank: [],
+        }
+    }
+    let _ = BlFabric.barrier()
+    let t1 = BlCuda.timer_ns()
+    let load_s = (t1 - t0).to_f64() / 1000000000.0
+    let vgib = w.total_vram_bytes.to_f64() / (1024.0 * 1024.0 * 1024.0)
+    if rank == 0 {
+        std.sys.Stdio.write_out("LOADED 422B (tp=$world fp8=$dense_fp8 mtp3=$run_mtp ${vgib}GiB/Spark) in ${load_s}s\n")?
+    }
+
+    // Encode prompt on rank 0, broadcast exact prompt IDs to ranks 1..3
+    let plen_v: Vec<i32> = [0]
+    let prompt: Vec<i64> = []
+    if rank == 0 {
+        prompt = encode_chat_messages(tok, [ChatMsg { role: "user", content: prompt_text.clone() }])
+        plen_v[0] = prompt.len().to_i32()
+    }
+    let _ = BlFabric.bcast_i32(mut plen_v, 1, 0)
+    let plen = plen_v[0]
+    let p32: Vec<i32> = Vec.filled(plen.to_u64(), 0)
+    if rank == 0 {
+        for i in 0..plen.to_u64() { p32[i] = prompt[i].to_i32() }
+    }
+    let _ = BlFabric.bcast_i32(mut p32, plen.to_i64(), 0)
+    if rank != 0 {
+        for t in p32 { prompt.push(t.to_i64()) }
+    }
+
+    let plan = build_block_plan()
+    let st = create_kv_state(max_ctx, world, run_mtp)
+    let b_pf = create_work_bufs(64, max_ctx, world)
+    let b4 = create_work_bufs(4, max_ctx, world)
+    let b1 = create_work_bufs(1, max_ctx, world)
+    let h_row_bytes = H.to_u64() * 2
+    let d_h_anchor = BlCuda.alloc(h_row_bytes)
+    let d_mtp_in   = BlCuda.alloc(h_row_bytes)
+
+    // 1. Plain M=1 Greedy Baseline
+    reset_kv_state(st)
+    let _ = BlFabric.barrier()
+    let tp0 = BlCuda.timer_ns()
+    let seed1 = prefill_prompt(w, st, b_pf, b1, plan, prompt, false, 0)
+    let _ = BlCuda.sync()
+    let tp1 = BlCuda.timer_ns()
+    let pf_ms = (tp1 - tp0).to_f64() / 1000000.0
+    let pf_tps = (plen.to_f64() * 1000.0) / pf_ms
+
+    let base_gen: Vec<i32> = [seed1]
+    let cur1 = seed1
+    let pos1 = plen
+    let _ = BlFabric.prof_reset()
+    let td0 = BlCuda.timer_ns()
+    while base_gen.len().to_i32() < max_new && cur1 != EOS_TOKEN.to_i32() {
+        let out = forward_step_greedy(w, st, b1, plan, [cur1.to_i64()], pos1, true, false)
+        cur1 = out[0]
+        base_gen.push(cur1)
+        pos1 += 1
+    }
+    let _ = BlCuda.sync()
+    let td1 = BlCuda.timer_ns()
+    provide { std.mem.Arena } {
+        let cl = std.ffi.CStr.from_str("plain_m1") catch { _ => fail LoadError { msg: "cstr" } }
+        let _ = BlFabric.prof_dump(cl)
+    }
+    let dec1_ms = (td1 - td0).to_f64() / 1000000.0
+    let dec1_cnt = base_gen.len().to_i32() - 1
+    let dec1_tps = if dec1_cnt > 0 { (dec1_cnt.to_f64() * 1000.0) / dec1_ms } else { 0.0 }
+
+    if rank == 0 {
+        std.sys.Stdio.write_out("PLAIN_PREFILL: $plen toks in ${pf_ms} ms (${pf_tps} tok/s)\n")?
+        std.sys.Stdio.write_out("PLAIN_DECODE:  $dec1_cnt toks in ${dec1_ms} ms (${dec1_tps} tok/s)\n")?
+        let txt = decode_tokens_str(tok, base_gen, true)
+        std.sys.Stdio.write_out("=== PLAIN OUTPUT ===\n$txt\n====================\n")?
+    }
+
+    // 2. Built-in Sequential MTP-3 Speculative Decoding + Exact Greedy Parity Check!
+    if run_mtp && w.mtp.loaded {
+        reset_kv_state(st)
+        let _ = BlFabric.barrier()
+        let seed2 = prefill_prompt(w, st, b_pf, b1, plan, prompt, true, d_h_anchor)
+        let spec_gen: Vec<i32> = [seed2]
+        let cur2 = seed2
+        let pos2 = plen
+        let rounds: i32 = 0
+        let total_draft_acc: i32 = 0
+        let hit_eos = (seed2 == EOS_TOKEN.to_i32())
+
+        let _ = BlCuda.sync()
+        let _ = BlFabric.prof_reset()
+        let t_draft_ns: u64 = 0
+        let t_ver_ns: u64 = 0
+        let t_sync_ns: u64 = 0
+        let ts0 = BlCuda.timer_ns()
+        while spec_gen.len().to_i32() < max_new && !hit_eos {
+            rounds += 1
+            let td_a = BlCuda.timer_ns()
+            let d1 = mtp_step_greedy(w, st, b1, [cur2.to_i64()], d_h_anchor, pos2 - 1, true)[0]
+            let _ = BlCuda.copy_d2d(d_mtp_in, b1.mtp_h, h_row_bytes)
+            let d2 = mtp_step_greedy(w, st, b1, [d1.to_i64()], d_mtp_in, pos2, true)[0]
+            let _ = BlCuda.copy_d2d(d_mtp_in, b1.mtp_h, h_row_bytes)
+            let d3 = mtp_step_greedy(w, st, b1, [d2.to_i64()], d_mtp_in, pos2 + 1, true)[0]
+            let td_b = BlCuda.timer_ns()
+            t_draft_ns += (td_b - td_a)
+
+            let ver = forward_step_greedy(w, st, b4, plan, [cur2.to_i64(), d1.to_i64(), d2.to_i64(), d3.to_i64()], pos2, true, true)
+            let td_c = BlCuda.timer_ns()
+            t_ver_ns += (td_c - td_b)
+
+            let k_acc: i32 = 0
+            if ver[0] == d1 {
+                k_acc = 1
+                if ver[1] == d2 {
+                    k_acc = 2
+                    if ver[2] == d3 { k_acc = 3 }
+                }
+            }
+            if k_acc < 3 { rollback_gdp_to_slot(st, k_acc) }
+            total_draft_acc += k_acc
+
+            if k_acc >= 1 {
+                let stoks: Vec<i64> = []
+                if k_acc >= 1 { stoks.push(d1.to_i64()) }
+                if k_acc >= 2 { stoks.push(d2.to_i64()) }
+                if k_acc >= 3 { stoks.push(d3.to_i64()) }
+                let _ = mtp_step_greedy(w, st, b4, stoks, b4.final_h, pos2, false)
+            }
+            let _ = BlCuda.copy_d2d(d_h_anchor, b4.final_h + k_acc.to_u64() * h_row_bytes, h_row_bytes)
+            let td_d = BlCuda.timer_ns()
+            t_sync_ns += (td_d - td_c)
+
+            let emit: Vec<i32> = []
+            if k_acc >= 1 { emit.push(d1) }
+            if k_acc >= 2 { emit.push(d2) }
+            if k_acc >= 3 { emit.push(d3) }
+            let bonus = ver[k_acc.to_u64()]
+            emit.push(bonus)
+            for t in emit {
+                if spec_gen.len().to_i32() >= max_new { break }
+                spec_gen.push(t)
+                if t == EOS_TOKEN.to_i32() { hit_eos = true; break }
+            }
+            pos2 += k_acc + 1
+            cur2 = bonus
+        }
+        let _ = BlCuda.sync()
+        let ts1 = BlCuda.timer_ns()
+        let spec_ms = (ts1 - ts0).to_f64() / 1000000.0
+        let spec_cnt = spec_gen.len().to_i32() - 1
+        let spec_tps = if spec_cnt > 0 { (spec_cnt.to_f64() * 1000.0) / spec_ms } else { 0.0 }
+        let mean_tok_per_step = if rounds > 0 { spec_cnt.to_f64() / rounds.to_f64() } else { 1.0 }
+
+        if rank == 0 {
+            let matches: i32 = 0
+            let cmp_n = if base_gen.len() < spec_gen.len() { base_gen.len() } else { spec_gen.len() }
+            for i in 0..cmp_n {
+                if base_gen[i] == spec_gen[i] { matches += 1 }
+            }
+            let dr_ms = t_draft_ns.to_f64() / (1000000.0 * rounds.to_f64())
+            let vr_ms = t_ver_ns.to_f64()   / (1000000.0 * rounds.to_f64())
+            let sy_ms = t_sync_ns.to_f64()  / (1000000.0 * rounds.to_f64())
+            std.sys.Stdio.write_out("MTP3_DECODE:   $spec_cnt toks in ${spec_ms} ms (${spec_tps} tok/s) | rounds=$rounds | mean_tok/step=${mean_tok_per_step} | parity=$matches/$cmp_n\n")?
+            std.sys.Stdio.write_out("MTP3_BREAKDOWN: draft3=${dr_ms}ms/rnd verify4=${vr_ms}ms/rnd kv_sync=${sy_ms}ms/rnd\n")?
+            provide { std.mem.Arena } {
+                let cl = std.ffi.CStr.from_str("mtp3") catch { _ => fail LoadError { msg: "cstr" } }
+                let _ = BlFabric.prof_dump(cl)
+            }
+        }
+    }
+
+    let _ = BlFabric.barrier()
+    let _ = BlCuda.free(d_h_anchor)
+    let _ = BlCuda.free(d_mtp_in)
+    free_work_bufs(b1); free_work_bufs(b4); free_work_bufs(b_pf)
+    free_kv_state(st); free_weights(w)
+    let _ = BlFabric.close()
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, LoadError } {
+    provide { std.sys.Host } {
+        provide { BlCuda } {
+            provide { BlFabric } {
+                let args = std.os.args()
+                if args.len() == 0 {
+                    std.sys.Stdio.write_out("usage: bloodchonk [fabric-test | tokenize | bench | serve]\n")?
+                    return 1
+                }
+                if args[0] == "fabric-test" {
+                    let rank: i32 = if args.len() > 1 { (std.num.parse_i64(args[1]) catch { _ => 0 }).to_i32() } else { 0 }
+                    let world: i32 = if args.len() > 2 { (std.num.parse_i64(args[2]) catch { _ => 4 }).to_i32() } else { 4 }
+                    let ip: str = if args.len() > 3 { args[3] } else { "192.168.1.113" }
+                    let port: i32 = if args.len() > 4 { (std.num.parse_i64(args[4]) catch { _ => 29555 }).to_i32() } else { 29555 }
+                    return cmd_fabric_test(rank, world, ip, port)?
+                }
+                if args[0] == "tokenize" {
+                    if args.len() < 3 {
+                        std.sys.Stdio.write_out("usage: bloodchonk tokenize <tekken.json> <text>\n")?
+                        return 2
+                    }
+                    let tok = load_tekken(args[1])?
+                    let ids = encode_chat_messages(tok, [ChatMsg { role: "user", content: args[2].clone() }])
+                    let csv = ""
+                    let ids32: Vec<i32> = []
+                    for i in 0..ids.len() {
+                        if i > 0 { csv.push(",") }
+                        csv.push("${ids[i]}")
+                        ids32.push(ids[i].to_i32())
+                    }
+                    let rt = decode_tokens_str(tok, ids32, true)
+                    std.sys.Stdio.write_out("IDS=$csv\nDECODE=$rt\n")?
+                    return 0
+                }
+                if args[0] == "bench" {
+                    // bench <pack_dir> <tekken.json> <rank> <world> <master_ip> <port> <prompt_text> [max_new=64] [fp8|bf16] [mtp:1|0] [max_ctx=8192]
+                    if args.len() < 8 {
+                        std.sys.Stdio.write_out("usage: bloodchonk bench <pack_dir> <tekken.json> <rank> <world> <master_ip> <port> <prompt> [max_new] [fp8|bf16] [mtp:1|0] [max_ctx]\n")?
+                        return 2
+                    }
+                    let max_new = if args.len() > 8 { (std.num.parse_i64(args[8]) catch { _ => 64 }).to_i32() } else { 64 }
+                    let fp8 = if args.len() > 9 { args[9] != "bf16" } else { true }
+                    let mtp = if args.len() > 10 { args[10] != "0" } else { true }
+                    let max_ctx = if args.len() > 11 { (std.num.parse_i64(args[11]) catch { _ => 8192 }).to_i32() } else { 8192 }
+                    return cmd_bench(
+                        args[1], args[2],
+                        (std.num.parse_i64(args[3]) catch { _ => 0 }).to_i32(),
+                        (std.num.parse_i64(args[4]) catch { _ => 4 }).to_i32(),
+                        args[5],
+                        (std.num.parse_i64(args[6]) catch { _ => 29555 }).to_i32(),
+                        args[7], max_new, fp8, mtp, max_ctx
+                    )?
+                }
+                if args[0] == "serve" {
+                    // serve <pack_dir> <tekken.json> <rank> <world> <master_ip> <fabric_port> [http_host=127.0.0.1] [http_port=18095] [fp8|bf16] [mtp:1|0] [max_ctx=32768]
+                    if args.len() < 7 {
+                        std.sys.Stdio.write_out("usage: bloodchonk serve <pack_dir> <tekken.json> <rank> <world> <master_ip> <fabric_port> [host] [http_port] [fp8|bf16] [mtp:1|0] [max_ctx]\n")?
+                        return 2
+                    }
+                    let hhost = if args.len() > 7 { args[7] } else { "127.0.0.1" }
+                    let hport = if args.len() > 8 { (std.num.parse_u64(args[8]) catch { _ => 18095 }).to_u16() } else { 18095u16 }
+                    let fp8 = if args.len() > 9 { args[9] != "bf16" } else { true }
+                    let mtp = if args.len() > 10 { args[10] != "0" } else { true }
+                    let max_ctx = if args.len() > 11 { (std.num.parse_i64(args[11]) catch { _ => 32768 }).to_i32() } else { 32768 }
+                    return cmd_serve(
+                        args[1], args[2],
+                        (std.num.parse_i64(args[3]) catch { _ => 0 }).to_i32(),
+                        (std.num.parse_i64(args[4]) catch { _ => 4 }).to_i32(),
+                        args[5],
+                        (std.num.parse_i64(args[6]) catch { _ => 29555 }).to_i32(),
+                        hhost, hport, fp8, mtp, max_ctx
+                    )?
+                }
+                std.sys.Stdio.write_out("unknown command: ${args[0]}\n")?
+                1
+            }
+        }
+    }
+}

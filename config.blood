@@ -1,0 +1,120 @@
+namespace bloodchonk
+
+// Exact architecture constants and 52-block hybrid schedule for
+// mistralai/NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash).
+
+pub const H: i32 = 5632
+pub const VOCAB: i32 = 262144
+pub const NUM_STREAMS: i32 = 3
+pub const N_BLOCKS: i32 = 52
+pub const N_GDP: i32 = 40
+pub const N_DSA: i32 = 12
+pub const N_MOE: i32 = 36
+pub const N_DENSE: i32 = 4
+
+// GDP linear-attention dims (global; divided by tp_size per Spark)
+pub const GDP_HEADS_GLOBAL: i32 = 40
+pub const GDP_QK_DIM: i32 = 128
+pub const GDP_V_DIM: i32 = 64
+pub const GDP_NUM_H: i32 = 3
+pub const GDP_CONV_K: i32 = 4
+
+// DSA Sparse MQA dims (global Q heads = 32; 1 replicated KV head)
+pub const DSA_HEADS_GLOBAL: i32 = 32
+pub const DSA_HEAD_DIM: i32 = 256
+pub const DSA_FP8_ROW_BYTES: i32 = 528
+pub const IDX_HEADS: i32 = 8
+pub const IDX_HEAD_DIM: i32 = 128
+pub const IDX_ROW_BYTES: i32 = 132
+pub const IDX_TOPK: i32 = 2048
+
+// FFN & Latent Shortcut MXFP4 MoE dims
+pub const DENSE_INTER_GLOBAL: i32 = 22528
+pub const MOE_EXPERTS: i32 = 512
+pub const MOE_TOPK: i32 = 10
+pub const MOE_LATENT: i32 = 1536
+pub const MOE_INTER_GLOBAL: i32 = 7168
+
+// Hyperparameters
+pub const NORM_EPS: f32 = 0.00001
+pub const IDX_EPS: f32 = 0.000001
+pub const MAX_FORGET: f32 = 0.1
+pub const CLAMP_SCALE: f32 = 16.0
+pub const ROUTED_SCALE: f32 = 3.16
+pub const DECAY_LOWER_BOUND: f32 = -20.0
+
+// Block FFN kinds
+pub const FFN_NONE: i32 = 0
+pub const FFN_DENSE: i32 = 1
+pub const FFN_MOE: i32 = 2
+
+// Token IDs (Tekken v15)
+pub const BOS_TOKEN: i64 = 1
+pub const EOS_TOKEN: i64 = 2
+pub const INST_START: i64 = 3
+pub const INST_END: i64 = 4
+pub const SYS_START: i64 = 17
+pub const SYS_END: i64 = 18
+
+@derive(Copy)
+pub struct BlockSpec {
+    pub block_idx: i32
+    pub is_gdp: bool
+    pub ffn_kind: i32
+    pub gdp_idx: i32   // 0..39 or -1
+    pub dsa_idx: i32   // 0..11 or -1
+}
+
+// Builds the exact 52-block plan parsed from hybrid_layer_pattern:
+// "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
+pub fn build_block_plan() -> Vec<BlockSpec> {
+    let pat = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
+    let bytes = std.bytes.of_str(pat)
+    let out: Vec<BlockSpec> = []
+    let gdp_c: i32 = 0
+    let dsa_c: i32 = 0
+    let b_idx: i32 = -1
+
+    let i: u64 = 0
+    while i < bytes.len() {
+        let ch = bytes[i]
+        if ch == 77 || ch == 42 {
+            // 'M' (77) = GDP, '*' (42) = DSA
+            b_idx += 1
+            let is_g = (ch == 77)
+            let gi: i32 = if is_g { let v = gdp_c; gdp_c += 1; v } else { -1 }
+            let di: i32 = if !is_g { let v = dsa_c; dsa_c += 1; v } else { -1 }
+            out.push(BlockSpec {
+                block_idx: b_idx,
+                is_gdp: is_g,
+                ffn_kind: FFN_NONE,
+                gdp_idx: gi,
+                dsa_idx: di,
+            })
+        } else if ch == 45 {
+            // '-' (45) = Dense FFN
+            let last = out.len() - 1
+            let prev = out[last]
+            out[last] = BlockSpec {
+                block_idx: prev.block_idx,
+                is_gdp: prev.is_gdp,
+                ffn_kind: FFN_DENSE,
+                gdp_idx: prev.gdp_idx,
+                dsa_idx: prev.dsa_idx,
+            }
+        } else if ch == 69 {
+            // 'E' (69) = Latent MXFP4 MoE
+            let last = out.len() - 1
+            let prev = out[last]
+            out[last] = BlockSpec {
+                block_idx: prev.block_idx,
+                is_gdp: prev.is_gdp,
+                ffn_kind: FFN_MOE,
+                gdp_idx: prev.gdp_idx,
+                dsa_idx: prev.dsa_idx,
+            }
+        }
+        i += 1
+    }
+    out
+}

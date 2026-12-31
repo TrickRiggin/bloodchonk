@@ -1,0 +1,18 @@
+namespace bloodchonk
+
+// Typed FFI bindings to BloodChonk's zero-NCCL 4-Spark RoCEv2 RDMA fabric (libibverbs + CUDA).
+
+pub extern service BlFabric {
+    fn init(rank: i32, world_size: i32, master_ip: std.ffi.CStr, port: i32) -> i32 = "bc_fabric_init"
+    fn close() -> i32 = "bc_fabric_close"
+    fn barrier() -> i32 = "bc_fabric_barrier"
+    fn allreduce_bf16(d_buf: u64, n_elems: i64, stream: u64) -> i32 = "bc_fabric_allreduce_bf16"
+    fn allreduce2_bf16(d_a: u64, n_a: i64, d_b: u64, n_b: i64, stream: u64) -> i32 = "bc_fabric_allreduce2_bf16"
+    fn allreduce_f32(d_buf: u64, n_elems: i64, stream: u64) -> i32 = "bc_fabric_allreduce_f32"
+    fn bcast_i32(@ptr mut host_buf: [i32], count: i64, root: i32) -> i32 = "bc_fabric_bcast_i32"
+    fn allgather_argmax(d_local_val_f32: u64, d_local_id_i32: u64, m: i32, @ptr mut out_ids: [i32], stream: u64) -> i32 = "bc_fabric_allgather_argmax"
+    fn gather_logits_f32(d_local_f32: u64, local_vocab: i32, @ptr mut host_out: [f32], stream: u64) -> i32 = "bc_fabric_gather_logits_f32"
+    fn bench_bf16(n_elems: i64, warmup: i32, iters: i32, mut out_avg_us: f64, mut out_max_err: f64) -> i32 = "bc_fabric_bench_bf16"
+    fn prof_reset() -> i32 = "bc_fabric_prof_reset"
+    fn prof_dump(label: std.ffi.CStr) -> i32 = "bc_fabric_prof_dump"
+}

@@ -1,0 +1,13 @@
+ref/
+weights/
+cuda/build/
+bloodchonk_bin
+*.o
+*.so
+*.a
+*.bin
+.blood/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
