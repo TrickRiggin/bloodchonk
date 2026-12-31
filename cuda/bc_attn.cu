@@ -529,17 +529,20 @@ __device__ __forceinline__ void bc_decode_segment(
                 }
             }
             float dot0 = bc_packed_sum(d0), dot1 = bc_packed_sum(d1);
+            // Same shortcut as the prefill kernel. A lane group owns
+            // one complete dot, so the vote covers all keys in this tile.
+            float score = -INFINITY;
+            bool valid = false;
             #pragma unroll
-            for (int r = 0; r < DOT; ++r) {
-                const int t = first + r;
-                if (idx[t] < 0) continue;
-                float qk = (__shfl_sync(0xffffffffu, dot0, r * LANES) * sf[t].x +
-                            __shfl_sync(0xffffffffu, dot1, r * LANES) * sf[t].y) * scale;
-                float next_max = fmaxf(e_max, qk);
-                float alpha = (e_max == -INFINITY) ? 0.0f : expf(e_max - next_max);
-                float p = expf(qk - next_max);
+            for (int j = 0; j < DOT; ++j) {
+                const int t = first + j;
+                if (lane / LANES == j && idx[t] >= 0) {
+                    valid = true;
+                    score = (dot0 * sf[t].x + dot1 * sf[t].y) * scale;
+                }
+            }
+            auto accumulate = [&](int t, float alpha, float p) {
                 e_sum = e_sum * alpha + p;
-                e_max = next_max;
                 float p0 = p * sf[t].z;
                 float p1 = p * sf[t].w;
                 #pragma unroll
@@ -550,6 +553,23 @@ __device__ __forceinline__ void bc_decode_segment(
                     a0[j+1] = fmaf(p0, va.y, a0[j+1] * alpha);
                     a1[j] = fmaf(p1, vb.x, a1[j] * alpha);
                     a1[j+1] = fmaf(p1, vb.y, a1[j+1] * alpha);
+                }
+            };
+            if (__all_sync(0xffffffffu, valid && isfinite(e_max) && score <= e_max)) {
+                float weights = expf(score - e_max);
+                #pragma unroll
+                for (int r = 0; r < DOT; ++r)
+                    accumulate(first + r, 1.0f, __shfl_sync(0xffffffffu, weights, r * LANES));
+            } else {
+                #pragma unroll
+                for (int r = 0; r < DOT; ++r) {
+                    const int t = first + r;
+                    if (idx[t] < 0) continue;
+                    float qk = __shfl_sync(0xffffffffu, score, r * LANES);
+                    float next_max = fmaxf(e_max, qk);
+                    float alpha = e_max == -INFINITY ? 0.0f : expf(e_max - next_max);
+                    accumulate(t, alpha, expf(qk - next_max));
+                    e_max = next_max;
                 }
             }
         }
@@ -819,7 +839,6 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(
                         acc1[2] = fmaf(p1, v1b.x, acc1[2] * alpha);
                         acc1[3] = fmaf(p1, v1b.y, acc1[3] * alpha);
                     }
-
                 };
                 // Most tiles follow an earlier, larger score. Then every
                 // decay is exp(0) == 1, so the ordered FMA updates need
