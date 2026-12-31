@@ -178,7 +178,7 @@ def dense(c, full):
             c.release()
 
 
-def experts(c, full):
+def experts(c, full, verify=False):
     lib.bc_moe_mxfp4_forward.argtypes = [C.c_uint64] * 9 + [C.c_int32] * 4 + [C.c_float]
     for size in (['test', 'model'] if full else ['test']):
         large = size == 'model'
@@ -195,11 +195,16 @@ def experts(c, full):
 
         w1, s1 = weights(n, k)
         w2, s2 = weights(k, n)
-        for m in ((1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096) if large else MATRIX):
+        rows = (1, 4, 8, 9, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096) if large else MATRIX
+        if verify:
+            rows = (9, 16, 24, 31, 32) if large else (9, 12, 15, 16, 17, 23, 24, 25, 31, 32)
+        for m in rows:
             x = bfloat((m, k))
             if not large:
                 x[0, :8] = HAZARDS
             ids = rng.integers(0, ne, (m, topk), dtype=np.int32)
+            if verify:
+                ids[:, :2] = 0  # Long run, including repeated slots in one row.
             if m > 64:
                 ids[::2, 0] = 0  # Skew, duplicate assignments and long lists.
             wt = rng.random((m, topk), dtype=np.float32)
@@ -214,7 +219,7 @@ def experts(c, full):
                 else:
                     # The frozen engine prefilled at most 1024 rows per call.
                     # Evenly sized subtiles avoid a spurious GEMV tail for m=1025.
-                    parts = (m + 1023) // 1024
+                    parts = m if verify else (m + 1023) // 1024
                     for j in range(parts):
                         start, end = m*j//parts, m*(j+1)//parts
                         rows = end - start
@@ -225,7 +230,8 @@ def experts(c, full):
                         c.call(impl, 'bc_moe_mxfp4_down_accum', act_ptr, di + off, dw + off, w2, s2,
                                dy + start*k*2, rows, topk, k, n)
             reps = (50 if m <= 8 else 8) if large else 0
-            c.compare(f"experts m={m} n={n} k={k}", both,
+            label = "verify-experts" if verify else "experts"
+            c.compare(f"{label} m={m} n={n} k={k}", both,
                       [(da, act.shape, act.dtype), (dy, y.shape, y.dtype)], reps)
             for _ in range(5):
                 assert lib.bc_free(c.allocs.pop()) == 0
@@ -367,7 +373,7 @@ def verification(c, full):
     # A long speculative window must use the one-token decode math, even
     # when its shape alone would previously have selected prefill attention.
     lib.bc_sparse_mqa_fp8_target.argtypes = lib.bc_sparse_mqa_fp8_fwd.argtypes + [C.c_int32]
-    for m in (2, 3, 4, 5, 6, 7, 8):
+    for m in (2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 24, 31, 32):
         for length in (1, 17, 999, 1024, 1032, 2048):
             heads, limit, stride = 8, 2048, 2560
             kv = rng.integers(0, 255, (length, 528), dtype=np.uint8) & 0xfe
@@ -392,6 +398,97 @@ def verification(c, full):
                                1, heads, stride, limit, length)
             c.compare(f"verify m={m} len={length}", run, out)
             c.release()
+
+
+def verify_batches(c, full):
+    # Compare every element to independent single-token evaluation. In
+    # particular, m > 8 may *not* use a prefill MMA just because it fits.
+    lib.bc_verify_rows.argtypes = [C.c_int32]
+    c.call(lib, "bc_verify_rows", 1)
+    try:
+        experts(c, full, verify=True)
+        shapes = [(m, n, 256) for m in range(9, 33) for n in (40, 65, 128)]
+        shapes += [(m, 136, 257) for m in (9, 16, 23, 32)]
+        if full:
+            shapes += [(m, n, k) for m in (9, 16, 23, 32)
+                       for n, k in ((7680, 5632), (5632, 640), (128, 5632))]
+        for m, n, k in shapes:
+            x = bfloat((m, k))
+            x[8, :8] = HAZARDS
+            for fp8 in (False, True):
+                if fp8:
+                    w = rng.integers(0, 256, (n, k), dtype=np.uint8) & 0xfe
+                    sc = c.put(rng.random(n, dtype=np.float32))
+                else:
+                    w, sc = bfloat((n, k)), 0
+                dx, dw = c.put(x), c.put(w)
+                # As in tails(), only the old aligned-load reference needs
+                # zeros to complete the last vector. Test the real stride on lib.
+                vector = 16 if fp8 else 8
+                width = (k + vector - 1) // vector * vector
+                px, pw = dx, dw
+                if width != k:
+                    pad = [(0, 0), (0, width-k)]
+                    px, pw = c.put(np.pad(x, pad)), c.put(np.pad(w, pad))
+                names = ["bc_linear", "bc_linear_f32", "bc_linear_clamped_relu2"]
+                for fn in names[:1] if n * k > 1000000 else names:
+                    out = np.zeros((m, n), np.float32 if "f32" in fn else np.uint16)
+                    dy = c.put(out)
+                    extra = [16.] if "relu" in fn else []
+
+                    def run(impl):
+                        if impl is lib:
+                            c.call(impl, fn, dx, dw, sc, dy, m, n, k, *extra)
+                        else:
+                            for i in range(m):
+                                c.call(impl, fn, px + 2*i*width, pw, sc, dy + i*n*out.itemsize,
+                                       1, n, width, *extra)
+
+                    c.compare(f"verify-{fn} m={m} n={n} k={k} fp8={int(fp8)}", run,
+                              [(dy, out.shape, out.dtype)])
+                c.release()
+    finally:
+        c.call(lib, "bc_verify_rows", 0)
+
+
+def verify_snapshots(c):
+    # Every proposed row can be the last accepted one. A match at the end
+    # of a batch would miss a bad rollback to a partially accepted prefix.
+    lib.bc_copy_d2d.argtypes = [C.c_uint64] * 3
+    lib.bc_gdp_conv1d_silu_snap.argtypes = [C.c_uint64]*4 + [C.c_int32]*3
+    lib.bc_gdp_delta_rule_snap.argtypes = [C.c_uint64]*7 + [C.c_int32]*4 + [C.c_float]
+    for m, heads in ((2, 2), (7, 2), (9, 3), (16, 10), (24, 10), (32, 10)):
+        dim, stride = heads * 704, heads * 768
+        qkv, weights = bfloat((m, stride)), bfloat((dim, 4))
+        decay, conv = bfloat((m, heads * 4)), bfloat((3, dim))
+        ssm = rng.normal(size=(heads, 64, 128)).astype(np.float32)
+        a, bias = rng.normal(size=(2, heads)).astype(np.float32)
+        q, w, d, h, s, da, b = map(c.put, (qkv, weights, decay, conv, ssm, a, bias))
+        dq, dh, ds = map(c.put, (qkv, conv, ssm))
+        shapes = [((m, *conv.shape), np.uint16), ((m, *ssm.shape), np.float32),
+                  ((m, heads * 64), np.uint16), (conv.shape, np.uint16), (ssm.shape, np.float32)]
+        out = [(c.put(np.zeros(sh, ty)), sh, ty) for sh, ty in shapes[:3]]
+        dc, dr, dy = [x[0] for x in out]
+        out += [(dh, *shapes[3]), (ds, *shapes[4])]
+
+        def run(impl):
+            for dst, src, size in ((dq, q, qkv.nbytes), (dh, h, conv.nbytes), (ds, s, ssm.nbytes)):
+                c.call(impl, "bc_copy_d2d", dst, src, size)
+            if impl is lib:
+                c.call(impl, "bc_gdp_conv1d_silu_snap", dq, w, dh, dc, m, dim, stride)
+                c.call(impl, "bc_gdp_delta_rule_snap", dq, d, da, b, ds, dr, dy,
+                       m, heads, stride, heads*4, -20.)
+            else:
+                for i in range(m):
+                    row = dq + i*stride*2
+                    c.call(impl, "bc_gdp_conv1d_silu", row, w, dh, 1, dim, stride)
+                    c.call(impl, "bc_gdp_delta_rule", row, d + i*heads*8, da, b, ds,
+                           dy + i*heads*128, 1, heads, stride, heads*4, -20.)
+                    c.call(impl, "bc_copy_d2d", dc + i*conv.nbytes, dh, conv.nbytes)
+                    c.call(impl, "bc_copy_d2d", dr + i*ssm.nbytes, ds, ssm.nbytes)
+
+        c.compare(f"verify-rollback m={m} heads={heads}", run, out)
+        c.release()
 
 
 def residual(c, full):
@@ -527,6 +624,8 @@ if __name__ == "__main__":
         selection(check, args.full)
     if args.only in (None, "verify"):
         verification(check, args.full)
+        verify_batches(check, args.full)
+        verify_snapshots(check)
     if args.only in (None, "wide"):
         residual(check, args.full)
     if args.only in (None, "suffix"):

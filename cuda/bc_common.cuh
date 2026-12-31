@@ -121,3 +121,6 @@ __device__ __forceinline__ void bc_mma_m16n8k16_bf16(
 // Host dispatch only. A resumed <=8-row suffix can belong to a wider prefill
 // matrix. This engine drives one stream per CPU worker.
 extern thread_local bool bc_wide_suffix;
+// Verification is a batch of independent single-row dots. A long
+// literal match can span several register tiles without using prefill MMA.
+extern thread_local bool bc_verifying;

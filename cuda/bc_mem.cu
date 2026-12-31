@@ -14,6 +14,12 @@
 static cudaStream_t g_stream = nullptr;
 static bool g_mem_init = false;
 thread_local bool bc_wide_suffix = false;
+thread_local bool bc_verifying = false;
+
+extern "C" int32_t bc_verify_rows(int32_t enabled) {
+    bc_verifying = enabled != 0;
+    return 0;
+}
 
 extern "C" int32_t bc_prefill_wide(int32_t enabled) {
     bc_wide_suffix = enabled != 0;

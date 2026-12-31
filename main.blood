@@ -131,7 +131,7 @@ priv fn cmd_bench(
     let st = create_kv_state(max_ctx, world, run_mtp)
     let cache = create_prefix_cache(world, PREFIX_MAX_CKPTS)
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
-    let verify = create_work_bufs(VERIFY_MAX, max_ctx, world)
+    let verify = create_verifier(max_ctx, world, run_mtp)
     let b1 = create_work_bufs(1, max_ctx, world)
     let anchor = BlCuda.alloc(H.to_u64() * 2)
     assert anchor != 0

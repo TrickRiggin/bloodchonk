@@ -727,7 +727,7 @@ static int32_t moe_up(bool combined,
         (const int32_t*)d_topk_ids_i32, m * topk,
         g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
     int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + m * topk / BC_EXPERT_TILE);
-    if (!bc_wide_suffix && m <= 8) {
+    if (!bc_wide_suffix && (m <= 8 || bc_verifying)) {
         dim3 grid((n_local + 3) / 4, max_u);
         bc_moe_mxfp4_up_grouped_kernel<<<grid, 128, 0, st>>>(
             (const __nv_bfloat16*)d_x_latent_bf16,
@@ -781,7 +781,7 @@ static int32_t down_accum(bool grouped,
             g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
     }
     int32_t max_u = std::min(m * topk, BC_MOE_MAX_EXPERTS + m * topk / BC_EXPERT_TILE);
-    if (!bc_wide_suffix && m <= 8) {
+    if (!bc_wide_suffix && (m <= 8 || bc_verifying)) {
         dim3 grid((n_latent + 3) / 4, max_u);
         bc_moe_mxfp4_down_grouped_kernel<<<grid, 128, 0, st>>>(
             (const __nv_bfloat16*)d_act_bf16,

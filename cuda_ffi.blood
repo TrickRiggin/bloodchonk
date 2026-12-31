@@ -21,6 +21,7 @@ pub extern service BlCuda {
     fn free(dptr: u64) -> i32 = "bc_free"
     fn zero(dptr: u64, bytes: u64) -> i32 = "bc_zero"
     fn copy_d2d(dst: u64, src: u64, bytes: u64) -> i32 = "bc_copy_d2d"
+    fn verify_rows(enabled: i32) -> i32 = "bc_verify_rows"
     fn prefill_wide(enabled: i32) -> i32 = "bc_prefill_wide"
     fn copy_columns(dst: u64, src: u64, width: u64, pitch: u64, rows: u64) -> i32 = "bc_copy_columns"
     fn fill_i64(dptr: u64, val: i64, count: i64) -> i32 = "bc_fill_i64"

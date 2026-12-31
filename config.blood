@@ -54,8 +54,10 @@ pub const PREFILL_CHUNK: i32 = 4096
 pub const PREFILL_BASE: i32 = 1024
 // Additional recovery points inside a prefill chunk for suffix edits.
 pub const PREFIX_STRIDE: i32 = 256
-// The decode GEMV path supports up to eight rows, including the live token.
-pub const VERIFY_MAX: i32 = 8
+// Neural drafting is sequential. A literal match can fill several
+// independent eight-row register tiles without running more draft steps.
+pub const NEURAL_MAX: i32 = 8
+pub const VERIFY_MAX: i32 = 32
 pub const DRAFT_CONTINUE: f32 = 0.5f32
 // A matching suffix of this length can supply speculative input IDs.
 // Shorter matches were less reliable on ordinary prose and code.

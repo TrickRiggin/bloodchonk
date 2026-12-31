@@ -15,7 +15,7 @@ extern "C" cudaStream_t bc_get_stream();
 
 // (bc_fp8x2_to_f32x2 is in bc_common.cuh)
 
-template<int M, bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
+template<int M, bool IS_FP8, bool OUT_F32, bool APPLY_ACT, bool TILED = false>
 __global__ void bc_gemv_small_kernel(
     const __nv_bfloat16* __restrict__ X,
     const void* __restrict__ W,
@@ -26,7 +26,12 @@ __global__ void bc_gemv_small_kernel(
     float clamp_scale,
     float inv_clamp_scale
 ) {
-    const int32_t row = ((int32_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int32_t block = TILED ? blockIdx.y : blockIdx.x;
+    const int32_t row = (block * blockDim.x + threadIdx.x) >> 5;
+    if constexpr (TILED) {
+        X += (int64_t)blockIdx.x * M * K;
+        Y = (uint8_t*)Y + (int64_t)blockIdx.x * M * N * (OUT_F32 ? sizeof(float) : sizeof(__nv_bfloat16));
+    }
     const int32_t lane = threadIdx.x & 31;
     if (row >= N) return;
     // Give very narrow matrices an independent grid per token.
@@ -530,16 +535,17 @@ static int32_t dispatch_linear(
     cudaStream_t st = bc_get_stream();
     float inv_cs = (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f;
     const bool wide = bc_wide_suffix;
+    const bool vectors = !wide && (M <= 8 || bc_verifying);
     // With just 40 decay/beta rows a four-warp block would occupy only
     // ten SMs. Spread those long dot products, preserving the lane order.
     const int threads = !IS_FP8 && N <= 64 ? 32 : 128;
     const int blocks = (N + threads / 32 - 1) / (threads / 32);
-    if (!wide && M <= 8 && (K % (IS_FP8 ? 16 : 8) || ((uintptr_t)X | (uintptr_t)W) % 16)) {
+    if (vectors && (K % (IS_FP8 ? 16 : 8) || ((uintptr_t)X | (uintptr_t)W) % 16)) {
         bc_gemv_tail_kernel<IS_FP8, OUT_F32, APPLY_ACT><<<dim3(blocks, M), threads, 0, st>>>(
             X, W, W_scale, Y, N, K, clamp_scale, inv_cs);
         return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
-    if (M > 8 || wide) {
+    if (!vectors) {
         // Keep the exact k16 reduction sequence, including narrow suffixes
         // that must match a tensor-core cold prefill.
         if (M <= 16 && N % 64 == 0 && K % 64 == 0) {
@@ -566,7 +572,19 @@ static int32_t dispatch_linear(
             return cudaGetLastError() == cudaSuccess ? 0 : -1;
         }
     }
-    if (!wide && M <= 8) {
+    if (vectors) {
+        // Adjacent CTAs share a weight tile in L2. Full groups leave
+        // at most seven actual rows to the normal exact tail dispatch.
+        if (M > 8 && N > 64) {
+            int full = M / 8;
+            bc_gemv_small_kernel<8, IS_FP8, OUT_F32, APPLY_ACT, true>
+                <<<dim3(full, blocks), threads, 0, st>>>(X, W, W_scale, Y, N, K, clamp_scale, inv_cs);
+            if (cudaGetLastError() != cudaSuccess) return -1;
+            M -= full * 8;
+            if (!M) return 0;
+            X += (int64_t)full * 8 * K;
+            Y = (uint8_t*)Y + (int64_t)full * 8 * N * (OUT_F32 ? sizeof(float) : sizeof(__nv_bfloat16));
+        }
         // Each width has an exact register tile. This removes bounds checks
         // on every FMA and avoids loading activations for unused rows.
         const int rows = N <= 64 ? 1 : M;

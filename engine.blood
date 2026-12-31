@@ -15,9 +15,6 @@ pub struct KvState {
     // 40 GDP rolling conv states [3, conv_dim_local] BF16 + FP32 SSM states [10, 64, 128]
     pub gdp_conv: Vec<u64>
     pub gdp_ssm: Vec<u64>
-    // Snapshots for MTP speculative rollback (VERIFY_MAX per-token slots per GDP layer)
-    pub gdp_conv_snap: Vec<u64>
-    pub gdp_ssm_snap: Vec<u64>
     // 12 DSA FP8 KV caches [max_ctx, 528] U8 + 12 Indexer K caches [max_ctx, 132] U8
     pub dsa_kv: Vec<u64>
     pub idx_k: Vec<u64>
@@ -37,6 +34,11 @@ pub struct WorkBufs {
     pub update: u64         // [M, H] BF16
     pub shared_out: u64     // [M, H] BF16
     pub final_h: u64        // [M, H] BF16 (saved for MTP!)
+
+    // One verifier works on one history at a time. Per-token rollback
+    // slots belong here instead of being reserved for every cached prompt.
+    pub gdp_conv_snap: Vec<u64>
+    pub gdp_ssm_snap: Vec<u64>
 
     // GDP scratch
     pub gdp_qkv: u64        // [M, qkvg_local] BF16
@@ -100,23 +102,15 @@ pub fn create_kv_state(max_ctx: i32, tp_size: i32, with_mtp: bool) -> KvState ne
 
     let gdp_conv: Vec<u64> = []
     let gdp_ssm: Vec<u64> = []
-    let gdp_conv_snap: Vec<u64> = []
-    let gdp_ssm_snap: Vec<u64> = []
     // Keep each kind of recurrent state in one allocation so a prefix save,
     // restore or reset takes two bulk operations instead of eighty submissions.
     let conv_all = alloc_device(conv_bytes * N_GDP.to_u64())
     let ssm_all = alloc_device(ssm_bytes * N_GDP.to_u64())
     assert BlCuda.zero(conv_all, conv_bytes * N_GDP.to_u64()) == 0
     assert BlCuda.zero(ssm_all, ssm_bytes * N_GDP.to_u64()) == 0
-    let conv_snap_all = if with_mtp { alloc_device(conv_bytes * N_GDP.to_u64() * VERIFY_MAX.to_u64()) } else { 0u64 }
-    let ssm_snap_all = if with_mtp { alloc_device(ssm_bytes * N_GDP.to_u64() * VERIFY_MAX.to_u64()) } else { 0u64 }
     for i in 0..N_GDP.to_u64() {
         gdp_conv.push(conv_all + i * conv_bytes)
         gdp_ssm.push(ssm_all + i * ssm_bytes)
-        if with_mtp {
-            gdp_conv_snap.push(conv_snap_all + i * conv_bytes * VERIFY_MAX.to_u64())
-            gdp_ssm_snap.push(ssm_snap_all + i * ssm_bytes * VERIFY_MAX.to_u64())
-        }
     }
 
     let kv_bytes = max_ctx.to_u64() * DSA_FP8_ROW_BYTES.to_u64()
@@ -135,7 +129,6 @@ pub fn create_kv_state(max_ctx: i32, tp_size: i32, with_mtp: bool) -> KvState ne
     KvState {
         max_ctx: max_ctx, tp_size: tp_size,
         gdp_conv: gdp_conv, gdp_ssm: gdp_ssm,
-        gdp_conv_snap: gdp_conv_snap, gdp_ssm_snap: gdp_ssm_snap,
         dsa_kv: dsa_kv, idx_k: idx_k,
         mtp_kv: mtp_kv, mtp_idx_k: mtp_ik,
     }
@@ -151,21 +144,19 @@ pub fn reset_kv_state(st: KvState) needs { BlCuda } {
 }
 
 // Instant zero-replay rollback of all 40 GDP layers to exact post-token slot k
-pub fn rollback_gdp_to_slot(st: KvState, slot_k: i32) needs { BlCuda } {
+pub fn rollback_gdp_to_slot(st: KvState, buf: WorkBufs, slot_k: i32) needs { BlCuda } {
     let gdp_h_l = GDP_HEADS_GLOBAL / st.tp_size
     let conv_dim_l = gdp_h_l * (GDP_QK_DIM + GDP_NUM_H * GDP_QK_DIM + GDP_NUM_H * GDP_V_DIM)
     let conv_bytes = 3u64 * conv_dim_l.to_u64() * 2
     let ssm_bytes  = gdp_h_l.to_u64() * 64 * 128 * 4
     let su = slot_k.to_u64()
-    assert BlCuda.copy_columns(st.gdp_conv[0], st.gdp_conv_snap[0] + su * conv_bytes, conv_bytes, VERIFY_MAX.to_u64() * conv_bytes, N_GDP.to_u64()) == 0
-    assert BlCuda.copy_columns(st.gdp_ssm[0], st.gdp_ssm_snap[0] + su * ssm_bytes, ssm_bytes, VERIFY_MAX.to_u64() * ssm_bytes, N_GDP.to_u64()) == 0
+    assert BlCuda.copy_columns(st.gdp_conv[0], buf.gdp_conv_snap[0] + su * conv_bytes, conv_bytes, VERIFY_MAX.to_u64() * conv_bytes, N_GDP.to_u64()) == 0
+    assert BlCuda.copy_columns(st.gdp_ssm[0], buf.gdp_ssm_snap[0] + su * ssm_bytes, ssm_bytes, VERIFY_MAX.to_u64() * ssm_bytes, N_GDP.to_u64()) == 0
 }
 
 pub fn free_kv_state(st: KvState) needs { BlCuda } {
     if st.gdp_conv.len() > 0 { assert BlCuda.free(st.gdp_conv[0]) == 0 }
     if st.gdp_ssm.len() > 0 { assert BlCuda.free(st.gdp_ssm[0]) == 0 }
-    if st.gdp_conv_snap.len() > 0 { assert BlCuda.free(st.gdp_conv_snap[0]) == 0 }
-    if st.gdp_ssm_snap.len() > 0 { assert BlCuda.free(st.gdp_ssm_snap[0]) == 0 }
     for p in st.dsa_kv { assert BlCuda.free(p) == 0 }
     for p in st.idx_k { assert BlCuda.free(p) == 0 }
     if st.mtp_kv != 0 { assert BlCuda.free(st.mtp_kv) == 0 }
@@ -192,6 +183,7 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
 
     WorkBufs {
         max_m: max_m, max_ctx: max_ctx, tp_size: tp_size,
+        gdp_conv_snap: [], gdp_ssm_snap: [],
         d_tokens:   alloc_track(mu * 8, mut allocs),
         streams:    alloc_track(mu * 3 * hu * 2, mut allocs),
         x_in:       alloc_track(mu * hu * 2, mut allocs),
@@ -237,6 +229,22 @@ pub fn create_work_bufs(max_m: i32, max_ctx: i32, tp_size: i32) -> WorkBufs need
         mtp_h:      alloc_track(mu * hu * 2, mut allocs),
         allocs:     allocs,
     }
+}
+
+pub fn create_verifier(max_ctx: i32, tp_size: i32, enabled: bool) -> WorkBufs needs { BlCuda } {
+    if !enabled { return create_work_bufs(1, max_ctx, tp_size) }
+    let buf = create_work_bufs(VERIFY_MAX, max_ctx, tp_size)
+    let heads = (GDP_HEADS_GLOBAL / tp_size).to_u64()
+    let conv_dim = heads * (GDP_QK_DIM + GDP_NUM_H * GDP_QK_DIM + GDP_NUM_H * GDP_V_DIM).to_u64()
+    let conv = 3u64 * conv_dim * 2 * VERIFY_MAX.to_u64()
+    let ssm = heads * 64 * 128 * 4 * VERIFY_MAX.to_u64()
+    let c = alloc_track(conv * N_GDP.to_u64(), mut buf.allocs)
+    let s = alloc_track(ssm * N_GDP.to_u64(), mut buf.allocs)
+    for i in 0..N_GDP.to_u64() {
+        buf.gdp_conv_snap.push(c + i * conv)
+        buf.gdp_ssm_snap.push(s + i * ssm)
+    }
+    buf
 }
 
 pub fn free_work_bufs(b: WorkBufs) needs { BlCuda } {
@@ -702,9 +710,9 @@ pub fn forward_chunk(
             assert BlCuda.linear(buf.x_in, blk.gdp_wqkv_gate, blk.gdp_wqkv_gate_sc, buf.gdp_qkv, m, qkvg_l, H) == 0
             assert BlCuda.linear(buf.x_in, blk.gdp_w_decay_beta, 0, buf.gdp_db, m, gdp_h_l * 4, H) == 0
             if save_gdp_snap {
-                assert BlCuda.gdp_conv1d_silu_snap(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], st.gdp_conv_snap[gi], m, conv_dim_l, qkvg_l) == 0
+                assert BlCuda.gdp_conv1d_silu_snap(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], buf.gdp_conv_snap[gi], m, conv_dim_l, qkvg_l) == 0
                 assert BlCuda.gdp_delta_rule_snap(buf.gdp_qkv, buf.gdp_db, blk.gdp_a_log, blk.gdp_dt_bias,
-                                                   st.gdp_ssm[gi], st.gdp_ssm_snap[gi], buf.gdp_out, m, gdp_h_l, qkvg_l, gdp_h_l * 4, DECAY_LOWER_BOUND) == 0
+                                                   st.gdp_ssm[gi], buf.gdp_ssm_snap[gi], buf.gdp_out, m, gdp_h_l, qkvg_l, gdp_h_l * 4, DECAY_LOWER_BOUND) == 0
             } else {
                 // Only the two recurrent operations need to stop at an
                 // interior checkpoint. Dense / expert tiles stay full-sized.
@@ -760,7 +768,7 @@ pub fn forward_chunk(
             if count > 0 && pos0 + first + count > IDX_TOPK {
                 assert BlCuda.layernorm(buf.x_in + off * H.to_u64() * 2, blk.idx_q_norm_w, blk.idx_q_norm_b, IDX_EPS, count, H, buf.idx_qn) == 0
                 // Splitting a prefill into <=8 rows must not switch to GEMV.
-                let small_partition = m > 8 && count <= 8
+                let small_partition = !save_gdp_snap && m > 8 && count <= 8
                 if small_partition { assert BlCuda.prefill_wide(1) == 0 }
                 assert BlCuda.linear(buf.idx_qn, blk.idx_wq_b, blk.idx_wq_b_sc, buf.idx_q, count, 1024, H) == 0
                 if small_partition { assert BlCuda.prefill_wide(0) == 0 }
