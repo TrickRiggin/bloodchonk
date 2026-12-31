@@ -57,6 +57,9 @@ pub const PREFIX_STRIDE: i32 = 256
 // The decode GEMV path supports up to eight rows, including the live token.
 pub const VERIFY_MAX: i32 = 8
 pub const DRAFT_CONTINUE: f32 = 0.5f32
+// A matching suffix of this length can supply speculative input IDs.
+// Shorter matches were less reliable on ordinary prose and code.
+pub const LOOKUP_TOKENS: u64 = 12
 // Independent KV histories for interleaved clients. Each has its own GDP checkpoints.
 pub const PREFIX_BANKS: i32 = 4
 pub const PREFIX_MAX_CKPTS: i32 = 64

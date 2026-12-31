@@ -74,7 +74,7 @@ pub fn replay_one(
         }
         let csv = ""
         for id in ids { csv.push("$id,") }
-        std.sys.Stdio.write_out("TUNE $label pass=$pass draft=$draft prompt=$plen hit=$hit pf_ms=$ms second_ms=$first_ms marker_hit=${stats.marker_hit} gen=$cnt steps=$steps dec_ms=$dm tps=$tps\nIDS $label $pass $draft $csv\n")?
+        std.sys.Stdio.write_out("TUNE $label pass=$pass draft=$draft prompt=$plen hit=$hit pf_ms=$ms second_ms=$first_ms marker_hit=${stats.marker_hit} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} gen=$cnt steps=$steps dec_ms=$dm tps=$tps\nIDS $label $pass $draft $csv\n")?
     }
     ids
 }
