@@ -531,7 +531,36 @@ The second experiment handled the partial group in the same launch. It checked a
 | 51 | 171.994 | 154.953 |
 | 63 | 195.697 | 179.322 |
 
-The engine keeps two channels per warp for whole groups of eight rows and four channels per warp for other batches of at least four rows. Both require compatible channel counts and aligned inputs. The timings are for a complete target pass, including all layers. The checks compared the chosen IDs, hidden rows, recurrent and convolution state, attention keys and indices on each rank.
+This version kept two channels per warp for whole groups of eight rows and four channels per warp for other batches of at least four rows. Both require compatible channel counts and aligned inputs. The timings are for a complete target pass, including all layers. The checks compared the chosen IDs, hidden rows, recurrent and convolution state, attention keys and indices on each rank.
+
+#### Five through eight candidate rows
+
+The current FP8 vector path gives each warp four channels for exactly five, six, seven or eight candidate rows. It applies to aligned inputs with at least 1,024 outputs in multiples of eight. Five through seven rows previously read the weights twice in groups of four. Eight already fit in one read. Sharing each activation across four outputs instead of two also helped at that width.
+
+Both runs alternated the implementation on the same inputs with a single weight load. They used 128, 6,840, 32,640 and 121,846 prior tokens. Each row below has 192 pairs per run, with new input positions in the second run. These are mean milliseconds for the entire target call and the corresponding throughput change.
+
+| Rows | First run, ms | Gain | Second run, ms | Gain |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 43.488 → 41.874 | 3.85% | 42.818 → 41.807 | 2.42% |
+| 6 | 45.342 → 44.325 | 2.29% | 45.914 → 44.402 | 3.40% |
+| 7 | 48.220 → 47.398 | 1.73% | 48.614 → 47.690 | 1.94% |
+| 8 | 50.057 → 49.465 | 1.20% | 50.490 → 49.708 | 1.57% |
+
+Across all eight widths, the 3,072 pairs agreed on token IDs, final hidden rows, recurrent state, new attention and index rows, and recurrent state after rollback. In the experiments, two- and three-row calls also tried different channel counts. Two rows showed no consistent gain. We used fresh generation to decide whether to include three.
+
+We ran 24 prompts with no prefix hits, six times apiece. Each of the three configurations ran twice per prompt, in opposite order. All 27,648 generated token IDs matched. Each configuration used 1,650 verification rounds in a pass through the 24 prompts. The table sums the two-run mean decode times for those prompts. The intervals resample whole prompts 80,000 times. They describe variation across this set of prompts.
+
+| Rows changed | Seconds | Throughput change | 95% interval | Faster prompts |
+| --- | ---: | ---: | ---: | ---: |
+| None | 65.858 | — | — | — |
+| Three and five through eight | 65.600 | +0.39% | +0.20 to +0.59% | 17/24 |
+| Five through eight | 65.411 | **+0.68%** | +0.46 to +0.92% | 22/24 |
+
+The [dense tests](tests/test_exact.py) compared 2,671 results to the previous library. The [standalone test](tests/test_kernels.py) checks 96 vector shapes and output types against a single-channel path, including a guard row after the output. Both checks rejected a corrupted value at five rows. The four builds added 12 GPU functions each and kept the machine instructions of the previous 249 functions identical.
+
+An Nsight Systems trace on one rank of the HTTP server recorded all four new sizes. It counted 16,923 calls at five rows, 9,124 at six, 3,233 at seven and 846 at eight. All 48 replies in the traced rotation matched their saved references. Timings above were collected without tracing.
+
+#### Unpacking low-precision weights
 
 The [conversion test](tests/test_unpack.cu) compares all 65,536 packed FP8 pairs and 536,870,912 MXFP4 values against independent formulas. It also checks four deliberately wrong results. Both CUDA 13.0 and 13.2.1 passed on all four Sparks. A separate experiment with newer conversion instructions gave no consistent speed advantage on the whole model.
 

@@ -256,7 +256,7 @@ def dense(c, full):
                                          129, 191, 192, 193, 255, 256, 511, 1023, 1024, 1025,
                                          2049, 4095, 4096, 8191, 8192, 16383, 16384)]
     # Two and four channels per warp, including partial blocks.
-    shapes += [(m, n, 256) for m in range(3, 10) for n in (1022, 1024, 1025, 1026, 1028)]
+    shapes += [(m, n, 256) for m in range(1, 10) for n in (1022, 1024, 1025, 1026, 1028, 1032, 1048)]
     # Same accumulator bits when the last tile is repacked for the ring.
     shapes += [(m, 5632, 256) for m in (255, 256, 257, 383, 384, 385)]
     if full:

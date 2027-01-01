@@ -201,6 +201,41 @@ def test_dense_linear():
         for p in [d_x, d_w, d_y, d_ya, d_w8, d_ws]: lib.bc_free(p)
 
 
+def test_exact_fp8_rows():
+    """Odd output size takes the single-channel path for the same dot products."""
+    rng = np.random.default_rng(842)
+    count = 0
+    for n, k in ((1024, 528), (1032, 512), (1536, 5632), (4096, 1536)):
+        x = gpu_upload(f32_to_bf16_u16(rng.normal(0, 0.25, (8, k))))
+        w = gpu_upload(f32_to_bf16_u16(rng.normal(0, 0.15, (n + 1, k))))
+        w8 = lib.bc_alloc((n + 1) * k)
+        scale = lib.bc_alloc((n + 1) * 4)
+        assert w8 and scale
+        assert lib.bc_bf16_to_fp8_rows(w, w8, scale, n + 1, k) == 0
+        for op, dtype, args in [(lib.bc_linear, np.uint16, ()),
+                                (lib.bc_linear_f32, np.uint32, ()),
+                                (lib.bc_linear_clamped_relu2, np.uint16, (16.0,))]:
+            ref = lib.bc_alloc(8 * (n + 1) * np.dtype(dtype).itemsize)
+            assert ref
+            assert op(x, w8, scale, ref, 8, n + 1, k, *args) == 0
+            expected = gpu_download(ref, (8, n + 1), dtype)[:, :n]
+            lib.bc_free(ref)
+            for m in range(1, 9):
+                label = f"{op.__name__} m={m} n={n} k={k}"
+                # Pre-fill with a distinct NaN pattern and check one guard row.
+                buf = np.full((m + 1, n), np.iinfo(dtype).max, dtype=dtype)
+                ptr = gpu_upload(buf)
+                assert op(x, w8, scale, ptr, m, n, k, *args) == 0
+                got = gpu_download(ptr, buf.shape, dtype)
+                lib.bc_free(ptr)
+                assert np.array_equal(got[m], buf[m]), f"{label} wrote beyond batch"
+                assert np.array_equal(got[:m], expected[:m]), f"{label} FP8 dot product changed"
+                count += 1
+        for ptr in (x, w, w8, scale):
+            lib.bc_free(ptr)
+    print(f"PASS {count} exact FP8 vector comparisons including guard rows")
+
+
 # --- 3. Router FP32 GateLinear + sigmoid_bias_topk (512 -> top-10, scale=3.16) ---
 def test_router():
     rng = np.random.default_rng(103)
@@ -494,6 +529,7 @@ def main():
     print("=== BloodChonk sm_121a Kernel Contract Suite ===")
     test_wide_residual()
     test_dense_linear()
+    test_exact_fp8_rows()
     test_router()
     test_gdp()
     test_dsa_sparse_mqa()

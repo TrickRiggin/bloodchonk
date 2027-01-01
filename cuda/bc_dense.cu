@@ -1034,6 +1034,27 @@ static int32_t dispatch_linear(
     }
     if (vectors) {
         if constexpr (IS_FP8) {
+            // Check the candidate rows in one pass over the weights.
+            // Share the same activation lanes across adjacent outputs,
+            // keeping the order of each dot product and warp reduction.
+            if (M >= 5 && M <= 8 && N >= 1024 && N % 8 == 0) {
+                auto exact = [&](auto height) {
+                    constexpr int rows = decltype(height)::value;
+                    constexpr int channels = 4;
+                    constexpr int threads = rows == 5 || rows == 8 ? 128 : 256;
+                    constexpr int cols = channels * (threads / 32);
+                    bc_gemv_channels<rows, channels, false, OUT_F32, APPLY_ACT>
+                        <<<dim3(1, (N + cols - 1) / cols), threads, 0, st>>>(
+                            X, (const uint8_t*)W, W_scale, Y, N, K, clamp_scale, inv_cs, M);
+                    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+                };
+                switch (M) {
+                    case 5: return exact(std::integral_constant<int, 5>{});
+                    case 6: return exact(std::integral_constant<int, 6>{});
+                    case 7: return exact(std::integral_constant<int, 7>{});
+                    case 8: return exact(std::integral_constant<int, 8>{});
+                }
+            }
             // Keep a full 8x2 group when possible. Four channels per
             // warp let us include leftover rows in the same launch.
             if (N >= 1024 && N % 2 == 0 && M % 8 == 0) {
