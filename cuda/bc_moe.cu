@@ -1016,7 +1016,6 @@ static int32_t down_accum(bool grouped,
                     (const uint16_t*)d_w2_u8, (const uint8_t*)d_w2_sf_u8, slots);
         };
         if (m == 1) launch(std::integral_constant<int, 1>{}, std::true_type{});
-        else if (m <= 5) launch(std::integral_constant<int, 1>{}, std::false_type{});
         else launch(std::integral_constant<int, 2>{}, std::false_type{});
     } else if (!bc_wide_suffix && bc_verifying && m >= 24 &&
         topk == 10 && n_latent == 1536 && k_local == 1792) {

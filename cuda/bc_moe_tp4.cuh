@@ -93,7 +93,7 @@ __global__ void __launch_bounds__(512) bc_moe_down_sparse_kernel(
     const uint8_t* __restrict__ scales, float* __restrict__ slots
 ) {
     constexpr int K = 1792, N = 1536;
-    static_assert(!Direct || Rows == 1);
+    static_assert(Rows == 1 || (Rows == 2 && !Direct));
     int u = blockIdx.y;
     if (!Direct && u >= *groups) return;
     int first = Direct ? u : offsets[u];
@@ -103,22 +103,25 @@ __global__ void __launch_bounds__(512) bc_moe_down_sparse_kernel(
     int warp = tid / 32;
     int tile = experts[u] * (N / 32) + blockIdx.x;
     __shared__ float partial[Rows][32][16];
-    for (int start = first; start < end; start += Rows) {
-        int pair[Rows];
+    // The count is uniform across a block. Pairs can share the load
+    // and unpack, while singletons only need the one-row dot product.
+    auto project = [&](auto width, int start) {
+        constexpr int count = decltype(width)::value;
+        int pair[count];
         #pragma unroll
-        for (int b = 0; b < Rows; ++b) {
-            pair[b] = Direct ? start : indices[min(start + b, end - 1)];
+        for (int b = 0; b < count; ++b) {
+            pair[b] = Direct ? start : indices[start + b];
         }
-        float acc[Rows][2] = {};
+        float acc[count][2] = {};
         #pragma unroll 1
         for (int base = 0; base < K; base += 256) {
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 int k = base + (half * 16 + warp) * 8;
-                uint4 x[Rows];
+                uint4 x[count];
                 uint32_t lo = 0, hi = 0;
                 #pragma unroll
-                for (int b = 0; b < Rows; ++b) {
+                for (int b = 0; b < count; ++b) {
                     x[b] = *reinterpret_cast<const uint4*>(acts + pair[b] * K + k);
                     lo |= x[b].x | x[b].y;
                     hi |= x[b].z | x[b].w;
@@ -130,7 +133,7 @@ __global__ void __launch_bounds__(512) bc_moe_down_sparse_kernel(
                 float values[8];
                 bc_decode_octet(raw, values);
                 #pragma unroll
-                for (int b = 0; b < Rows; ++b) {
+                for (int b = 0; b < count; ++b) {
                     float dot = 0;
                     const auto* a = reinterpret_cast<const __nv_bfloat162*>(&x[b]);
                     #pragma unroll
@@ -147,22 +150,29 @@ __global__ void __launch_bounds__(512) bc_moe_down_sparse_kernel(
         // Transpose the remaining partials. XOR permutes the shared
         // memory banks and is undone before the warp reduction.
         #pragma unroll
-        for (int b = 0; b < Rows; ++b) {
+        for (int b = 0; b < count; ++b) {
             partial[b][channel][warp ^ (channel & 15)] = acc[b][0] + acc[b][1];
         }
         __syncthreads();
         #pragma unroll
-        for (int b = 0; b < Rows; ++b) {
+        for (int b = 0; b < count; ++b) {
             int row = tid >> 4, lane = tid & 15;
             float value = partial[b][row][lane ^ (row & 15)];
             #pragma unroll
             for (int delta = 8; delta; delta >>= 1) {
                 value += __shfl_xor_sync(0xffffffff, value, delta, 16);
             }
-            if (!lane && start + b < end) {
+            if (!lane) {
                 slots[pair[b] * N + blockIdx.x * 32 + row] = value;
             }
         }
+    };
+    int start = first;
+    for (; start + Rows <= end; start += Rows) {
+        project(std::integral_constant<int, Rows>{}, start);
         if (start + Rows < end) __syncthreads();
+    }
+    if constexpr (Rows == 2) {
+        if (start < end) project(std::integral_constant<int, 1>{}, start);
     }
 }

@@ -77,8 +77,9 @@ int main() {
             x[p * inputs + k] = __float2bfloat16(k % 91 == p * 4 ? 0.0001f * p : 0.f);
         }
     }
-    // Two groups for one expert. The second group has an odd-sized tail.
-    std::vector<int> expert(pairs, 0), offsets{0, 2, pairs}, indices{3, 1, 2, 4, 0, 10, 6, 9, 8, 7, 5}, groups{2};
+    // One expert with nonconsecutive assignments. Move the group
+    // boundary below to exercise singleton, even, odd and empty groups.
+    std::vector<int> expert(pairs, 0), offsets{0, 0, pairs}, indices{3, 1, 2, 4, 0, 10, 6, 9, 8, 7, 5}, groups{2};
     auto d_w = upload(w);
     auto d_sf = upload(sf);
     auto d_x = upload(x);
@@ -96,7 +97,7 @@ int main() {
     }
     bc_pack_down_kernel<<<channels / 32, 256>>>(d_w, d_sf);
     checked(cudaGetLastError());
-    for (int mode = 0; mode < 3; ++mode) {
+    auto check_decode = [&](int mode) {
         auto actual = out;
         checked(cudaMemcpy(d_out, out.data(), out.size() * sizeof(float), cudaMemcpyHostToDevice));
         dim3 grid(channels / 32, pairs);
@@ -114,10 +115,20 @@ int main() {
         bytes[sizeof(float) * (1 + mode * stride)] ^= 1;
         bytes[sizeof(float) * (channels + 1)] ^= 2;
         int planted = mismatch(expected, actual);
-        std::printf("Kernel %d checked %d channels, %d mismatches, %d of 2 planted faults caught\n",
-                    mode, pairs * channels, bad, planted);
-        if (bad != 0 || planted != 2) return 1;
+        if (bad || planted != 2) {
+            std::fprintf(stderr, "Decode mode %d, split %d, %d mismatches, %d of 2 planted faults caught\n",
+                         mode, offsets[1], bad, planted);
+            return false;
+        }
+        return true;
+    };
+    if (!check_decode(0)) return 1;
+    for (int split = 0; split <= pairs; ++split) {
+        offsets[1] = split;
+        checked(cudaMemcpy(d_offsets, offsets.data(), offsets.size() * sizeof(int), cudaMemcpyHostToDevice));
+        if (!check_decode(1) || !check_decode(2)) return 1;
     }
+    std::puts("Decode FP32 slots, guards and planted faults checked at every group boundary");
     // The prompt path uses the same fine-grained mask across the rows
     // sharing an expert. Compare every FP32 slot to a full tensor-core
     // pass, including scales that can make an individual weight infinite.
