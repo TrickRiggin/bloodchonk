@@ -159,7 +159,7 @@ priv fn append_prefill(
         let chunk = prompt[(pos - base).to_u64()..(pos - base + clen).to_u64()].to_vec()
         let is_last = jobs.is_empty() && pos + clen >= n
         // A 1..8 token suffix of a wide cold chunk needs the same MMA reductions.
-        let wide_tail = clen <= 8 && pos % PREFILL_BASE > 8
+        let wide_tail = clen <= 8 && pos % PREFILL_BASE + clen > 8
         if wide_tail { assert BlCuda.prefill_wide(1) == 0 }
         let cuts = internal_cuts(mut cache, chunk, pos, user_end)
         let .Some(out) = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, false, is_last, cuts, jobs)

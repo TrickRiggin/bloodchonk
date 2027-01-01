@@ -333,6 +333,8 @@ pub struct PrefixCache {
     pub inherited: Vec<EditSample>
     pub ckpt_pos: Vec<i32>
     pub ckpt_slot: Vec<i32>
+    // -1 requests a fresh head. -2 identifies an early system cut
+    // saved with wide projections. A narrow prompt cannot use it.
     pub seed_by_slot: Vec<i32>
     pub versions: Vec<u64>
     pub borrowed_end: u64
@@ -525,11 +527,19 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, user_end: i
         // Preserve prior questions and the start of each answer, including
         // the last row before its closing token moves during an amendment.
         let turn = chunk[i] == INST_START || chunk[i] == INST_END || chunk[i - 1] == INST_END
-        let boundary = amend || pos % PREFIX_STRIDE == 0 || chunk[i - 1] == SYS_END || turn
-        if boundary && (pos % PREFILL_BASE > 9 || pos % PREFILL_BASE == 0) {
+        // The user opener typically follows the end of a system
+        // message. With a tiny header the extra row can be a sizable
+        // fraction of the next question. Record it only for wide inputs.
+        let opener = pos <= 10 && i >= 2 && chunk[i - 1] == INST_START && chunk[i - 2] == SYS_END
+        let boundary = amend || pos % PREFIX_STRIDE == 0 || chunk[i - 1] == SYS_END || turn || opener
+        // An entire system message can fit in the first nine tokens.
+        // Only save it from a full-width input, including the shifted
+        // MTP projection. Carry this distinction across a bank fork.
+        let early = pos <= 9 && (chunk[i - 1] == SYS_END || opener) && pos0 + chunk.len().to_i32() > 9
+        if boundary && (pos % PREFILL_BASE > 9 || pos % PREFILL_BASE == 0 || early) {
             if chunk[i - 1] == SYS_END { c.system_end = pos }
             if i.to_i32() == last_user { c.user_start = pos }
-            let _ = prefix_reserve(mut c, pos, -1)
+            let _ = prefix_reserve(mut c, pos, if early { -2 } else { -1 })
         }
     }
     // Reserve first. A later position can evict an earlier one even
@@ -581,9 +591,12 @@ priv fn match_history(c: PrefixCache, prompt: Vec<i64>, samples: bool) -> Prefix
         lcp += 1
     }
     let best: i32 = 0
-    for pos in c.ckpt_pos {
+    for i in 0..c.ckpt_pos.len() {
+        let pos = c.ckpt_pos[i]
         if pos > lcp { break }
-        if usable_checkpoint(pos, n) { best = pos }
+        if pos <= 9 && c.seed_by_slot[c.ckpt_slot[i].to_u64()] == -2 {
+            if n > 9 { best = pos }
+        } else if usable_checkpoint(pos, n) { best = pos }
     }
     let sample = 0u64
     if samples {

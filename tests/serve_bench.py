@@ -198,6 +198,41 @@ def alternating_sheets():
             yield f"{name}-{i+1}", [{"role": "system", "content": body}, ask_order(number)], 512, codes[number]
 
 
+def short_systems():
+    """Sixteen headers per template boundary from four to nine Tekken tokens."""
+    langs = "French English German Spanish Italian Japanese Chinese Korean Polish Danish Dutch Russian Arabic Hindi Swedish Turkish".split()
+    short = "French English German Spanish Italian Japanese Chinese Dutch Russian Hindi Latin Thai Direct Simple Brief Short"
+    five = "French. English. German. Spanish. Italian. Japanese. Chinese. Korean Polish Danish Dutch. Russian. Arabic Hindi. Turkish Greek"
+    headers = [(4, short.split()), (5, five.split())]
+    six = []
+    for lang in langs[:12]:
+        if lang in ("Korean", "Polish", "Danish"):
+            six.append(f"{lang}.")
+        six.append(f"Use {lang}.")
+    headers.append((6, six + ["Arabic."]))
+    headers.append((7, [f"Write in {lang}." for lang in langs[:14]] + ["Swedish.", "Write in Swedish."]))
+    headers.append((8, [f"Write only in {lang}." for lang in langs]))
+    forms = ("Always reply only in {}.", "Use plain and simple {}.", "Use {} for each answer.")
+    headers.append((9, [form.format(lang) for lang in langs[:6] for form in forms][:16]))
+    questions = [
+        "Describe why a kite can fly.", "Explain the tides in one sentence.",
+        "Summarize this for a child: a flashing blue light means wait.",
+        "What is the first month of spring in the southern hemisphere?",
+        "Give me three good names for a coffee shop.", "Translate the word apple.",
+        "Can I paint a plastic box?", "Why do we hear thunder after lightning?",
+        "Write a polite email explaining that your train is late.",
+        "Compare mountains and hills in a few words.", "Name one example of a renewable material.",
+        "Tell me why a plane looks so small when it is up in the sky.",
+    ]
+    rng = random.Random(577)
+    pairs = [(cut, system) for cut, group in headers for system in group]
+    rng.shuffle(pairs)
+    for i, (cut, system) in enumerate(pairs, 1):
+        for turn, question in enumerate(rng.sample(questions, 4)):
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": question}]
+            yield f"header-{cut}-{i}-{turn}", messages, 2, None
+
+
 def amended_orders(sheets=16):
     """Correct actual pickup codes at different places in the same lists."""
     records = []
@@ -459,6 +494,8 @@ if __name__ == "__main__":
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
                        help="open dispatch sheets (default 8) and return for a different code on each")
+    suite.add_argument("--short-systems", action="store_true",
+                       help="send four different questions under each of 96 short system messages")
     suite.add_argument("--amend-orders", type=int, nargs="?", const=16, metavar="SHEETS",
                        help="correct codes near the end, middle and earlier in each sheet, then retry")
     suite.add_argument("--restore-orders", action="store_true",
@@ -518,6 +555,8 @@ if __name__ == "__main__":
         rows = amended_orders(args.amend_orders)
     elif args.restore_orders:
         rows = restored_orders()
+    elif args.short_systems:
+        rows = short_systems()
     elif args.retry_starts:
         rows = retry_starts()
     elif args.revisions:
@@ -569,7 +608,10 @@ if __name__ == "__main__":
                         raise AssertionError(f"{name} changed the first visible piece")
                 elif key in body_checks and result["sha256"] != body_checks[key]["sha256"]:
                     raise AssertionError(f"{name} changed the complete response")
-            if args.trim_orders or args.alternate_orders:
+            if args.short_systems and (result["pieces"] != 1 or result["finish"] != "length"):
+                raise AssertionError(f"{name} expected one visible piece after the reasoning marker")
+            if (args.trim_orders or args.alternate_orders or args.amend_orders
+                    or (args.restore_orders and not name.startswith("away-"))):
                 # Reopening the full sheet must reproduce the complete stream,
                 # including the reasoning preceding the six-letter answer.
                 key = messages[0]["content"], messages[1]["content"]

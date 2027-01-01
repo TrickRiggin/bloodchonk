@@ -1278,6 +1278,48 @@ pub fn state_cases(
     for i in 1..size.to_u64() { stream.push((2000 + ((i * 293 + 137) % 41257)).to_i64()) }
     stream[2176] = SYS_END
     stream[2255] = INST_START
+    // A short system message precedes two different questions. Compare
+    // both continuations with a fresh prefill. The early checkpoint must
+    // never satisfy a short prompt, even one ending at that exact row.
+    let systems = 0i32
+    for variant in 0..12u64 {
+        let cut = 4 + (variant % 6).to_i32()
+        let opener = variant >= 6
+        let shared = if opener { cut + 1 } else { cut }
+        for j in 0..banks.len() {
+            prefix_cache_clear(mut banks[j])
+            banks[j].last_use = 0
+        }
+        let lengths: Vec<i32> = [32, 10, 11, 15, 18, 19, 33, 124, 9, cut, cut, 15, 16]
+        for step in 0..lengths.len() {
+            let n = lengths[step]
+            let pr = stream[0..n.to_u64()].to_vec()
+            pr[1] = SYS_START
+            pr[cut.to_u64() - 1] = SYS_END
+            // Force a divergence at exactly the boundary. Use the same
+            // 9-token input for the first two narrow cases when cut = 9.
+            if n > cut && opener { pr[cut.to_u64()] = INST_START }
+            if n > shared { pr[shared.to_u64()] = 1122 + step.to_i64() }
+            let want = if step == 0 || step == 8 || (step == 9 && cut < 9) { 0 }
+                       else if n > 9 { shared } else { cut }
+            let slot = prefix_select(mut banks, states, pr, systems.to_u64() + 1)
+            let hit: i32 = 0
+            let ref_hit: i32 = 0
+            let st = states[slot]
+            let seed = lockstep_prefill(w, st, mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+            let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut ref_hit)
+            if hit != want || seed != expected || ref_hit != 0 {
+                fail LoadError { msg: "short system mismatch cut=$cut shared=$shared step=$step hit=$hit want=$want" }
+            }
+            check_live_state(st, gold, no_cache, d_h, anchor, n, prime)?
+            systems += 1
+        }
+    }
+    if w.rank == 0 { std.sys.Stdio.write_out("SHORT_SYSTEM_PASS cases=$systems\n")? }
+    for j in 0..banks.len() {
+        prefix_cache_clear(mut banks[j])
+        banks[j].last_use = 0
+    }
     let lens: Vec<i32> = [
         1, 5, 8, 9, 10, 33, 1024, 1025, 1028, 1032, 1033, 1034, 1041, 1050,
         2049, 2329, 2177, 2255, 2329, 2329, 2329, 4095, 4096, 4097, 4104, 4105, 4106,

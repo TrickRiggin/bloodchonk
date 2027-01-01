@@ -318,7 +318,7 @@ The old answer supplies no prompt tokens, model state or trusted predictions. An
 
 We varied the proposal strategy over 24 dispatch edits and 24 other revisions. Each method used the same warm prompt with the exact-retry marker and guesses cleared. We alternated the order and ran each method twice with a 192-token budget. All 61,760 output IDs across five methods agreed. Counting decode after the prompt seed, the selected method improved throughput from 78.07 to 84.19 tokens/s (**7.84%**, 41 of 48 inputs faster). The 95% bootstrap interval across prompts was 5.84–10.02%. This measures edits with a previous answer available.
 
-We then served 24 new pairs through the HTTP endpoint, with a budget of 384 tokens per request. The second request either amended a few words or changed tasks under the same system message. In these two builds four returns had no reusable checkpoint. Every streamed fragment, finish reason and prompt hit length matched across the 48 requests.
+We then served 24 new pairs through the HTTP endpoint, with a budget of 384 tokens per request. The second request either amended a few words or changed tasks under the same system message. In these two builds four returns had no reusable checkpoint. A subsequent [short system message test](docs/cache.md#a-short-system-message-shared-by-different-questions) recovered all four. Repeating the 48 requests gave 24/24 return hits with the same complete streams and 13,061 generated tokens. Every streamed fragment, finish reason and prompt hit length matched across the 48 requests.
 
 | Return visits only | Requests | Previous tokens/s | Revised tokens/s | Faster requests |
 |---|---:|---:|---:|---:|

@@ -691,7 +691,9 @@ priv fn archive_samples(pool: PrefixOverflow, c: PrefixCache, replacing: bool, b
         for j in 0..c.ckpt_pos.len() {
             let pos = c.ckpt_pos[j]
             let slot = c.ckpt_slot[j].to_u64()
-            if pos == branch || pos.to_u64() == c.tokens.len() || slot >= c.max_ckpts.to_u64() { continue }
+            // An early system point is valid only for a wide input.
+            // The optional archive index has no projection metadata.
+            if pos <= 9 || pos == branch || pos.to_u64() == c.tokens.len() || slot >= c.max_ckpts.to_u64() { continue }
             let addr = checkpoint_at(c, slot, 0).conv
             result.push(EditSample {
                 pos: pos, bank: i, slot: slot, conv: addr, ready: true, version: c.versions[slot],

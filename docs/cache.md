@@ -14,9 +14,30 @@ The four ranks make the same placement decisions using the prompt IDs, checkpoin
 
 ## Why a few prompt tokens may be reread
 
-A checkpoint records the convolution and recurrent tensors, the final hidden row and a seed when one is available. The attention rows up to that point are already present. Very short final chunks use a different reduction order than a longer prompt. A checkpoint from the first nine positions of a 1,024-row block is therefore eligible only when the request ends at that exact position. This also protects the one-row shift in the draft model.
+A checkpoint records the convolution and recurrent tensors, the final hidden row and a seed when one is available. The attention rows up to that point are already present. Very short final chunks use a different reduction order than a longer prompt. A checkpoint from a short final chunk ending within the first nine positions of a 1,024-row block is eligible only when the new request ends at that exact position. This also protects the one-row shift in the draft model.
 
 An exact retry can propose previously verified token IDs to the target. For an edit, the server can also search the previous response after the new continuation has matched at least four tokens. It first asks the neural draft for up to three guesses and requires agreement before extending the proposal with a matching passage. A repeated passage in the current request takes precedence. A disagreement always ends the accepted run at the target’s first different token.
+
+### A short system message shared by different questions
+
+A header such as “Write in French.” can end inside the first nine positions. A full prompt of ten or more tokens uses the wide projection there. The server now labels a saved system boundary with this information and, when present, also saves the following user opener. A new question can use the point only if the prompt is wide too. A fork preserves this distinction. The compact pool skips the special early cuts because its optional edit positions do not carry that information.
+
+The state test varies the system boundary from four to nine, with and without the shared opener. It compares the model tensors with a fresh pass after length changes, including a switch to a short prompt. Merely getting the next token right would miss some errors.
+
+The client tested 96 different short instructions, each with four questions. Prompts had 11–27 tokens. The two-token limit allowed the reasoning marker and one visible piece. These times measure the start of reasoning. The client did not wait for an answer. FP8 and speculation were enabled with 8,192 positions, eight histories and 512 MiB per rank. Run each pass on a fresh server.
+
+| Shared prefix | Hits on 288 returns | Median first text | 95th percentile |
+| --- | ---: | ---: | ---: |
+| Existing checkpoints only | 13 | 106.11 ms | 121.11 ms |
+| Also save the system boundary | 288 | 92.07 ms | 104.05 ms |
+| Include the following user opener | 288 | 89.66 ms | 101.24 ms |
+
+All 384 streamed pieces matched. The last version was faster on 282 of 288 returns against the first and 239 against the second. The 13 original hits came from an existing checkpoint at position ten. The 96 cold opens took 106.31 and 105.65 ms on the first and last builds.
+
+```sh
+python3 tests/serve_bench.py --short-systems > /tmp/bloodchonk-headers.jsonl
+python3 tests/serve_bench.py --short-systems --reference /tmp/bloodchonk-headers.jsonl
+```
 
 ### When an archived document gets one token shorter
 
