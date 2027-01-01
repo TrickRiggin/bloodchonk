@@ -8,7 +8,7 @@ from pathlib import Path
 # Captured from 47e7088 with speculation disabled. Each digest covers one
 # comma-separated list of decimal token IDs, including the seed, no trailing
 # comma or newline. All warmups generate 96 tokens. For "long", use 120 on
-# every measured case so the final prompt fits the original replay buffer.
+# every measured case. Use "long128" here to check a 128-token long run.
 REFERENCE = {
     "standard": {
         "warmup": (96, "5872dac3cd83a9258cf2ba36a3a8bce3e62bd467af27a4551c2d49017df57729"),
@@ -45,6 +45,21 @@ REFERENCE = {
 }
 
 
+# Same original, plain greedy target. For the last case only, allocate
+# 132,096 places on the reference side to keep its eight spare positions.
+# The engine under test uses 131,072 for the whole suite.
+REFERENCE["long128"] = {
+    "ctx64": REFERENCE["long"]["ctx64"],
+    "ctx1021": (128, "1629535811b67507d7cc067bf50f900f296b293b2fa556e172afeeae1995f62c"),
+    "ctx1025": (128, "09020ec9ee305bcc5f595149ae49d2d079c0ea74d000f2565e2533b93482fc2c"),
+    "ctx4096": (128, "0abbc36426c964c37d0a78847b51874beaecf1d66f02819a80a1aed41307b276"),
+    "ctx16384": (128, "4529683f8416b265c5b1cef775a58d7143fd204fb020d47ea3ca9f47e128428c"),
+    "ctx32768": (128, "d1aa86feb5b8fe9973fd9c635d51538c80ac5d6030187d318939e3d948ffdfda"),
+    "ctx65536": (128, "e910e09b6d4671aa350c6bb19b74e964058b9116c41c7c0185f33d2f950afd84"),
+    "ctx130944": (128, "73bf22db9d15dd4106d4a4c668f7ddc195362e5bc1b4f6f8caa4f52345e39a62"),
+}
+
+
 def check(suite, lines):
     """Check every pass and reject missing cases, mismatches and duplicate rows."""
     expected = REFERENCE["standard" if suite == "retry" else suite]
@@ -64,7 +79,10 @@ def check(suite, lines):
                 raise ValueError(f"invalid decode mode {key}")
             measured.add(key)
             retry = suite == "retry" and count > 1
-            hit = int(metrics["prompt"]) if retry else 0
+            prompt = int(metrics["prompt"])
+            if name.startswith("ctx") and prompt != int(name[3:]):
+                raise ValueError(f"unexpected prompt length for {key}")
+            hit = prompt if retry else 0
             if int(metrics["hit"]) != hit or (int(metrics["retry_rounds"]) > 0) != retry:
                 raise ValueError(f"unexpected cache behavior for {key}")
             if int(metrics["gen"]) + 1 != expected[name][0]:
@@ -85,7 +103,7 @@ def check(suite, lines):
         raise ValueError(f"missing token IDs for {sorted(measured - seen)}")
     if missing := expected.keys() - passes.keys():
         raise ValueError(f"missing speculative output for {sorted(missing)}")
-    warmup = "ctx64" if suite == "long" else "warmup"
+    warmup = "ctx64" if suite in ("long", "long128") else "warmup"
     if passes[warmup] != {1}:
         raise ValueError("expected one warmup")
     plain = {key[0] for key in seen if key[2] == "false"}
