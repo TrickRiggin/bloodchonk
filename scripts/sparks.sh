@@ -5,8 +5,6 @@ set -euo pipefail
 LOCAL_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPARKS=(willow magnolia cypress maple)
 
-CUDA_SRCS="cuda/bc_fabric.cu cuda/bc_mem.cu cuda/bc_resid.cu cuda/bc_dense.cu cuda/bc_gdp.cu cuda/bc_attn.cu cuda/bc_moe.cu"
-
 sync_one() {
   local h="$1"
   ssh -o BatchMode=yes "$h" "mkdir -p ~/bloodchonk/cuda/build"
@@ -33,6 +31,32 @@ sync_all() {
   wait_all
 }
 
+# Use the same per-file compilation and fixed link order on every rank.
+build_one() {
+  ssh -o BatchMode=yes "$1" 'bash -s' <<'EOF'
+set -euo pipefail
+export PATH="$HOME/.blood/bin:/usr/local/cuda/bin:$PATH" LC_ALL=C
+cd ~/bloodchonk
+mkdir -p cuda/build
+objects=()
+jobs_to_wait=()
+for unit in fabric mem resid dense gdp attn moe; do
+  objects+=("cuda/build/$unit.o")
+  nvcc -O3 -arch=sm_121a -Xcompiler -fPIC -Xptxas -v -c "cuda/bc_$unit.cu" -o "cuda/build/$unit.o" &
+  jobs_to_wait+=($!)
+done
+# Never link a stale object when any of the parallel compiles failed.
+failed=0
+for pid in "${jobs_to_wait[@]}"; do
+  if ! wait "$pid"; then failed=1; fi
+done
+if ((failed)); then exit 1; fi
+nvcc -arch=sm_121a -shared "${objects[@]}" -o cuda/build/libbloodchonk_cuda.so -libverbs -lcudart
+blood build --release -o bloodchonk_bin
+echo "[$(hostname)] BUILD_OK"
+EOF
+}
+
 cmd="${1:-sync}"
 shift || true
 
@@ -43,16 +67,7 @@ case "$cmd" in
     ;;
   build-willow)
     sync_one willow
-    ssh -o BatchMode=yes willow "bash -s" <<EOF
-set -euo pipefail
-export PATH="\$HOME/.blood/bin:/usr/local/cuda/bin:\$PATH"
-cd ~/bloodchonk
-mkdir -p cuda/build
-nvcc -O3 -arch=sm_121a -Xcompiler -fPIC -shared -Xptxas -v \
-  $CUDA_SRCS -o cuda/build/libbloodchonk_cuda.so -libverbs -lcudart
-blood build --release -o bloodchonk_bin
-echo "[willow] BUILD_OK"
-EOF
+    build_one willow
     ;;
   test-kernels)
     sync_one willow
@@ -82,16 +97,7 @@ EOF
   build)
     sync_all
     for h in "${SPARKS[@]}"; do
-      ssh -o BatchMode=yes "$h" "bash -s" <<EOF &
-set -euo pipefail
-export PATH="\$HOME/.blood/bin:/usr/local/cuda/bin:\$PATH"
-cd ~/bloodchonk
-mkdir -p cuda/build
-nvcc -O3 -arch=sm_121a -Xcompiler -fPIC -shared -Xptxas -v \
-  $CUDA_SRCS -o cuda/build/libbloodchonk_cuda.so -libverbs -lcudart
-blood build --release -o bloodchonk_bin
-echo "[\$(hostname)] BUILD_OK"
-EOF
+      build_one "$h" &
       jobs_to_wait+=($!)
     done
     wait_all
