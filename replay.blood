@@ -947,14 +947,19 @@ priv fn check_archived_marker(
     // Force all three backup sizes. The short, striped and no-padding
     // fixtures still compare all recurrent, hidden and attention bytes.
     let tight = if prime { 183i32 } else { 199i32 }
-    for n in [33i32, 255, 128, 256, tight, 126] {
+    for n in [33i32, 255, 128, 256, tight, 126, 127, 124, 125] {
         let states: Vec<KvState> = []
         let banks: Vec<PrefixCache> = []
         let backup = n != 33 && n != 255
-        let single = n == 126
+        // A request that stops at the seed has no post-marker state.
+        // At 127 rows copy its terminal. At 124 and 125 the bank is
+        // full, so leave it in place through one short replacement.
+        let in_place = n == 124 || n == 125
+        let seed_only = n == 127 || in_place
+        let single = n == 126 || seed_only
         // Two slots leave no space for a two-slot backup after saving
         // the prompt, so the gap and its eviction are exercised too.
-        let slots = if single { 3i32 } else if backup { 24i32 } else { 2i32 }
+        let slots = if n == 126 { 3i32 } else if backup && !in_place { 24i32 } else { 2i32 }
         allocate_histories(mut banks, mut states, 1, slots, 129, 516, w.tp_size, prime)
         // With two occupied records, the first one consumes half
         // the budget. The second has to drop its optional checkpoint.
@@ -965,16 +970,18 @@ priv fn check_archived_marker(
         let pool = create_overflow(size, b_pf.idx_scores, b_pf.scratch_bytes)
         share_checkpoints(mut pool, banks)
         let prior: Vec<i32> = []
-        for i in 0..6u64 {
-            let pr = stream[0..n.to_u64()].to_vec()
+        let rounds = if in_place { 4u64 } else { 6u64 }
+        for i in 0..rounds {
+            let rows = if in_place && i == 2 { 33i32 } else { n }
+            let pr = stream[0..rows.to_u64()].to_vec()
             pr[1] = if backup && i == 0 { 11929i64 } else { 11927 + (i % 2).to_i64() }
-            // One system boundary on the first stride leaves exactly
-            // one spare slot. A closing instruction would also request
-            // the nearby edit checkpoints.
-            if single { pr[63] = SYS_END }
-            else if backup { pr[n.to_u64() - 1] = INST_END }
+            // For terminal-only checks, keep just a system boundary
+            // and the last row. The short replacement only uses slot 0.
+            if single {
+                if rows == n { pr[63] = SYS_END }
+            } else if backup { pr[n.to_u64() - 1] = INST_END }
             let returning = if backup { i >= 3 } else { i >= 2 }
-            let displaced = i == 4 && (n == 33 || backup)
+            let displaced = (i == 4 && (n == 33 || backup)) || (i == 3 && n == 124)
             let wanted = if returning { n } else { 0i32 }
             if returning {
                 if backup {
@@ -984,6 +991,9 @@ priv fn check_archived_marker(
                     let .Some(saved) = entry.retry else { assert false; return }
                     let count = if single { 1u64 } else if n == tight { 3u64 } else { 2u64 }
                     assert saved.slots == count && (saved.tail == 0) == (single || n == tight)
+                    if in_place {
+                        assert saved.slot == 1 && retry_live(saved, banks[0])
+                    }
                     if displaced {
                         // Each part of a backup can be reclaimed separately.
                         let k = if n == 128 || single { 0u64 } else if n == 256 { 1u64 } else { 2u64 }
@@ -1005,12 +1015,19 @@ priv fn check_archived_marker(
             }
             let dst = select_prefix(mut banks, states, pr, i + 1, mut pool, mut prior)
             assert dst == 0 && pool.restored == returning
-            let live = request_state(mut banks, states, dst, n + 1, mut pool)
+            let live = request_state(mut banks, states, dst, rows + 1, mut pool)
             let hit = 0i32
             let seed = lockstep_prefill(w, live, mut banks[dst], b1, b_pf, plan, pr, prime, d_h, mut hit)
             let unused = 0i32
             let ref = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut unused)
             assert seed == ref && unused == 0 && hit == wanted
+            if seed_only {
+                assert banks[dst].marker_seed < 0
+                check_live_state(live, gold, no_cache, d_h, anchor, rows, prime)?
+                park_state(banks[dst], states[dst], live)
+                cases += 1
+                continue
+            }
             // A previous draft is an untrusted guess. Spoil its first
             // token before restoring the independent marker checkpoint.
             let had_marker = banks[dst].marker_seed >= 0

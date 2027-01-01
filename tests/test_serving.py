@@ -217,15 +217,15 @@ def exercise(url, context, histories, full_context, overflow_mib=0):
         for full, final in zip(branches, choices):
             assert chat("at-limit-retry", full, context, context, count=16) == final
 
-        # Promote the largest possible prompt twice after packing it.
-        # One record needs the terminal TP4 checkpoint, 12 attention layers
-        # and (when enabled) the shifted draft rows. At 128K this exercises
-        # two consecutive restores of >1 GiB from four packed quarters.
+        # Push out the oldest full branch. Restoring it displaces the
+        # next one, so one packed record suffices for a complete rotation.
+        # None of these prompts had space for a post-marker checkpoint.
+        # Require a full hit and compare the actual answer on every turn.
         packed = 14_808_064 + 165 * (13 * context - 1)
         if overflow_mib * 2**20 >= packed:
             chat("push-full-out", [user("Make room for a new conversation.")], 0, count=1)
-            for i in range(min(histories, 2)):
-                assert chat("restore-full", branches[i], context, context, count=16) == choices[i]
+            for i, full in enumerate(branches):
+                assert chat("restore-full", full, context, context, count=16) == choices[i]
     post(url, question, 0, status=400)
     invalid = post(url, [user(" north" * (context-2))], 1, status=400)
     assert str(context+1) in invalid["error"]["message"]
