@@ -15,6 +15,7 @@ pub struct PoolSpan {
 pub struct PackedPrefix {
     pub spans: Vec<PoolSpan>
     pub marker: PoolSpan
+    pub marker_seed: i32
     pub retry: Option<RetryCopy>
     pub samples: Vec<EditSample>
     pub last_use: u64
@@ -657,7 +658,7 @@ priv fn backup_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u
 
 priv fn park_marker(pool: PrefixOverflow, c: PrefixCache, st: KvState, n: u64, terminal: bool)
     -> PoolSpan needs { BlCuda } {
-    if terminal && c.has_marker {
+    if terminal && c.marker_seed >= 0 {
         let bytes = marker_bytes(c, st)
         if spare_span(pool, bytes, true) is .Some(span) {
             transfer_marker(pool_ptr(pool, span), c, st, n, false)
@@ -771,7 +772,7 @@ priv fn store_prefix(mut pool: PrefixOverflow, mut c: PrefixCache, st: KvState,
     // Copies in unused checkpoint slots survive unrelated compact
     // promotions. A gap in the compact pool itself can be short lived.
     let retry: Option<RetryCopy> = .None
-    if replacing && loan == 0 && c.has_marker && !pool.arrays.is_empty() {
+    if replacing && loan == 0 && c.marker_seed >= 0 && !pool.arrays.is_empty() {
         let rows = marker_bytes(c, st) - unit
         let tail = if main == bytes { record_padding(pool, spans, main, rows) } else { 0u64 }
         retry = backup_retry(pool, mut c, st, n, slot, tail, branch > 0 && bytes == main)
@@ -780,7 +781,7 @@ priv fn store_prefix(mut pool: PrefixOverflow, mut c: PrefixCache, st: KvState,
                  else { park_marker(pool, c, st, n, branch == 0 || bytes > main) }
     let samples = archive_samples(pool, c, replacing, branch)
     pool.entries.push(PackedPrefix {
-        samples: samples, marker: marker, retry: retry, spans: spans, last_use: c.last_use,
+        samples: samples, marker: marker, marker_seed: c.marker_seed, retry: retry, spans: spans, last_use: c.last_use,
         bytes: bytes, main_bytes: main, seed: c.seed_by_slot[slot],
         branch: branch, branch_seed: c.seed_by_slot[branch_slot], tokens: c.tokens.clone(),
         retry_draft: c.retry_draft.clone(),
@@ -897,7 +898,8 @@ pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, mut c: Pref
     if saved {
         assert c.ckpt_pos[c.ckpt_pos.len() - 1].to_u64() == n
         transfer_marker(marker, c, st, n, true)
-        c.has_marker = true
+        assert entry.marker_seed >= 0 && entry.marker_seed < VOCAB
+        c.marker_seed = entry.marker_seed
     }
     c.tokens = entry.tokens
     c.retry_draft = entry.retry_draft
@@ -1033,7 +1035,7 @@ pub fn request_state(mut banks: Vec<PrefixCache>, states: Vec<KvState>, bank: u6
     let limit = states[work].max_ctx
     assert bank != work && end <= limit
     if pool.workspace == bank + 1 { return kv_view(states[work]) }
-    let marker = banks[bank].has_marker
+    let marker = banks[bank].marker_seed >= 0
     if active_window(pool, bank, states[bank], limit) is .Some(live) {
         if end <= live.max_ctx { return live }
         // The requested output budget has grown beyond this view.
@@ -1057,6 +1059,6 @@ pub fn request_state(mut banks: Vec<PrefixCache>, states: Vec<KvState>, bank: u6
 
 pub fn park_state(c: PrefixCache, storage: KvState, live: KvState) needs { BlCuda, BlFabric } {
     if live.dsa_kv[0] != storage.dsa_kv[0] {
-        resident_rows(storage, live, c.tokens.len(), c.has_marker, false)
+        resident_rows(storage, live, c.tokens.len(), c.marker_seed >= 0, false)
     }
 }

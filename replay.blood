@@ -84,7 +84,7 @@ pub fn replay_one(
             let i = pass.to_u64()
             stats.prior[i] = (stats.prior[i] + 1) % VOCAB
         }
-        cache.has_marker = false
+        cache.marker_seed = -1
         cache.retry_draft = []
     }
     if label == "changed" {
@@ -430,7 +430,7 @@ priv fn check_pressure(
         let prior: Vec<i32> = []
         let slot = select_prefix(mut banks, states, pr, 9, mut pool, mut prior)
         assert pool.restored && banks[slot].ckpt_pos.len() == 1
-        assert banks[slot].ckpt_pos[0] == 1000 && !banks[slot].has_marker
+        assert banks[slot].ckpt_pos[0] == 1000 && banks[slot].marker_seed < 0
         let seed = lockstep_prefill(w, states[slot], mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
         assert banks[slot].retry_draft.is_empty() == (id < 3342)
         let unused = 0i32
@@ -545,8 +545,8 @@ priv fn check_lending(
     }
     assert pool.free.is_empty() && banks[0].max_ckpts == keep
     let probe = stream[0..61].to_vec()
-    let _ = lockstep_prefill(w, states[0], mut banks[0], b1, b_pf, plan, probe, prime, d_h, mut hit)
-    marker_state(mut banks[0], states[0], d_h, false)
+    let probe_id = lockstep_prefill(w, states[0], mut banks[0], b1, b_pf, plan, probe, prime, d_h, mut hit)
+    save_marker(mut banks[0], states[0], d_h, probe_id)
     for i in 0..count {
         let index = (37 * i + 5) % pool.entries.len()
         let pr = pool.entries[index].tokens.clone()
@@ -564,7 +564,7 @@ priv fn check_lending(
     reclaim_slots(mut pool, mut banks[0], 0)
     assert banks[0].max_ckpts == slots && pool.capacity == budget && pool.windows.is_empty()
     assert pool.free.len() == 1 && pool.free[0].offset == 0 && pool.free[0].bytes == budget
-    marker_state(mut banks[0], states[0], d_h, true)
+    assert restore_marker(banks[0], states[0], d_h) == probe_id
     let _ = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, probe, prime, anchor, mut hit)
     check_live_state(states[0], gold, no_cache, d_h, anchor, 61, prime)?
     if w.rank == 0 { std.sys.Stdio.write_out("LENDING_TEST_PASS records=$count bytes=$room slots=$slots\n")? }
@@ -711,7 +711,7 @@ pub fn check_marker_return(world: i32, prime: bool) needs { BlCuda, BlFabric } f
         assert BlCuda.copy_d2d(full.mtp_kv + 254 * kv, pattern, kv) == 0
         assert BlCuda.copy_d2d(full.mtp_idx_k + 254 * ix, pattern, ix) == 0
     }
-    banks[source].has_marker = true
+    banks[source].marker_seed = 42
     park_state(banks[source], states[source], full)
 
     let back = select_prefix(mut banks, states, root, 2, mut pool, mut prior)
@@ -730,7 +730,7 @@ pub fn check_marker_return(world: i32, prime: bool) needs { BlCuda, BlFabric } f
     let sibling = request_state(mut banks, states, child, 120, mut pool)
     assert sibling.max_ctx == 129
     let parent = select_prefix(mut banks, states, original, 4, mut pool, mut prior)
-    assert parent == source && banks[parent].has_marker
+    assert parent == source && banks[parent].marker_seed == 42
     let live = request_state(mut banks, states, parent, 256, mut pool)
     for j in 0..N_DSA.to_u64() {
         raw_equal(live.dsa_kv[j] + 255 * kv, pattern, kv, "parent marker KV")?
@@ -1011,10 +1011,18 @@ priv fn check_archived_marker(
             let unused = 0i32
             let ref = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut unused)
             assert seed == ref && unused == 0 && hit == wanted
+            // A previous draft is an untrusted guess. Spoil its first
+            // token before restoring the independent marker checkpoint.
+            let had_marker = banks[dst].marker_seed >= 0
+            if had_marker && prime {
+                assert !banks[dst].retry_draft.is_empty()
+                banks[dst].retry_draft[0] = (banks[dst].marker_seed + 1) % VOCAB
+            }
             let stats = new_stats()
             let fresh = new_stats()
             // The state test fixes this input token, independent of the
-            // synthetic prompt's prediction. Both paths run the same head.
+            // synthetic prompt's prediction. Compare any saved seed
+            // with a fresh projection, even after spoiling the draft.
             let pos = n
             let tok = THINK_START
             let ids = lockstep_decode_round(w, live, b1, b1, plan, prime, 1, d_h,
@@ -1024,8 +1032,12 @@ priv fn check_archived_marker(
             let expected = lockstep_decode_round(w, gold, b1, b1, plan, prime, 1, anchor,
                 mut no_cache, mut fresh, mut ref_pos, mut ref_tok)
             if ids[0] != expected[0] || pos != n + 1 || ref_pos != pos || tok != ref_tok ||
+               had_marker != stats.marker_hit || banks[dst].marker_seed != expected[0] ||
+               (prime && banks[dst].retry_draft[0] != expected[0]) ||
                stats.marker_hit != (returning && !displaced && !single) || fresh.marker_hit {
-                fail LoadError { msg: "archived marker $i for $n tokens" }
+                let got = ids[0]
+                let want = expected[0]
+                fail LoadError { msg: "archived marker $i for $n tokens, got $got expected $want" }
             }
             check_live_state(live, gold, no_cache, d_h, anchor, n + 1, prime)?
             park_state(banks[dst], states[dst], live)
@@ -1313,7 +1325,7 @@ pub fn state_cases(
         let draft = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 128, true,
                                d_h, "cross", 1)?
         compare_ids(plain, draft, "cross")?
-        if draft[0] == THINK_START { assert banks[0].has_marker }
+        if draft[0] == THINK_START { assert banks[0].marker_seed == draft[1] }
         let retry = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, cross, 128, true,
                                d_h, "cross", 2)?
         compare_ids(plain, retry, "marker retry")?

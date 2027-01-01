@@ -188,7 +188,13 @@ priv fn cmd_prefill(
     assert d_h_anchor != 0
 
     if validate {
-        state_cases(w, b1, b_pf, plan, d_h_anchor, run_mtp)?
+        state_cases(w, b1, b_pf, plan, d_h_anchor, run_mtp) catch {
+            LoadError { msg } => {
+                std.sys.Stdio.write_out("State check failed on rank $rank. $msg\n")?
+                fail LoadError { msg: msg }
+            },
+            other => fail other,
+        }
         assert BlCuda.free(d_h_anchor) == 0
         free_prefix_cache(cache)
         free_work_bufs(b1); free_work_bufs(b_pf)

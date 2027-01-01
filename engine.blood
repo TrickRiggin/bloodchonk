@@ -338,7 +338,7 @@ pub struct PrefixCache {
     pub retain_slot: Vec<bool>
     pub system_end: i32
     pub user_start: i32
-    pub has_marker: bool
+    pub marker_seed: i32   // -1 means no usable post-marker state
     // Optional token guesses for an identical greedy retry. They follow
     // the prefill seed and are never used as verified state or output.
     pub retry_draft: Vec<i32>
@@ -371,7 +371,7 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
         retained: 0, retain_slot: [],
         system_end: 0,
         user_start: 0,
-        has_marker: false, retry_draft: [],
+        marker_seed: -1, retry_draft: [],
         last_use: 0,
         tokens: [],
     }
@@ -391,7 +391,7 @@ pub fn prefix_cache_clear(mut c: PrefixCache) {
     c.retry_draft = []
     c.system_end = 0
     c.user_start = 0
-    c.has_marker = false
+    c.marker_seed = -1
 }
 
 // A checkpoint inside a chunk captures just the recurrent state. Its
@@ -773,7 +773,7 @@ pub fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
                 prefix_cache_clear(mut banks[work])
                 // This window may stay on the parent after a short
                 // sibling edit. Its verified marker must stay live too.
-                resident_rows(states[src], states[work], original, banks[src].has_marker, true)
+                resident_rows(states[src], states[work], original, banks[src].marker_seed >= 0, true)
             }
             pool.workspace = src + 1
             kv_view(states[work])
@@ -798,7 +798,7 @@ pub fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     }
     banks[dst].system_end = 0
     banks[dst].user_start = 0
-    banks[dst].has_marker = false
+    banks[dst].marker_seed = -1
     banks[dst].retry_draft = []
     let prefix = banks[src].tokens[0..count].to_vec()
     banks[dst].tokens = prefix
@@ -1058,7 +1058,7 @@ pub fn prefix_cache_restore(
     let best_pos = prefix_match(c, prompt)
     cached_seed = -1
     if best_pos.to_u64() != c.tokens.len() || best_pos.to_u64() != prompt.len() {
-        c.has_marker = false
+        c.marker_seed = -1
         // The compact pool can drop the final checkpoint. In that case
         // re-read the missing tail but allow target-checked guesses if
         // the original prompt, including that tail, matches exactly.
@@ -1105,34 +1105,28 @@ pub fn restore_checkpoint(c: PrefixCache, st: KvState, su: u64, d_prev_last_h: u
     }
 }
 
-// The initial [THINK] marker is hidden by the API. On an identical retry
-// its verified post-token state is still present. Re-score the full LM head
-// and generate all visible output afresh. A new suffix invalidates this
-// slot before it can overwrite the associated KV rows.
-pub fn marker_state(mut c: PrefixCache, st: KvState, anchor: u64, restore: bool) needs { BlCuda } {
+// [THINK] is hidden by the API. Save the target's greedy decision
+// together with its post-marker state, just as for a prompt checkpoint.
+// This slot is outside every loan. A suffix invalidates it before
+// writing new keys. The retry draft is never a source for this ID.
+pub fn save_marker(mut c: PrefixCache, st: KvState, anchor: u64, seed: i32) needs { BlCuda } {
     if c.max_ckpts == 0 { return }
-    // Borrowed edit slots never include the marker. Its address
-    // remains stable even as the bank recovers free checkpoints.
-    let slot = c.seed_by_slot.len()
+    assert seed >= 0 && seed < VOCAB
+    let saved = checkpoint_at(c, c.seed_by_slot.len(), 0)
     let cb = c.conv_bytes_layer * N_GDP.to_u64()
     let sb = c.ssm_bytes_layer * N_GDP.to_u64()
-    let hb = H.to_u64() * 2
-    let saved = checkpoint_at(c, slot, 0)
-    if restore {
-        assert c.has_marker
-        assert BlCuda.copy_d2d(st.gdp_conv[0], saved.conv, cb) == 0
-        assert BlCuda.copy_d2d(st.gdp_ssm[0], saved.ssm, sb) == 0
-        assert BlCuda.copy_d2d(anchor, saved.hidden, hb) == 0
-    } else {
-        assert BlCuda.copy_d2d(saved.conv, st.gdp_conv[0], cb) == 0
-        assert BlCuda.copy_d2d(saved.ssm, st.gdp_ssm[0], sb) == 0
-        assert BlCuda.copy_d2d(saved.hidden, anchor, hb) == 0
-        c.has_marker = true
-    }
+    assert BlCuda.copy_d2d(saved.conv, st.gdp_conv[0], cb) == 0
+    assert BlCuda.copy_d2d(saved.ssm, st.gdp_ssm[0], sb) == 0
+    assert BlCuda.copy_d2d(saved.hidden, anchor, H.to_u64() * 2) == 0
+    c.marker_seed = seed
 }
 
-// Forward pass through all 52 Mistral 5 Flash blocks + final readout + TP4 vocab-sharded lm_head.
-// Saves final post-norm hidden state in `buf.final_h` (used by the MTP drafter).
+pub fn restore_marker(c: PrefixCache, st: KvState, anchor: u64) -> i32 needs { BlCuda } {
+    assert c.max_ckpts > 0 && c.marker_seed >= 0 && c.marker_seed < VOCAB
+    restore_checkpoint(c, st, c.seed_by_slot.len(), anchor)
+    c.marker_seed
+}
+
 // Returns greedy argmax token IDs [m] synchronized across all 4 Sparks!
 pub fn forward_step_greedy(
     w: ModelWeights, st: KvState, buf: WorkBufs, plan: Vec<BlockSpec>,

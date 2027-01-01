@@ -403,10 +403,9 @@ pub fn lockstep_decode_round(
     let marker = cur_tok == THINK_START && offset == 0
     if marker {
         // Return the first text immediately, without waiting for an entire
-        // speculative round. A retry need only rescore the saved hidden row.
-        if cache.has_marker {
-            marker_state(mut cache, st, d_h_anchor, true)
-            cur_tok = greedy_head(w, b1, d_h_anchor, 1)[0]
+        // speculative round. Exact retries have the verified seed too.
+        if cache.marker_seed >= 0 {
+            cur_tok = restore_marker(cache, st, d_h_anchor)
             if use_mtp && w.mtp.loaded { record_verified(mut cache, offset, cur_tok) }
             stats.marker_hit = true
             pos += 1
@@ -541,7 +540,7 @@ pub fn lockstep_decode_round(
         }
         let out = forward_step_greedy(w, st, b1, plan, [cur_tok.to_i64()], pos, true, false)
         assert BlCuda.copy_d2d(d_h_anchor, b1.final_h, h_row_bytes) == 0
-        if marker { marker_state(mut cache, st, d_h_anchor, false) }
+        if marker { save_marker(mut cache, st, d_h_anchor, out[0]) }
         if use_mtp && w.mtp.loaded { record_verified(mut cache, offset, out[0]) }
         pos += 1
         cur_tok = out[0]
@@ -642,7 +641,7 @@ priv fn use_reply(
         resident_rows(states[bank], states[work], n, false, false)
         if n > states[bank].max_ctx.to_u64() { pool.workspace = bank + 1 }
         caches[bank].tokens = caches[work].tokens.clone()
-        caches[bank].has_marker = false
+        caches[bank].marker_seed = -1
         caches[bank].retry_draft = []
         prefix_cache_save(mut caches[bank], states[work], d_h_anchor, n.to_i32(), seed)
     }

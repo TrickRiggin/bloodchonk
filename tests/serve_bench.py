@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
+import random
 import string
 import time
 import urllib.parse
@@ -197,6 +198,30 @@ def alternating_sheets():
             yield f"{name}-{i+1}", [{"role": "system", "content": body}, ask_order(number)], 512, codes[number]
 
 
+def retry_starts():
+    """Measure one visible piece after the hidden marker, then complete the same replies."""
+    sheets = list(rotated_orders(16))[:16]
+
+    def visit(phase, i, partial=False):
+        _, messages, budget, code = sheets[i]
+        return f"{phase}-{i+1}", messages, 2 if partial else budget, None if partial else code
+
+    for i in range(8):
+        yield visit("open", i)
+    rng = random.Random(570)
+    for trial in range(32):
+        indices = list(range(8))
+        rng.shuffle(indices)
+        for i in indices:
+            yield visit(f"start-{trial+1}", i, partial=True)
+    for i in range(8):
+        yield visit("active", i)
+    for i in range(8, 16):
+        yield visit("open", i)
+    for i in range(16):
+        yield visit("return", i)
+
+
 def revisions():
     """Two visits per system prompt. Include both small edits and unrelated follow-ups."""
     edits = [
@@ -377,6 +402,7 @@ def read_stream(response, t0, count, expected):
     return dict(req_id=req_id, finish=finish, max_tokens=count, first_ms=min(first.values()),
                 first_reasoning_ms=first.get("reasoning_content"), first_answer_ms=first.get("content"),
                 total_ms=round(1000*(end-t0), 3), pieces=len(pieces),
+                first_sha256=hashlib.sha256(json.dumps(pieces[:1], ensure_ascii=False).encode()).hexdigest(),
                 sha256=hashlib.sha256(json.dumps(pieces, ensure_ascii=False).encode()).hexdigest())
 
 
@@ -389,6 +415,8 @@ if __name__ == "__main__":
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
                        help="open dispatch sheets (default 8) and return for a different code on each")
+    suite.add_argument("--retry-starts", action="store_true",
+                       help="retry 8 prompts through first text and verify complete responses across 16 sheets")
     suite.add_argument("--revisions", action="store_true",
                        help="compare 16 small edits and 8 changed tasks with the same system message")
     suite.add_argument("--message-reuse", action="store_true",
@@ -436,6 +464,8 @@ if __name__ == "__main__":
         if args.pasted_orders < 1:
             parser.error("--pasted-orders needs at least one sheet")
         rows = pasted_orders(args.pasted_orders)
+    elif args.retry_starts:
+        rows = retry_starts()
     elif args.revisions:
         rows = revisions()
     elif args.trim_orders:
@@ -474,6 +504,17 @@ if __name__ == "__main__":
             result = dict(case=name, **request(args.url, messages, count, expected, args.reasoning_effort))
             if args.reasoning_effort:
                 result["reasoning_effort"] = args.reasoning_effort
+            if args.retry_starts:
+                key = name.rsplit("-", 1)[1]
+                if name.startswith("open-"):
+                    body_checks[key] = result
+                elif name.startswith("start-"):
+                    if result["pieces"] != 1 or result["finish"] != "length":
+                        raise AssertionError(f"{name} expected one visible piece after the reasoning marker")
+                    if key in body_checks and result["sha256"] != body_checks[key]["first_sha256"]:
+                        raise AssertionError(f"{name} changed the first visible piece")
+                elif key in body_checks and result["sha256"] != body_checks[key]["sha256"]:
+                    raise AssertionError(f"{name} changed the complete response")
             if args.trim_orders or args.alternate_orders:
                 # Reopening the full sheet must reproduce the complete stream,
                 # including the reasoning preceding the six-letter answer.

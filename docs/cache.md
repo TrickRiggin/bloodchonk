@@ -78,11 +78,22 @@ An exact truncation can also end after the saved question boundary. Two state te
 
 ### Saving the start of a reply
 
-A saved opening marker contains the state immediately after the reasoning-start token, including the extra attention rows and the one-row shift of the draft model. On an exact retry the engine runs the output head on the saved hidden vector. The remainder of the reply still goes through target verification.
+A saved opening marker contains the state immediately after the reasoning-start token, including the extra attention rows and the one-row shift of the draft model. It also records the target model's greedy ID for the following token. An exact retry with a complete marker can restore that decision without scoring the entire vocabulary again. A shortened record, a changed prompt or a missing part of the marker cannot use the saved ID. The remaining guesses still go through target verification. The [state check](../replay.blood) spoils the first draft token and compares the restored decision and live state against fresh computation with drafting both enabled and disabled.
 
 With free capacity the compact pool can hold this state in an unreserved gap. An outgoing bank can also lend two slots for a prompt's terminal checkpoint and the post-marker checkpoint. The marker's attention rows fit in unused record padding or a third slot. When the pool has dropped the terminal checkpoint and the remaining slots are scarce, the bank can preserve only the terminal checkpoint. This trades one new marker step for avoiding a reread of the last question in more chats.
 
 In a 16-sheet test on four Sparks, each sheet returned for a follow-up, an edit and a retry. Both builds had eight active histories and a 4,096 MiB pool. Before adding the marker to unreserved gaps, all 16 retries regenerated it. Afterward all 16 reused it. Median time to first streamed text fell from 39.7 to 11.5 ms and time to first answer from 236.4 to 206.6 ms. All 64 complete streams matched. This test had room to spare and does not predict the hit rate of a full archive.
+
+#### Measuring time to the first piece
+
+Eight active sheets were retried in a shuffled order for 32 rounds. Each retry asked for the hidden marker and one visible piece. With the saved ID, median time from the client request to that piece fell from **7.70 to 5.89 ms**. The 95th percentile fell from 8.75 to 6.85 ms. All 256 pieces matched the first piece of their original streams.
+
+The test also opens eight more sheets and checks complete answers on all 16. This distinguishes active retries from returns under memory pressure. All 296 streams agreed across the two builds. For the eight complete active retries the median time to the end was 246.42 and 246.37 ms respectively. This optimization helps first text. It does little for full reply time.
+
+```sh
+python3 tests/serve_bench.py --retry-starts > /tmp/bloodchonk-starts.jsonl
+python3 tests/serve_bench.py --retry-starts --reference /tmp/bloodchonk-starts.jsonl
+```
 
 ## What fits
 
