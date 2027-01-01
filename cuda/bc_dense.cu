@@ -886,6 +886,42 @@ static int32_t large_linear(const __nv_bfloat16* x, const void* w, const float* 
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
+// For short prompts and cached suffixes the final partial tile is a
+// substantial fraction of the work. Aim for fewer padded rows while
+// preserving the sequence of k16 operations used by a cold prefill.
+template<int BM, int BN, int BK, int WM, int WN, bool ACT, bool PACKED>
+__global__ void bc_suffix_mma_kernel(
+    const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, const float* __restrict__ scales,
+    void* __restrict__ y, int m, int n, int k, float cs, float inv_cs
+) {
+    extern __shared__ __align__(16) __nv_bfloat16 tile[];
+    bc_prefill_tiles<BM, BN, BK, WM, WN, true, ACT, false, PACKED, false>(
+        x, w, scales, y, m, n, k, cs, inv_cs, tile, {nullptr, 0});
+}
+
+template<int BM, int BN, int BK, int WM, int WN, bool ACT, bool PACKED = false>
+static int32_t short_linear(const __nv_bfloat16* x, const void* w, const float* scales, void* y,
+                            int m, int n, int k, float clamp, float inv, cudaStream_t st) {
+    constexpr int threads = (BM / WM) * (BN / WN) * 32;
+    constexpr int bytes = 2 * (BM + BN) * BK * sizeof(__nv_bfloat16);
+    static_assert(bytes <= 98304 && threads <= 1024);
+    const int tiles = (m + BM - 1) / BM;
+    const int strip = tiles > 8 ? 8 : tiles;
+    dim3 grid(strip, n / BN, (tiles + strip - 1) / strip);
+    if constexpr (bytes <= 49152) {
+        bc_prefill_mma_kernel<BM, BN, BK, WM, WN, true, ACT, false, PACKED>
+            <<<grid, threads, 0, st>>>(x, w, scales, y, m, n, k, clamp, inv);
+    } else {
+        static const cudaError_t status = cudaFuncSetAttribute(
+            bc_suffix_mma_kernel<BM, BN, BK, WM, WN, ACT, PACKED>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (status != cudaSuccess) return -1;
+        bc_suffix_mma_kernel<BM, BN, BK, WM, WN, ACT, PACKED>
+            <<<grid, threads, bytes, st>>>(x, w, scales, y, m, n, k, clamp, inv);
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 template<bool IS_FP8, bool OUT_F32, bool APPLY_ACT>
 static int32_t dispatch_linear(
     const __nv_bfloat16* X, const void* W, const float* W_scale, void* Y,
@@ -912,6 +948,40 @@ static int32_t dispatch_linear(
                 bc_skinny_bf16_kernel<<<dim3((M + 15) / 16, N / 8), 32, 0, st>>>(
                     (const uint32_t*)X, (const uint32_t*)W, (__nv_bfloat162*)Y, M, N);
                 return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            }
+        }
+        if constexpr (IS_FP8 && !OUT_F32) {
+            if (N % 128 == 0 && K % 128 == 0 &&
+                !(((uintptr_t)X | (uintptr_t)W | (uintptr_t)W_scale | (uintptr_t)Y) & 15u)) {
+                if (M <= 32) {
+                    return short_linear<16, 32, 128, 16, 16, APPLY_ACT>(
+                        X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);
+                }
+                if (M <= 96) {
+                    return short_linear<32, 64, 128, 32, 16, APPLY_ACT>(
+                        X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);
+                }
+                if (M <= 128) {
+                    return short_linear<128, 64, 128, 32, 32, APPLY_ACT>(
+                        X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);
+                }
+                if (M <= 192) {
+                    return short_linear<64, 128, 128, 32, 32, APPLY_ACT>(
+                        X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);
+                }
+                // Wider output tiles pay off on medium batches with
+                // a short final strip. Keep the existing kernel for
+                // nearly full strips and the large-prompt TMA path.
+                if (M > 256 && M <= 640 && (M - 1) % 128 < 96) {
+                    if constexpr (!APPLY_ACT) {
+                        if (N == 5632) {
+                            return short_linear<128, 128, 64, 64, 32, false, true>(
+                                X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);
+                        }
+                    }
+                    return short_linear<128, 128, 64, 64, 32, APPLY_ACT>(
+                        X, W, W_scale, Y, M, N, K, clamp_scale, inv_cs, st);
+                }
             }
         }
         // Keep the exact k16 reduction sequence, including narrow suffixes

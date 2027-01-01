@@ -303,6 +303,63 @@ def dense(c, full):
             c.release()
 
 
+def short_projections(c, full):
+    """Every resumed row must match the corresponding row in cold prefill."""
+    lib.bc_prefill_wide.argtypes = [C.c_int32]
+    widths = [*range(1, 10), 13, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65,
+              95, 96, 97, 127, 128, 129, 159, 160, 161, 191, 192, 193,
+              223, 255, 256, 257, 319, 351, 352, 353, 383, 384, 385, 447, 479, 480, 481, 511, 512, 513, 575, 607, 608, 609,
+              639, 640, 641, 671, 703, 704, 705, 767, 768, 769, 895, 896, 897]
+    # Include a minimum tile, both kinds of 64-column tail and K with
+    # an odd number of 128-element stripes. The latter checks buffer parity.
+    shapes = [(128, 128), (192, 256), (256, 192), (256, 384)]
+    if full:
+        shapes += [(7680, 5632), (5632, 640), (1792, 5632), (5632, 1792),
+                   (5632, 1536), (2560, 5632), (5632, 2048), (384, 5632), (5632, 5632)]
+    gen = np.random.default_rng(373)
+    guard = np.full(64, 0xa5, np.uint8)
+    for n, k in shapes:
+        x = f32_to_bf16_u16(gen.standard_normal((max(widths), k)).astype(np.float32))
+        if k <= 384:
+            x[0, :8] = HAZARDS
+        dx = c.put(x)
+        w = gen.integers(0, 256, (n, k), dtype=np.uint8)
+        w[(w & 127) == 127] -= 1
+        dw = c.put(w)
+        scale = c.put(gen.random(n, dtype=np.float32))
+        for m in widths:
+            size = max(9, m) * n * 2
+            buf = c.put(np.full(size + guard.size * 2, 0xa5, np.uint8))
+            y = buf + guard.size
+            # The candidate must not touch any of the reference-only rows.
+            tail = y + m * n * 2
+
+            for act in (False, True):
+                name = "bc_linear_clamped_relu2" if act else "bc_linear"
+
+                def run(impl):
+                    # A 1..8 row warm suffix can come from the middle of
+                    # a wider prompt. Use the cold kernel on the reference.
+                    if impl is lib and m < 9:
+                        assert lib.bc_zero(tail, size - m * n * 2) == 0
+                    wide = impl is lib and m <= 8
+                    if wide:
+                        c.call(impl, "bc_prefill_wide", 1)
+                    try:
+                        rows = m if impl is lib else max(m, 9)
+                        c.call(impl, name, dx, dw, scale, y, rows, n, k, *([16.] if act else []))
+                    finally:
+                        if wide:
+                            c.call(impl, "bc_prefill_wide", 0)
+
+                c.compare(f"short-{name} m={m} n={n} k={k}", run, [(y, (m, n), np.uint16)])
+                if m < 9:
+                    assert not gpu_download(tail, (9 - m, n), np.uint16).any()
+                for addr in (buf, y + size):
+                    assert np.array_equal(guard, gpu_download(addr, guard.shape, guard.dtype))
+        c.release()
+
+
 def packed_down(c, w, sf):
     """Check every in-memory expert word and scale in the four-way layout."""
     words = gpu_download(w, (512 * 1536 // 32, 32, 1792 // 4), np.uint16)
@@ -1123,6 +1180,7 @@ if __name__ == "__main__":
         attention(check, args.full)
     if args.only in (None, "dense"):
         dense(check, args.full)
+        short_projections(check, args.full)
     if args.only in (None, "experts"):
         experts(check, args.full)
     if args.only in (None, "indexer"):

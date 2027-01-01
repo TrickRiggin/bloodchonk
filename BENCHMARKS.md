@@ -366,6 +366,53 @@ Time per call in microseconds, including the exchange. For each of 48 groups of 
 
 The [four-rank test](tests/test_fabric.py) checked both IDs and the gap for 167 rows on each Spark, including ties across ranks. The [state test](replay.blood) also checks both paths against one-token steps, including the final rolling state before a rollback. Removing the physical row translation in either the short or long attention path caused the comparison to fail, even when the greedy ID alone agreed.
 
+### Reading short prompts and additions to a cached prompt
+
+For short prompts, the GPU can spend much of its time on a partially filled block. We screened 46 candidate layouts across 16 input lengths and nine projection shapes, skipping layouts outside their target range. Each Spark compared 3,544,394,752 BF16 results against the reference, including the activation function where applicable.
+
+The [selected path](cuda/bc_dense.cu) adjusts how many prompt rows and output columns a block covers. It runs on aligned FP8 projections with BF16 output when both matrix dimensions divide evenly by 128. It uses the same sequence of 16-input matrix operations as cold prefill. The ordinary one-token decoder has a separate path.
+
+| New rows | Rows × outputs per block | Inputs per step |
+| --- | ---: | ---: |
+| 1–32 | 16 × 32 | 128 |
+| 33–96 | 32 × 64 | 128 |
+| 97–128 | 128 × 64 | 128 |
+| 129–192 | 64 × 128 | 128 |
+| 257–352, 385–480, 513–608 | 128 × 128 | 64 |
+| All other sizes | Existing dispatch | |
+
+We ran 97 lengths with an empty history and the same 97 with 3,072 tokens already cached. For each length and starting state, we ran the reference, the selected layout and a simpler version six times each in balanced order. The simpler version used just three new layouts, changing at 64 and 192 rows and using the 128 × 128 block throughout 257–512.
+
+| Starting state | Reference (s) | Three layouts (s) | Selected (s) | Selected gain | Cases faster |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty | 18.423 | 17.953 | 17.875 | +3.06% | 90/97 |
+| 3,072 cached | 19.544 | 19.075 | 18.957 | +3.10% | 92/97 |
+| Combined | 37.967 | 37.028 | 36.833 | +3.08% | 182/194 |
+
+These times sum per-case medians of complete prefill, including checkpoint work. The selected policy gained **3.08%** over the reference and **0.53%** over the simpler version. The table below keeps the two starting states together when resampling lengths 40,000 times. The 95% intervals describe this set of prompts. Ranges include only tested lengths. Rows where the kernel stayed the same show the size of timing variation.
+
+| New tokens | Cases | Reference (ms) | Selected (ms) | Speedup | 95% interval | Cases faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1–8 | 10 | 410.74 | 408.95 | +0.44% | +0.05% to +0.96% | 5 |
+| 9–32 | 20 | 1,557.76 | 1,480.98 | +5.18% | +4.06% to +6.58% | 20 |
+| 33–64 | 16 | 1,651.58 | 1,599.32 | +3.27% | +2.61% to +3.88% | 16 |
+| 65–96 | 16 | 2,148.19 | 2,011.23 | +6.81% | +5.19% to +8.58% | 16 |
+| 97–128 | 16 | 2,330.10 | 2,247.61 | +3.67% | +3.32% to +4.03% | 16 |
+| 129–192 | 22 | 3,807.12 | 3,677.69 | +3.52% | +2.40% to +4.80% | 22 |
+| 193–256 | 12 | 2,420.93 | 2,406.23 | +0.61% | +0.29% to +0.94% | 10 |
+| 257–352 | 18 | 4,286.39 | 4,023.07 | +6.55% | +4.68% to +8.45% | 18 |
+| 353–384 | 6 | 1,468.99 | 1,444.45 | +1.70% | +1.32% to +2.14% | 6 |
+| 385–480 | 18 | 5,109.23 | 4,897.78 | +4.32% | +2.65% to +6.14% | 18 |
+| 481–512 | 8 | 2,302.74 | 2,286.56 | +0.71% | +0.28% to +1.21% | 7 |
+| 513–608 | 18 | 5,750.79 | 5,641.63 | +1.94% | +1.19% to +2.64% | 17 |
+| 609–640 | 8 | 2,618.10 | 2,612.02 | +0.23% | +0.05% to +0.43% | 6 |
+| 641–705 | 6 | 2,104.35 | 2,095.08 | +0.44% | +0.37% to +0.52% | 5 |
+| 1–192 | 100 | 11,905.48 | 11,425.78 | +4.20% | +3.57% to +4.87% | 95 |
+| 257–640 | 76 | 21,536.25 | 20,905.51 | +3.02% | +2.18% to +3.97% | 72 |
+| 1–705 | 194 | 37,967.01 | 36,832.59 | +3.08% | +2.51% to +3.70% | 182 |
+
+All 3,492 passes matched the reference for their length and starting state on the next ID, final hidden row, live model state and checkpoint positions, seeds and contents. The build passed 2,503 [dense tests](tests/test_exact.py). These include output guards, partial tiles, short suffixes and fallback dimensions. Separate builds with a low bit flipped at 17, 97 or 352 rows each failed the comparison. Normalized machine code was unchanged in all 237 existing GPU functions. The build added eleven.
+
 ### Grouping expert work for prefill
 
 A token selects ten routed experts. In the same prompt some experts receive hundreds of assignments while others receive only a handful. From 3,072 input rows, [the dispatcher](cuda/bc_moe.cu) now splits each expert's list into segments of up to 128 assignments. Segments of 65–128 use the larger tile. A second launch processes only the shorter segments, including the tail of each long list. Each assignment still lands in its original slot for the final sum.
