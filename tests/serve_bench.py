@@ -198,6 +198,50 @@ def alternating_sheets():
             yield f"{name}-{i+1}", [{"role": "system", "content": body}, ask_order(number)], 512, codes[number]
 
 
+def amended_orders(sheets=16):
+    """Correct actual pickup codes at different places in the same lists."""
+    records = []
+    for i in range(sheets):
+        base = 32000 + 5000 * i
+        sheet, codes = order_sheet(base)
+        records.append((base, sheet["content"].splitlines(), codes))
+    for label in ("open", "tail", "middle", "body", "retry"):
+        for i, (base, lines, codes) in enumerate(records):
+            row = {"open": (17 * i + 29) % len(codes), "tail": 154 - i % 4,
+                   "middle": 111 + (i * 7) % 26, "body": 25 + (i * 13) % 77,
+                   "retry": 25 + (i * 13) % 77}[label]
+            number = base + 7 * row
+            if label not in ("open", "retry"):
+                old = codes[number]
+                new = old[1:] + old[0]
+                if new == old:
+                    new = ("A" if old[0] != "A" else "B") + old[1:]
+                assert lines[row + 1].count(old) == 1
+                lines[row + 1] = lines[row + 1].replace(old, new)
+                codes[number] = new
+            system = {"role": "system", "content": "\n".join(lines)}
+            yield f"{label}-{i+1}", [system, ask_order(number)], 1024, codes[number]
+
+
+def restored_orders():
+    """Bring eight archived sheets back and shorten the restored copies."""
+    jobs = list(rotated_orders(8))[:8]
+    for phase in ("open", "away", "restore", "trim", "shorten"):
+        for i, (_, messages, limit, expected) in enumerate(jobs):
+            name = f"{phase}-{i+1}"
+            if phase == "away":
+                yield name, [{"role": "user", "content": f"{i} archive turnover probe"}], 4, None
+            elif phase in ("open", "restore"):
+                yield name, messages, limit, expected
+            else:
+                base = 32000 + 5000 * i
+                sheet, codes = order_sheet(base)
+                end = (145 - 6 * i) if phase == "trim" else (45 + 7 * i)
+                sheet["content"] = "\n".join(sheet["content"].splitlines()[:end+1])
+                number = base + 7 * (end - 7)
+                yield name, [sheet, ask_order(number)], 1024, codes[number]
+
+
 def retry_starts():
     """Measure one visible piece after the hidden marker, then complete the same replies."""
     sheets = list(rotated_orders(16))[:16]
@@ -415,6 +459,10 @@ if __name__ == "__main__":
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
                        help="open dispatch sheets (default 8) and return for a different code on each")
+    suite.add_argument("--amend-orders", type=int, nargs="?", const=16, metavar="SHEETS",
+                       help="correct codes near the end, middle and earlier in each sheet, then retry")
+    suite.add_argument("--restore-orders", action="store_true",
+                       help="reopen eight archived sheets, then shorten each restored copy twice")
     suite.add_argument("--retry-starts", action="store_true",
                        help="retry 8 prompts through first text and verify complete responses across 16 sheets")
     suite.add_argument("--revisions", action="store_true",
@@ -464,6 +512,12 @@ if __name__ == "__main__":
         if args.pasted_orders < 1:
             parser.error("--pasted-orders needs at least one sheet")
         rows = pasted_orders(args.pasted_orders)
+    elif args.amend_orders is not None:
+        if args.amend_orders < 1:
+            parser.error("--amend-orders needs at least one sheet")
+        rows = amended_orders(args.amend_orders)
+    elif args.restore_orders:
+        rows = restored_orders()
     elif args.retry_starts:
         rows = retry_starts()
     elif args.revisions:

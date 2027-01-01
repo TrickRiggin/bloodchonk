@@ -327,6 +327,10 @@ pub struct PrefixCache {
     // Check versions before matching borrowed points. Discard stale
     // references before assigning this request's checkpoints.
     pub samples: Vec<EditSample>
+    // Reinstated edit points still belong to the slots they refer to.
+    // Unlike planned samples these can be unordered, can refer back
+    // to this bank and must never reserve or recapture a slot.
+    pub inherited: Vec<EditSample>
     pub ckpt_pos: Vec<i32>
     pub ckpt_slot: Vec<i32>
     pub seed_by_slot: Vec<i32>
@@ -362,7 +366,7 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
         conv_bytes_layer: conv_b,
         ssm_bytes_layer: ssm_b,
         checkpoints: storage,
-        samples: [],
+        samples: [], inherited: [],
         ckpt_pos: [],
         ckpt_slot: [],
         seed_by_slot: Vec.filled(mcu, -1),
@@ -385,6 +389,7 @@ pub fn prefix_cache_clear(mut c: PrefixCache) {
     c.retain_slot = []
     c.retained = 0
     c.samples = []
+    c.inherited = []
     c.ckpt_pos = []
     c.ckpt_slot = []
     c.tokens = []
@@ -582,6 +587,12 @@ priv fn match_history(c: PrefixCache, prompt: Vec<i64>, samples: bool) -> Prefix
     }
     let sample = 0u64
     if samples {
+        for point in c.inherited {
+            if point.pos <= lcp && point.pos > best && usable_checkpoint(point.pos, n) {
+                sample = point.conv
+                best = point.pos
+            }
+        }
         for point in c.samples {
             if point.pos > lcp { break }
             if point.ready && point.pos > best && usable_checkpoint(point.pos, n) {
@@ -622,6 +633,17 @@ pub fn live_sample(banks: Vec<PrefixCache>, point: EditSample) -> bool {
 priv fn expire_samples(mut banks: Vec<PrefixCache>) {
     for i in 0..(banks.len() - 1) { banks[i].borrowed_end = 0 }
     for i in 0..(banks.len() - 1) {
+        if !banks[i].inherited.is_empty() {
+            let limit = 0u64
+            for idx in 0..banks[i].inherited.len() {
+                let point = banks[i].inherited[idx]
+                if point.ready && live_sample(banks, point) {
+                    banks[i].inherited[limit] = point
+                    limit += 1
+                }
+            }
+            banks[i].inherited.truncate(limit)
+        }
         if banks[i].samples.is_empty() { continue }
         let write = 0u64
         let read = 0u64
@@ -698,6 +720,11 @@ priv fn plan_samples(mut banks: Vec<PrefixCache>, owner: u64, end: u64) {
         let pos = (first + offset * stride).to_i32()
         let slot = next[donor]
         next[donor] += hop[donor]
+        // On a new chat with room for a checkpoint every two strides,
+        // leave the high half of other banks available for their own
+        // retries. Larger inputs and actual edits can still borrow it.
+        if start == 0 && end < 2 * banks[owner].max_ckpts.to_u64() * stride &&
+           2 * slot >= banks[donor].max_ckpts.to_u64() { continue }
         let conv = checkpoint_at(banks[donor], slot, 0).conv
         claim_slot(mut banks[donor], slot, -1)
         let version = banks[donor].versions[slot]
@@ -757,6 +784,7 @@ pub fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     assert ptr != banks[dst].checkpoints
     assert BlCuda.copy_d2d(banks[dst].checkpoints, ptr, bytes) == 0
     banks[dst].samples = []
+    banks[dst].inherited = []
     banks[dst].retain_slot = []
     banks[dst].retained = 0
     let work = states.len() - 1
@@ -894,35 +922,84 @@ pub fn edit_guesses(c: PrefixCache, hit: i32, prompt: Vec<i64>) -> Vec<i32> {
     []
 }
 
-// A long prompt often replaces another long prompt. Both can fill
-// every available slot. Keep a spread of earlier restart points in
-// place, giving the current prompt at least half the bank and the
-// same working space guaranteed by loan_slots. Slots 0 and 1 are
-// needed for promotion. Skip the most recent two base chunks.
-// The packed question boundary already covers many small tail edits.
-priv fn preserve_edits(pool: PrefixOverflow, mut c: PrefixCache, bank: u64) {
+// An outgoing chat leaves optional edit points in the slots it no
+// longer owns. Protect a spread of those points while reserving space
+// for the incoming chat. Slot versions still decide if a read is safe.
+// Slots 0 and 1 are used for promotion. Keep at least two base chunks
+// of working checkpoints in the current bank, even under heavy loans.
+priv fn preserve_edits(pool: PrefixOverflow, mut c: PrefixCache, bank: u64, end: u64) {
     c.retain_slot = []
     c.retained = 0
     let floor = 2 * (PREFILL_BASE / PREFIX_STRIDE)
-    if c.max_ckpts <= floor || pool.entries.is_empty() { return }
+    if c.max_ckpts <= floor || pool.arrays.len() < 2 { return }
     let count = c.max_ckpts.to_u64()
+    let room = count - floor.to_u64()
+    let share = if count / 2 < room { count / 2 } else { room }
+    // Leave space for live retry copies and the next one. The terminal,
+    // marker and extra attention rows take at most three slots. Two more
+    // may be lent to the packed prompt when the pool fills. Only trade
+    // intermediate cuts for this on a cold open, never on an edit.
+    let spacing = 2 * PREFIX_STRIDE.to_u64()
+    let keep = (end + spacing - 1) / spacing
+    if c.tokens.is_empty() && count > keep {
+        let spare = 5u64
+        for entry in pool.entries {
+            if entry.retry is .Some(saved) {
+                if saved.bank == bank && retry_live(saved, c) { spare += saved.slots }
+            }
+        }
+        if spare > count - keep { spare = count - keep }
+        if spare > share { spare = share }
+        assert c.ckpt_slot.is_empty()
+        c.retain_slot = Vec.filled(c.seed_by_slot.len(), false)
+        for j in (count - spare)..count { c.retain_slot[j] = true }
+        c.retained = spare.to_i32()
+        share -= spare
+    }
+    if pool.entries.is_empty() { return }
+    // A single chunk can spend more of its spare slots on edits. Give
+    // each archived chat a share before spreading the available slots
+    // across the whole bank. Otherwise recent arrivals can displace
+    // every surviving checkpoint of a chat about to return.
+    let single = end < PREFILL_CHUNK.to_u64()
+    let quota = share
+    if single {
+        let target = room * 3 / 4
+        let left = room - c.retained.to_u64()
+        if target > share { share = if target < left { target } else { left } }
+        let per_bank = (pool.entries.len() + pool.arrays.len() - 1) / pool.arrays.len()
+        quota = share / per_bank
+        if quota == 0 && share > 0 { quota = 1 }
+    }
     let eligible: Vec<u64> = []
     for entry in pool.entries {
         let n = entry.tokens.len()
-        if n < PREFILL_CHUNK.to_u64() { continue }
+        let short = n < PREFILL_CHUNK.to_u64()
+        if n < 2 * PREFILL_BASE.to_u64() || (short && !single) { continue }
+        // The packed boundary already covers many small changes near
+        // the end. Save coarser points for edits to the text itself.
+        let gap = if short { 2 * PREFIX_STRIDE.to_u64() } else { 2 * PREFILL_BASE.to_u64() }
+        let begin = eligible.len()
         for point in entry.samples {
+            if short && point.pos % (4 * PREFIX_STRIDE) != 0 { continue }
             let j = point.slot
             if point.bank == bank && j >= 2 && j < count && point.ready &&
-               point.pos.to_u64() + 2 * PREFILL_BASE.to_u64() < n && c.versions[j] == point.version {
+               point.pos.to_u64() + gap < n && c.versions[j] == point.version {
                 eligible.push(j)
             }
         }
+        let size = eligible.len() - begin
+        if short && size > quota {
+            for i in 0..quota {
+                let j = (2 * i + 1) * size / (2 * quota)
+                eligible[begin + i] = eligible[begin + j]
+            }
+            eligible.truncate(begin + quota)
+        }
     }
-    if eligible.is_empty() { return }
-    let share = count / 2
-    if share > count - floor.to_u64() { share = count - floor.to_u64() }
+    if share == 0 || eligible.is_empty() { return }
     let total = if share < eligible.len() { share } else { eligible.len() }
-    c.retain_slot = Vec.filled(c.seed_by_slot.len(), false)
+    if c.retain_slot.is_empty() { c.retain_slot = Vec.filled(c.seed_by_slot.len(), false) }
     for i in 0..total {
         let j = eligible[(2 * i + 1) * eligible.len() / (2 * total)]
         if !c.retain_slot[j] {
@@ -977,7 +1054,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         prior = edit_guesses(banks[dst], restored, prompt)
         banks[dst].last_use = seq
         reclaim_slots(mut pool, mut banks[dst], dst)
-        preserve_edits(pool, mut banks[dst], dst)
+        preserve_edits(pool, mut banks[dst], dst, prompt.len())
         return dst
     }
     if hit == 0 {
@@ -1043,7 +1120,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
     }
     banks[best].last_use = seq
     if !pool.arrays.is_empty() {
-        preserve_edits(pool, mut banks[best], best)
+        preserve_edits(pool, mut banks[best], best, prompt.len())
         plan_samples(mut banks, best, prompt.len())
     }
     best
@@ -1081,7 +1158,20 @@ pub fn prefix_cache_restore(
     while c.ckpt_pos[keep - 1] > best_pos { keep -= 1 }
     c.ckpt_pos.truncate(keep)
     c.ckpt_slot.truncate(keep)
-    if best_pos.to_u64() < c.tokens.len() { c.samples = [] }
+    if best_pos.to_u64() < c.tokens.len() {
+        c.samples = []
+        // The divergent suffix can no longer vouch for earlier saved
+        // rows past the selected point, even if their slots are live.
+        let live = 0u64
+        for idx in 0..c.inherited.len() {
+            let point = c.inherited[idx]
+            if point.pos < best_pos {
+                c.inherited[live] = point
+                live += 1
+            }
+        }
+        c.inherited.truncate(live)
+    }
     c.tokens.truncate(best_pos.to_u64())
     if c.system_end > best_pos { c.system_end = 0 }
     if c.user_start > best_pos { c.user_start = 0 }

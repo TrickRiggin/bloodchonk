@@ -266,7 +266,7 @@ pub struct RetryCopy {
     pub tail: u64
 }
 
-priv fn retry_live(saved: RetryCopy, c: PrefixCache) -> bool {
+pub fn retry_live(saved: RetryCopy, c: PrefixCache) -> bool {
     let j = saved.slot
     j + saved.slots <= c.max_ckpts.to_u64() && c.versions[j] == saved.terminal &&
         (saved.slots == 1 || (c.versions[j + 1] == saved.marker &&
@@ -532,7 +532,7 @@ priv fn copy_record(pool: PrefixOverflow, spans: Vec<PoolSpan>, bytes: u64,
 }
 
 // The first target step sometimes consumes a hidden opening marker.
-// A retry can restore that verified step and run the head again. Its
+// A retry restores that verified step and its selected token. Its
 // storage is expendable. A compact record, an active window or a
 // returning lender may take these bytes at any time before promotion.
 priv fn forget_markers(mut pool: PrefixOverflow, span: PoolSpan) {
@@ -613,16 +613,22 @@ priv fn backup_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u
                     for k in j..(j + saved.slots) { used[k] = true }
                 }
             }
-            // Keep deep edit points in archived long documents. Under
-            // pressure a short prompt's secondary edits can be replaced.
-            if need == 1 && entry.tokens.len() < PREFILL_CHUNK.to_u64() { continue }
+            // Prefer the terminal over optional edit points for a short
+            // prompt. On a fresh read also make room for its marker.
+            // An edit that started deeper should keep earlier points.
+            if entry.tokens.len() < PREFILL_CHUNK.to_u64() &&
+               (need == 1 || c.ckpt_pos[0] <= 2 * PREFIX_STRIDE) { continue }
             for point in entry.samples {
                 if point.bank == i && point.slot < high && c.versions[point.slot] == point.version {
                     used[point.slot] = true
                 }
             }
         }
+        // A loan starts at the high end. If space permits, put the
+        // marker below two potential loan slots. A terminal alone can
+        // use every last slot under pressure.
         let top = high
+        if need > 1 && high >= first + need + 2 { top -= 2 }
         while top >= first + need {
             if !used[top - 1] && (need == 1 || (!used[top - 2] &&
                (need == 2 || !used[top - 3]))) { break }
@@ -674,6 +680,9 @@ priv fn park_marker(pool: PrefixOverflow, c: PrefixCache, st: KvState, n: u64, t
 priv fn archive_samples(pool: PrefixOverflow, c: PrefixCache, replacing: bool, branch: i32) -> Vec<EditSample> {
     let result: Vec<EditSample> = []
     if !replacing || pool.arrays.len() < 2 { return result }
+    for point in c.inherited {
+        if point.ready && point.pos != branch { result.push(point) }
+    }
     for point in c.samples {
         if point.ready && point.pos != branch { result.push(point) }
     }
@@ -772,7 +781,9 @@ priv fn store_prefix(mut pool: PrefixOverflow, mut c: PrefixCache, st: KvState,
     // Copies in unused checkpoint slots survive unrelated compact
     // promotions. A gap in the compact pool itself can be short lived.
     let retry: Option<RetryCopy> = .None
-    if replacing && loan == 0 && c.marker_seed >= 0 && !pool.arrays.is_empty() {
+    // The upper slots may just have gone on loan. Only copy from a
+    // terminal that survived the loan, into space below the new limit.
+    if replacing && slot < c.max_ckpts.to_u64() && c.marker_seed >= 0 && !pool.arrays.is_empty() {
         let rows = marker_bytes(c, st) - unit
         let tail = if main == bytes { record_padding(pool, spans, main, rows) } else { 0u64 }
         retry = backup_retry(pool, mut c, st, n, slot, tail, branch > 0 && bytes == main)
@@ -893,6 +904,10 @@ pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, mut c: Pref
         c.ckpt_slot.push(slot.to_i32())
         claim_slot(mut c, slot, entry.seed)
     }
+    // Promotion consumes the compact record. Keep references to
+    // earlier cuts for subsequent edits. The next selection drops
+    // stale versions before comparing the surviving positions.
+    if pool.arrays.len() > 1 { c.inherited = entry.samples }
     // Preserve the original IDs until prefix_cache_restore truncates the
     // prompt to a real checkpoint. Only an exact retry can reuse guesses.
     if saved {

@@ -179,6 +179,75 @@ All 64 responses in each run matched a separate reference, including reasoning a
 
 The [state test](../replay.blood) also splits a record across two gaps, with its first checkpoint and attention rows filling the first gap exactly. It gives back the second gap, retrieves all three chats and checks the final free space. The pressure test, 51 state comparisons and 20 active-history cases passed with a 5,000-token window in all three configurations. Those were FP8 with and without speculation, and BF16 with speculation.
 
+## Returning to a revised sheet
+
+### Correcting a pickup code inside an archived list
+
+The client opened 16 sheets, then changed one code in every sheet in three rounds, asking for the new value each time. In the final round it retried the previous request. Both versions used eight histories, 8,192 positions and 180 MiB per Spark. The first run already saved the first generated ID on an active retry.
+
+| Visit | Hits out of 16, before → after | New tokens, before → after | First text, ms | First answer, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 0 → 0 | 109,431 → 109,431 | 2,029.73 → 2,024.83 | 2,896.97 → 2,889.16 |
+| Change rows 151–154 | 0 → 16 | 109,437 → 3,302 | 2,025.69 → 230.68 | 2,848.72 → 951.47 |
+| Change rows 111–136 | 0 → 16 | 109,436 → 25,596 | 2,025.36 → 712.05 | 2,910.72 → 1,442.91 |
+| Change rows 25–91 | 0 → 8 | 109,441 → 87,681 | 2,031.07 → 1,808.25 | 2,915.84 → 2,606.93 |
+| Retry | 16 → 16 | 208 → 169 | 110.68 → 111.59 | 311.97 → 311.99 |
+
+Row numbers start at zero. Across the **48 corrections**, prompt work fell from 328,314 to **116,579 tokens**. Median time to the first text fell from 2,027.61 to 712.05 ms. Time to the first answer fell from 2,896.50 to 1,442.91 ms. Eight edits in the body required a full read. All 80 replies, including their reasoning, matched the reference. The client also checked the requested pickup codes.
+
+An unchanged sheet can behave differently from the same sheet after three edits. In the [retry test](#measuring-time-to-the-first-piece), the new allocation preserved **16 of 16** archived opening markers at this budget, up from zero. Those 16 retries needed no new prompt rows, down from 208. Median first text went from 110.90 to **9.78 ms**, first answer from 323.02 to 211.04 ms and completion from 350.28 to 246.24 ms. All 296 replies, including the short starts, matched. The retry row in the table above shows the cost when repeated edits left no saved markers.
+
+Reproduce on a fresh server per sequence. Run the first command on the reference build, restart on the other build and repeat with the same client and the saved file.
+
+```sh
+python3 tests/serve_bench.py --amend-orders > /tmp/bloodchonk-amend.jsonl
+python3 tests/serve_bench.py --amend-orders --reference /tmp/bloodchonk-amend.jsonl
+```
+
+### Keeping useful points across more than one restore
+
+A compact record owns its packed rows. References to other checkpoints are optional. They name a particular slot and its write version. Opening a compact record now carries surviving references back to the active chat. A second eviction can preserve them again. The next lookup drops overwritten positions, and an edit drops everything that followed its chosen restart point. A live address alone is never sufficient. The prompt IDs have to match too.
+
+On a fresh prompt that fits comfortably, the allocator leaves room for the next full retry and any earlier retry copies in the same bank. It also limits borrowing from the high half of other banks when a checkpoint every two strides would fit locally. An input longer than one prefill chunk still gets priority over spare points from shorter prompts. Shorter prompts share the available edit slots across the archived chats. This changes which intermediate states survive within the existing allocation.
+
+In the [state test](../replay.blood), a 4,705-token document leaves three active histories twice. Both times, after bringing back the original, a shortened copy uses an earlier checkpoint. On the last visit the test retires the slot without changing its data. Even though the token prediction would still agree, using that stale reference fails the test. Removing the earlier points during the second eviction also fails.
+
+### Shortening a restored sheet
+
+Eight sheets left the active histories, returned unmodified, then each lost a section from the end twice. The question changed to ask about a retained order each time. Both builds used 8,192 positions, eight active histories and 512 MiB of compact space per rank. The control included the new allocation policy but discarded the original edit points when reopening a saved sheet.
+
+| Visit | Hits out of 8 | New tokens in all eight | Median first text, ms | Median first answer, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reopen | 8 → 8 | 0 → 0 | 9.88 → 9.80 | 209.80 → 217.26 |
+| First trim | 0 → 8 | 43,574 → 886 | 1,672.78 → 175.66 | 2,551.43 → 938.92 |
+| Second trim | 8 → 8 | 478 → 542 | 159.38 → 170.78 | 896.44 → 896.51 |
+
+The second round read 64 extra tokens. Across all 16 trims, the saved references reduced prompt work by **96.8%**, from 44,052 to 1,428 tokens. All 40 responses matched, including the eight short requests used to force turnover. Run each command against a fresh instance of the corresponding build.
+
+```sh
+python3 tests/serve_bench.py --restore-orders > /tmp/bloodchonk-restore.jsonl
+python3 tests/serve_bench.py --restore-orders --reference /tmp/bloodchonk-restore.jsonl
+```
+
+### Simulated edit traffic
+
+These are token counts from the Blood cache code with a simulated memory backend. The backend tags each write and checks restored rows and positions. This lets us examine more request sequences than the timed four-Spark runs. It does not measure GPU time or answer quality.
+
+The mixed trace varied document length, edit position, order of return and memory pressure. It included 1–144 simultaneous histories and 24,808 return visits. Across those visits, rereading fell from **116,809,583 to 89,417,537 tokens**. The new policy saved work on 4,956 visits and read more on 402. Within that trace, shortening a sheet with at most eight chats active went from 47 complete misses to seven in 154 attempts.
+
+In a separate set of nine rounds of edits to roughly 6,840-token sheets, the tradeoff was clearest when the same few active chats were repeatedly changed a little earlier in the message. A suffix starting 513–2,312 tokens from the end cost an extra 47 tokens per active edit on average. The same pattern across more chats was substantially cheaper.
+
+| Edit position | Chats | Returns | Reread before | Reread after | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Across the sheet | 1–8 | 162 | 862,255 | 611,695 | −29.06% |
+| Across the sheet | 12–144 | 3,807 | 26,037,333 | 23,440,341 | −9.97% |
+| Near the end | 1–8 | 162 | 19,340 | 14,831 | −23.31% |
+| Near the end | 12–144 | 3,807 | 26,037,333 | 15,838,946 | −39.17% |
+| 513–2,312 from the end | 1–8 | 162 | 139,343 | 147,023 | +5.51% |
+| 513–2,312 from the end | 12–144 | 3,807 | 26,037,333 | 19,758,101 | −24.12% |
+
+A second, independently generated trace randomly mixed appends, trims, revisions, restores and retries across 4–191 chats, with 33,096 return visits. The policy was fixed before this trace ran. Token rereads fell **3.09%** overall, from 122,813,649 to 119,019,611. Complete misses fell from 13,224 to 12,342. Rereads declined for all nine tested chat counts, from a 20.32% reduction at eight chats to 0.58% at 191. Appends and repeat requests each had one additional complete miss. Opening markers were available on 1,576 of 6,578 repeats, up from 1,429.
+
 ## Switching between long documents
 
 We opened four synthetic dispatch documents on an endpoint with 131,072 positions, eight active histories and a 4,096 MiB compact pool. For each we asked a new question, replaced it, repeated it and continued from the original follow-up. The smaller builds included the edit proposal and free-space allocator. The last run used free space for long attention windows as well. All three runs returned the 20 expected pickup codes. The prompt counts, hits and streamed digests matched.
