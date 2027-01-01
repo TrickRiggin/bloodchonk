@@ -808,6 +808,270 @@ priv fn check_fork_loan(
     if w.rank == 0 { std.sys.Stdio.write_out("FORK_LOAN_TEST_PASS hit=$hit restored=40\n")? }
 }
 
+// Two short histories each lend their unused slots to a longer one.
+// An edit lands on the last slot of the next victim, which immediately
+// needs that memory for compact records. Exercise the short retry too.
+priv fn check_edit_samples(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let banks: Vec<PrefixCache> = []
+    let states: Vec<KvState> = []
+    allocate_histories(mut banks, mut states, 3, 35, 1200, 4800, w.tp_size, prime)
+    let pool = create_overflow(1048576, b_pf.idx_scores, b_pf.scratch_bytes)
+    share_checkpoints(mut pool, banks)
+    let prior: Vec<i32> = []
+    let parent = stream[0..4705].to_vec()
+    let hit = 0i32
+    for i in 0..3u64 {
+        let pr = if i < 2 { parent[0..33].to_vec() } else { parent.clone() }
+        if i < 2 { pr[1] = 9000 + i.to_i64() }
+        let selected = select_prefix(mut banks, states, pr, i + 1, mut pool, mut prior)
+        assert selected == i
+        let live = request_state(mut banks, states, i, pr.len().to_i32(), mut pool)
+        let _ = lockstep_prefill(w, live, mut banks[i], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        park_state(banks[i], states[i], live)
+        assert hit == 0
+    }
+    let chosen = 0i32
+    let kept = 0i32
+    let retired = 0i32
+    for point in banks[2].samples {
+        if !point.ready { continue }
+        if point.bank == 0 && point.slot == 34 { chosen = point.pos }
+        if point.bank == 0 && point.slot == 25 { kept = point.pos }
+        if point.bank == 1 && point.slot == 23 { retired = point.pos }
+    }
+    assert retired > 0 && kept > retired && chosen > kept && chosen < 4700
+    assert chosen % PREFIX_STRIDE == PREFIX_STRIDE / 2
+    let child = parent.clone()
+    child[chosen.to_u64() + 1] += 1
+    let edits: Vec<Vec<i64>> = [parent[0..chosen.to_u64()].to_vec(), child.clone(), parent.clone()]
+    let other = parent.clone()
+    other[1] = 9001
+    // Filling the other lender must retire its points. Retain the
+    // first lender's untouched slots through both requests.
+    edits.push(other)
+    edits.push(parent[0..kept.to_u64()].to_vec())
+    edits.push(parent[0..retired.to_u64()].to_vec())
+    child[chosen.to_u64() + 1] += 1
+    child[1600] += 1
+    edits.push(child)
+    for i in 0..edits.len() {
+        let pr = edits[i]
+        let n = pr.len().to_i32()
+        let dst = select_prefix(mut banks, states, pr, i + 4, mut pool, mut prior)
+        if i == 0 { assert dst == 3 }
+        if i == 1 {
+            assert dst == 0 && banks[0].max_ckpts < 35 && !pool.entries.is_empty()
+        }
+        if i == 2 {
+            // Slot 1 now belongs to the new branch. Slot 34 belongs
+            // to compact storage. Neither can still serve the parent.
+            let count = 0u64
+            for point in banks[2].samples {
+                if point.bank == 0 {
+                    assert point.slot > 1 && point.slot < banks[0].max_ckpts.to_u64()
+                    count += 1
+                }
+            }
+            assert count > 0
+        }
+        if i == 3 { assert dst == 1 }
+        if i == 4 {
+            assert dst == 3 && !banks[2].samples.is_empty()
+            for point in banks[2].samples { assert point.bank == 0 }
+        }
+        let live = request_state(mut banks, states, dst, n, mut pool)
+        let seed = lockstep_prefill(w, live, mut banks[dst], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        park_state(banks[dst], states[dst], live)
+        let unused = 0i32
+        let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut unused)
+        if (i <= 1 && hit != chosen) || (i == 2 && hit != n) || (i == 4 && hit != kept)
+           || (i == 5 && hit >= retired) || seed != expected || unused != 0 {
+            fail LoadError { msg: "sample $i hit $hit of $n seed $seed vs $expected" }
+        }
+        check_live_state(live, gold, no_cache, d_h, anchor, n, prime)?
+    }
+    free_overflow(pool)
+    for bank in banks { free_prefix_cache(bank) }
+    for st in states { free_kv_state(st) }
+    if w.rank == 0 { std.sys.Stdio.write_out("SAMPLE_TEST_PASS hit=$chosen kept=$kept retired=$retired cases=${edits.len()}\n")? }
+}
+
+// The two prompts alternate in one active bank. An incoming marker must
+// survive the outgoing chat immediately reusing its address. Compare
+// every restored row to a fresh target step, including shifted MTP keys.
+priv fn check_archived_marker(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let cases = 0i32
+    // Force all three backup sizes. The short, striped and no-padding
+    // fixtures still compare all recurrent, hidden and attention bytes.
+    let tight = if prime { 183i32 } else { 199i32 }
+    for n in [33i32, 255, 128, 256, tight, 126] {
+        let states: Vec<KvState> = []
+        let banks: Vec<PrefixCache> = []
+        let backup = n != 33 && n != 255
+        let single = n == 126
+        // Two slots leave no space for a two-slot backup after saving
+        // the prompt, so the gap and its eviction are exercised too.
+        let slots = if single { 3i32 } else if backup { 24i32 } else { 2i32 }
+        allocate_histories(mut banks, mut states, 1, slots, 129, 516, w.tp_size, prime)
+        // With two occupied records, the first one consumes half
+        // the budget. The second has to drop its optional checkpoint.
+        // At 255 rows leave room for one parked marker, but less than
+        // a 4,096-row window even with the draft layer disabled.
+        let size = if backup { 2 * reserved_size(packed_size(banks[0], states[0], n.to_u64())) }
+                   else if n == 33 { 64u64 * 1048576 } else { 44u64 * 1048576 }
+        let pool = create_overflow(size, b_pf.idx_scores, b_pf.scratch_bytes)
+        share_checkpoints(mut pool, banks)
+        let prior: Vec<i32> = []
+        for i in 0..6u64 {
+            let pr = stream[0..n.to_u64()].to_vec()
+            pr[1] = if backup && i == 0 { 11929i64 } else { 11927 + (i % 2).to_i64() }
+            // One system boundary on the first stride leaves exactly
+            // one spare slot. A closing instruction would also request
+            // the nearby edit checkpoints.
+            if single { pr[63] = SYS_END }
+            else if backup { pr[n.to_u64() - 1] = INST_END }
+            let returning = if backup { i >= 3 } else { i >= 2 }
+            let displaced = i == 4 && (n == 33 || backup)
+            let wanted = if returning { n } else { 0i32 }
+            if returning {
+                if backup {
+                    assert pool.entries.len() == 2
+                    let entry = pool.entries[1]
+                    assert entry.bytes == entry.main_bytes && entry.branch > 0
+                    let .Some(saved) = entry.retry else { assert false; return }
+                    let count = if single { 1u64 } else if n == tight { 3u64 } else { 2u64 }
+                    assert saved.slots == count && (saved.tail == 0) == (single || n == tight)
+                    if displaced {
+                        // Each part of a backup can be reclaimed separately.
+                        let k = if n == 128 || single { 0u64 } else if n == 256 { 1u64 } else { 2u64 }
+                        let index = saved.slot + k
+                        claim_slot(mut banks[0], index, -1)
+                        let addr = checkpoint_at(banks[0], index, 0).conv
+                        assert BlCuda.zero(addr, checkpoint_bytes(banks[0])) == 0
+                        wanted = entry.branch
+                    }
+                } else {
+                    assert pool.entries.len() == 1 && pool.entries[0].marker.bytes > 0
+                    if displaced {
+                        // A long active request may reclaim a borrowed marker.
+                        let view = lend_window(mut pool, 0, states[0], 516, 257)
+                        assert view is .Some(_) && pool.entries[0].marker.bytes == 0
+                        forget_window(mut pool, 0)
+                    }
+                }
+            }
+            let dst = select_prefix(mut banks, states, pr, i + 1, mut pool, mut prior)
+            assert dst == 0 && pool.restored == returning
+            let live = request_state(mut banks, states, dst, n + 1, mut pool)
+            let hit = 0i32
+            let seed = lockstep_prefill(w, live, mut banks[dst], b1, b_pf, plan, pr, prime, d_h, mut hit)
+            let unused = 0i32
+            let ref = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut unused)
+            assert seed == ref && unused == 0 && hit == wanted
+            let stats = new_stats()
+            let fresh = new_stats()
+            // The state test fixes this input token, independent of the
+            // synthetic prompt's prediction. Both paths run the same head.
+            let pos = n
+            let tok = THINK_START
+            let ids = lockstep_decode_round(w, live, b1, b1, plan, prime, 1, d_h,
+                mut banks[dst], mut stats, mut pos, mut tok)
+            let ref_pos = n
+            let ref_tok = THINK_START
+            let expected = lockstep_decode_round(w, gold, b1, b1, plan, prime, 1, anchor,
+                mut no_cache, mut fresh, mut ref_pos, mut ref_tok)
+            if ids[0] != expected[0] || pos != n + 1 || ref_pos != pos || tok != ref_tok ||
+               stats.marker_hit != (returning && !displaced && !single) || fresh.marker_hit {
+                fail LoadError { msg: "archived marker $i for $n tokens" }
+            }
+            check_live_state(live, gold, no_cache, d_h, anchor, n + 1, prime)?
+            park_state(banks[dst], states[dst], live)
+            cases += 1
+        }
+        free_overflow(pool)
+        for bank in banks { free_prefix_cache(bank) }
+        for st in states { free_kv_state(st) }
+    }
+    if w.rank == 0 { std.sys.Stdio.write_out("ARCHIVED_MARKER_TEST_PASS cases=$cases\n")? }
+}
+
+// First take two different edits from a packed document. Then fill the
+// very slots that held its extra checkpoints with another document.
+// Exact token overlap alone must never authorize stale device memory.
+priv fn check_packed_fork(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let banks: Vec<PrefixCache> = []
+    let states: Vec<KvState> = []
+    allocate_histories(mut banks, mut states, 3, 35, 1200, 4800, w.tp_size, prime)
+    let pool = create_overflow(268435456, b_pf.idx_scores, b_pf.scratch_bytes)
+    share_checkpoints(mut pool, banks)
+    let prior: Vec<i32> = []
+    let parent = stream[0..4705].to_vec()
+    let first = 0i32
+    let second = 0i32
+    let retired = 0i32
+    for i in 0..8u64 {
+        let pr = parent.clone()
+        if i >= 1 && i <= 3 {
+            pr.truncate(33)
+            pr[1] = 9311 + i.to_i64()
+        }
+        if i == 4 || i == 5 {
+            assert pool.entries[0].tokens.len() == parent.len()
+            // The last question began earlier. A shorter copy of the
+            // original should still use the later checkpoint.
+            assert pool.entries[0].branch == 2255 && first > 2255
+            // The next history to be replaced supplied this checkpoint.
+            let n = if i == 4 { first } else { second }
+            pr.truncate(n.to_u64())
+        }
+        if i == 6 { pr[1] = 10357 }
+        if i == 7 { pr.truncate(retired.to_u64()) }
+        let dst = select_prefix(mut banks, states, pr, i + 1, mut pool, mut prior)
+        if i == 4 || i == 5 { assert pool.restored && dst == i - 3 }
+        let n = pr.len().to_i32()
+        let live = request_state(mut banks, states, dst, n, mut pool)
+        let hit = 0i32
+        let got = lockstep_prefill(w, live, mut banks[dst], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        if i == 0 {
+            for p in banks[dst].samples {
+                if !p.ready { continue }
+                if p.bank == 1 && p.slot == 23 { first = p.pos }
+                if p.bank == 2 && p.slot == 28 { second = p.pos }
+                if p.bank == 1 && p.slot == 15 { retired = p.pos }
+            }
+            assert retired > 0 && first > retired && second > first
+        }
+        let other = 0i32
+        let want = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut other)
+        if got != want || other != 0 || ((i == 4 || i == 5) && hit != n) || (i == 7 && hit >= retired) {
+            fail LoadError { msg: "archive edit $i hit $hit of $n predicted $got vs $want" }
+        }
+        check_live_state(live, gold, no_cache, d_h, anchor, n, prime)?
+        park_state(banks[dst], states[dst], live)
+        if i == 6 {
+            assert dst == 0
+            let invalid = false
+            for point in pool.entries[0].samples {
+                if point.pos == retired && !live_sample(banks, point) { invalid = true }
+            }
+            assert invalid
+        }
+    }
+    free_overflow(pool)
+    for bank in banks { free_prefix_cache(bank) }
+    for st in states { free_kv_state(st) }
+    if w.rank == 0 { std.sys.Stdio.write_out("PACKED_FORK_TEST_PASS first=$first second=$second retired=$retired cases=8\n")? }
+}
+
 pub fn state_cases(
     w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>, d_h: u64, prime: bool
 ) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
@@ -987,6 +1251,13 @@ pub fn state_cases(
                        mut banks, states, gold, mut no_cache)?
         check_lending(w, b1, b_pf, base, plan, d_h, anchor, prime, stream,
                        mut banks, states, gold, mut no_cache)?
+    }
+    if b_pf.max_ctx >= 4705 && w.tp_size == 4 {
+        check_packed_fork(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
+        check_edit_samples(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
+    }
+    if b_pf.max_ctx >= 516 && w.tp_size == 4 {
+        check_archived_marker(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
     }
     if b_pf.max_ctx >= 1034 && w.tp_size == 4 {
         check_fork_loan(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?

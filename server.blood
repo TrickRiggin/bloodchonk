@@ -553,7 +553,7 @@ priv fn prepare_reply(
     if pending == 0 {
         let hit = caches[bank].tokens.len().to_i32()
         assert usable_checkpoint(hit, hit + prompt.len().to_i32())
-        fork_prefix(mut caches, states, bank, work, hit, mut pool)
+        fork_prefix(mut caches, states, bank, work, hit, 0, mut pool)
         restore_checkpoint(caches[work], states[work], 0, d_h_anchor)
     }
     let start = caches[work].tokens.len().to_i32()
@@ -821,7 +821,7 @@ pub fn cmd_serve(
                     reply = all_cont
                     source = bank
                 }
-                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()} prior=${stats.prior_rounds}/${stats.prior_accepted} ahead=$ahead checkpoints=${caches[bank].ckpt_pos.len()}/${caches[bank].max_ckpts} compact_bytes=${pool.used} lent_bytes=${pool.capacity - pool.budget}\n") catch {
+                std.sys.Stdio.write_out("[bloodchonk] #$req_seq prompt=$plen (hit=$hit_toks new=$new_pf ttft=${pf_ms}ms ${pf_tps}tok/s) gen=$gen_cnt rounds=$rounds marker_hit=${stats.marker_hit} retry_rounds=${stats.retry_rounds} lookup_rounds=${stats.lookups} lookup_accepted=${stats.lookup_accepted} acc=${mean_acc} dec=${dec_tps}tok/s total=${tot_ms}ms stream=${creq.stream} nodelay=$nodelay overflow_hit=${pool.restored} packed=${pool.entries.len()} prior=${stats.prior_rounds}/${stats.prior_accepted} ahead=$ahead checkpoints=${caches[bank].ckpt_pos.len()}/${caches[bank].max_ckpts} compact_bytes=${pool.used} lent_bytes=${pool.capacity - pool.budget} samples=${caches[bank].samples.len()}\n") catch {
                     e => { std.sync.Channel.close(jobs); std.tasks.Task.cancel(move io); fail e }
                 }
             }

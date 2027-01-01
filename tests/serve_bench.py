@@ -157,6 +157,46 @@ def pasted_orders(sheets=16):
             yield f"{label}-{i + 1}", messages, 1024, codes[order]
 
 
+def trimmed_orders():
+    """Edit the middle of a long sheet and later recover the entire original."""
+    case = 0
+    for size in (17, 6, 2):
+        lines, codes = [], {}
+        for j in range(size):
+            block, keys = order_sheet(300000 + size * 30000 + j * 1711)
+            header, *section = block["content"].splitlines()
+            lines.extend(section)
+            codes.update(keys)
+        numbers = list(codes)
+        for percent in (100, 21, 38, 52, 64, 75, 86, 94, 97, 99, 100):
+            end = len(numbers) * percent // 100
+            number = numbers[end - 7]
+            body = "\n".join([header, *lines[:end]])
+            sheet = {"role": "system", "content": body}
+            yield f"doc{size}-{case}", [sheet, ask_order(number)], 512, codes[number]
+            case += 1
+
+
+def alternating_sheets():
+    """Reopen and edit twelve large sheets across eight active histories."""
+    docs = []
+    for i in range(12):
+        codes, rows = {}, []
+        for j in range(3 + i % 3):
+            sheet, section = order_sheet(1100000 + i * 18000 + j * 1800)
+            heading, *entries = sheet["content"].splitlines()
+            rows.extend(entries)
+            codes.update(section)
+        docs.append((heading, rows, codes))
+    for cycle, name in enumerate(("open", "cut", "expand", "edit", "restore")):
+        for i, (heading, rows, codes) in enumerate(docs):
+            percent = (100, 28 + 7 * (i % 5), 80 + i, 52 + (13 * i % 21), 100)[cycle]
+            end = len(rows) * percent // 100
+            number = list(codes)[end - 4 - i % 4]
+            body = "\n".join([heading, *rows[:end]])
+            yield f"{name}-{i+1}", [{"role": "system", "content": body}, ask_order(number)], 512, codes[number]
+
+
 def message_reuse(inline=False):
     """Keep the notes fixed. Change the last question in this message or the next."""
     samples = [
@@ -263,6 +303,12 @@ if __name__ == "__main__":
                        help="open dispatch sheets (default 8) and return for a different code on each")
     suite.add_argument("--message-reuse", action="store_true",
                        help="retry and edit prompts with unchanged English and multilingual bodies (131072 context)")
+    suite.add_argument("--alternate-orders", action="store_true",
+                       help="trim and reopen twelve long documents across eight active chats")
+    suite.add_argument("--trim-orders", action="store_true",
+                       help="cut and reopen 13K, 41K and 115K dispatch sheets (131072 context)")
+    parser.add_argument("--between-visits", action="store_true",
+                        help="with --trim-orders, insert one new short chat per active history before each return")
     suite.add_argument("--inline-edits", action="store_true",
                        help="retry and edit the question inside a single 100K or 121K user message")
     suite.add_argument("--long-orders", action="store_true",
@@ -274,12 +320,14 @@ if __name__ == "__main__":
     parser.add_argument("--reasoning-effort", choices=("low", "high", "max"))
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--reference", type=Path, help="compare all streamed pieces with a previous JSONL run")
-    parser.add_argument("--histories", type=int, default=8, help="active histories for --isolate-prefill or --pasted-orders")
+    parser.add_argument("--histories", type=int, default=8, help="active histories for prefill and archive experiments")
     parser.add_argument("--overflow-mib", type=int, default=0,
                         help="server's compact prefix memory in MiB for --isolate-prefill")
     parser.add_argument("--isolate-prefill", action="store_true",
                         help="evict all histories with unique short prompts before each pp case")
     args = parser.parse_args()
+    if args.between_visits and not args.trim_orders:
+        parser.error("--between-visits requires --trim-orders")
     if args.edit_orders and args.rotate_orders is None:
         parser.error("--edit-orders requires --rotate-orders")
     if args.overflow_mib < 0 or args.histories < 1:
@@ -298,6 +346,10 @@ if __name__ == "__main__":
         if args.pasted_orders < 1:
             parser.error("--pasted-orders needs at least one sheet")
         rows = pasted_orders(args.pasted_orders)
+    elif args.trim_orders:
+        rows = trimmed_orders()
+    elif args.alternate_orders:
+        rows = alternating_sheets()
     elif args.message_reuse or args.inline_edits:
         rows = message_reuse(args.inline_edits)
     elif args.long_orders:
@@ -310,6 +362,9 @@ if __name__ == "__main__":
     evict_pasted = args.pasted_orders is not None
     for name, messages, count, expected in rows:
         if not args.only or name in args.only:
+            if args.between_visits and seen:
+                for i in range(args.histories):
+                    turnover(args.url, f"{i} shelf for {name}")
             if evict_pasted and name.startswith("edited-"):
                 # A shared system message can keep an early conversation
                 # active. Make every edited sheet exercise compact storage.
@@ -327,6 +382,12 @@ if __name__ == "__main__":
             result = dict(case=name, **request(args.url, messages, count, expected, args.reasoning_effort))
             if args.reasoning_effort:
                 result["reasoning_effort"] = args.reasoning_effort
+            if args.trim_orders or args.alternate_orders:
+                # Reopening the full sheet must reproduce the complete stream,
+                # including the reasoning preceding the six-letter answer.
+                key = messages[0]["content"], messages[1]["content"]
+                if body_checks.setdefault(key, result["sha256"]) != result["sha256"]:
+                    raise AssertionError(f"{name} changed after editing and restoring a sheet")
             if args.message_reuse or args.inline_edits:
                 doc, group, _ = name.split("-")
                 if group == "open":

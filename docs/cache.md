@@ -10,7 +10,7 @@ A cache hit means the server finds an exact token prefix and a usable model chec
 
 **Borrowing spare capacity.** While there is enough contiguous free space, a long chat can keep a second, complete view of its attention rows on every Spark. Each array gets enough rows for the prompt, the requested output and an extra hidden marker, rounded up to a multiple of 4,096. The authoritative parked copy stays available. Compact storage can always reclaim a borrowed window before placing a record. When there is no free space, the shared workspace still handles the same context lengths.
 
-The four ranks make the same placement decisions using the prompt IDs, checkpoint positions and request sequence. A verified opening marker has its own extra row in the active histories. It is regenerated after compact storage restores a prompt. Generated attention rows never substitute for a cold prompt pass.
+The four ranks make the same placement decisions using the prompt IDs, checkpoint positions and request sequence. A verified opening marker has its own checkpoint in each active history. The [archived retry path](#saving-the-start-of-a-reply) can also preserve it. When the marker is missing, the model recomputes it. Generated attention rows never substitute for a cold prompt pass.
 
 ## Why a few prompt tokens may be reread
 
@@ -33,6 +33,57 @@ The two input documents were the English and multilingual samples used for [inli
 
 The [small regression test](../tests/test_archive_edits.py) uses a document that goes from 8,193 tokens to 8,192 and back to 8,193 across three visits, each with a different ending. The old version reused 8,129 tokens once and missed on the last edit. The new version reused 8,129 tokens twice. Both builds produced the same three responses. On a fresh server with eight histories and 4,096 MiB of compact storage, run `python3 tests/test_archive_edits.py` through the local port forward.
 
+### Editing a document after it leaves the active histories
+
+A packed record keeps the attention rows for the whole prompt. Earlier checkpoints in a bank can still be useful until another request writes to the same slots. Each reference records a physical bank, slot and version. Reusing a slot, even temporarily for compact storage, changes its version. A stale reference misses. A live one still has to pass the input token comparison through that position.
+
+For a long prompt the server can also store extra checkpoints in unused slots of other banks. It starts when the uncached input exceeds the bank's slot count times the 64-token stride. The extra samples fall halfway between stride boundaries. It distributes them across banks so replacing one chat leaves samples throughout the document. New long documents can take a share when the spare space fills.
+
+Archived documents of at least 16,384 tokens receive some preference for checkpoints more than 2,048 tokens from the end. When a bank is reused, it can skip up to half its slots to preserve these earlier edits. It keeps at least 32 working slots in the standard configuration. These references never prevent a compact record from reclaiming space. The request stages the selected checkpoint and matching attention rows before any exchange that could overwrite them.
+
+**Editing one sheet at a time.** We opened each sheet, changed its length nine times, then returned to the full sheet before moving to the next. Each request supplied a fresh copy of the document. The earlier build used the active bank's standard checkpoints. The new build could also borrow idle slots and recover earlier edits after displacement. All 33 pickup codes were correct and all reasoning and answer digests matched.
+
+| Original length | Tokens read across nine edits | Median first text | Median first answer |
+| ---: | ---: | ---: | ---: |
+| 115,490 | 11,270 → 934 | 609 → 215 ms | 1.95 → 1.53 s |
+| 40,767 | 2,885 → 869 | 293 → 193 ms | 1.28 → 1.11 s |
+| 13,644 | 790 → 342 | 151 → 150 ms | 1.03 → 1.04 s |
+
+**Test with intervening conversations.** Each sheet was opened, shortened to nine different lengths, then reopened in full. Eight unrelated short chats separated every pair of requests, for 256 other chats per build. The two builds had eight active histories and a 4,096 MiB compact pool per Spark. The earlier build could restore packed prompts and opening markers. The next build also used surviving edit points. The times below are medians over the shortened versions only.
+
+| Original length | Edits hitting a checkpoint | Tokens reread, total | First streamed text | First answer after reasoning |
+| ---: | ---: | ---: | ---: | ---: |
+| 115,490 | 0 → 9 | 722,950 → 934 | 25.54 s → 266 ms | 26.88 s → 1.58 s |
+| 40,767 | 0 → 9 | 255,109 → 421 | 9.00 s → 175 ms | 9.96 s → 1.09 s |
+| 13,644 | 0 → 9 | 85,398 → 310 | 3.12 s → 156 ms | 4.21 s → 1.03 s |
+| All three | 0 → 27 | 1,063,457 → 1,665 | 7.82 s → 175 ms | 8.96 s → 1.21 s |
+
+All 33 sheet requests produced the expected pickup codes. The reasoning and answer streams matched the earlier build, including on all three reopenings. The test measures reuse of identical text up to the first edit. A change near the start of a document can still require reading almost all of it again.
+
+### Editing twelve documents in rotation
+
+The earlier build could already restore older edit points, but one new document could overwrite nearly all of them. We alternated among 12 sheets of roughly 21,000 to 35,000 tokens each. After opening all 12, we shortened each sheet, expanded it, made a different edit, and then returned to the original. Both runs used eight active histories and 4,096 MiB of compact storage per Spark. Times are medians across each set of 12 visits. Tokens read are totals.
+
+| Visit | Hits before → after | Tokens read before → after | First text | First answer |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 0 → 0 | 333,905 → 333,905 | 8.06 → 8.06 s | 9.30 → 9.28 s |
+| Shorten | 0 → 12 | 133,607 → 6,631 | 3.24 s → 356 ms | 4.26 → 1.28 s |
+| Expand | 0 → 12 | 285,868 → 4,268 | 6.93 s → 304 ms | 8.14 → 1.27 s |
+| Change again | 0 → 12 | 207,762 → 4,242 | 4.96 s → 277 ms | 5.83 → 1.22 s |
+| Original | 12 → 12 | 0 → 0 | 50 → 48 ms | 314 → 325 ms |
+
+Across the 36 changes, median time to first text fell from **5.00 seconds to 306 ms**. The first answer arrived in **1.26 seconds**, down from 5.85. The server read 15,141 of 627,237 prompt tokens. Returning to the original already worked in both builds. All 60 answer codes, stream lengths and digests of ordered reasoning and answer fragments matched.
+
+An exact truncation can also end after the saved question boundary. Two state tests ended at positions 3,104 and 3,808 with the last question starting at 2,255. Both restored directly at the end of the shortened input. The same test overwrote an older checkpoint at position 2,016 and confirmed that the cache rejected it.
+
+### Saving the start of a reply
+
+A saved opening marker contains the state immediately after the reasoning-start token, including the extra attention rows and the one-row shift of the draft model. On an exact retry the engine runs the output head on the saved hidden vector. The remainder of the reply still goes through target verification.
+
+With free capacity the compact pool can hold this state in an unreserved gap. An outgoing bank can also lend two slots for a prompt's terminal checkpoint and the post-marker checkpoint. The marker's attention rows fit in unused record padding or a third slot. When the pool has dropped the terminal checkpoint and the remaining slots are scarce, the bank can preserve only the terminal checkpoint. This trades one new marker step for avoiding a reread of the last question in more chats.
+
+In a 16-sheet test on four Sparks, each sheet returned for a follow-up, an edit and a retry. Both builds had eight active histories and a 4,096 MiB pool. Before adding the marker to unreserved gaps, all 16 retries regenerated it. Afterward all 16 reused it. Median time to first streamed text fell from 39.7 to 11.5 ms and time to first answer from 236.4 to 206.6 ms. All 64 complete streams matched. This test had room to spare and does not predict the hit rate of a full archive.
+
 ## What fits
 
 The sizes below apply to one Spark in a four-way run. Memory for weights, communication, work buffers and the active histories is separate from the configured compact pool.
@@ -45,7 +96,7 @@ The sizes below apply to one Spark in a four-way run. Memory for weights, commun
 | Compact record for N tokens, draft disabled | 14,808,064 + 1,980 × N |
 | Optional second checkpoint | 14,808,064 |
 
-Each allocation rounds up to the next **512 KiB**. With drafting enabled, a 6,840-token prompt needs 42.5 MiB with both checkpoints or 28.5 MiB with one. A 4,096 MiB pool by itself fits 96 or 143 such records, in addition to the active histories. Real lengths and checkpoint choices vary.
+Each compact record rounds up to a **256 KiB** boundary. With drafting enabled, a 6,840-token prompt needs 42.25 MiB with both checkpoints or 28.25 MiB with one. A 4,096 MiB pool by itself fits 96 or 144 such records, in addition to the active histories. Real lengths and checkpoint choices vary.
 
 ## Keeping more conversations under pressure
 
@@ -62,17 +113,17 @@ The tradeoff is fewer places to restart when a long document changes. With 32 sl
 
 On a fresh server with eight histories and a **1 MiB** pool, we edited an 8,192-token prompt at 13 positions from 130 through 8,188. We then filled the cache with 512 distinct short prompts, edited a new document, and repeated the original edits. The table counts **unchanged** tokens reread in aggregate across the 13 edits. It excludes the initial open, the changed word and everything after it.
 
-| Test | No loans | Fixed recent region, earlier layout | Current layout |
-| --- | ---: | ---: | ---: |
-| Before filling the cache | 459 | 459 | 459 |
-| New document under pressure | 459 | 10,187 | 2,507 |
-| Original document under pressure | 459 | 10,187 | 1,675 |
+| Test | No loans | Fixed recent region | Adaptive spacing | With spare edit points |
+| --- | ---: | ---: | ---: | ---: |
+| Before filling the cache | 459 | 459 | 459 | 299 |
+| New document under pressure | 459 | 10,187 | 2,507 | 1,227 |
+| Original document under pressure | 459 | 10,187 | 1,675 | 1,291 |
 
 All 554 requests matched the reference run, including the 512 short inserts. A large pool with room to spare can preserve more edit positions. For a single long document with frequent edits far from the end, disabling compact storage is another option.
 
 ### Sixteen conversations in too little space
 
-These measurements used eight active histories, 180 MiB per Spark, the same prompt order and identical response checks. Each stage has 16 requests. The first configuration used least-recently-used replacement after trimming end checkpoints. The second detected scans but could not lend slots. The third includes lending. Times are median milliseconds from request to first nonempty text, including reasoning, and to the first visible answer, after reasoning.
+These measurements used eight active histories, 180 MiB per Spark, the same prompt order and identical response checks. Each stage has 16 requests. The first configuration used least-recently-used replacement after trimming end checkpoints. The second detected scans but could not lend slots. The third includes lending. This first comparison predates the saved opening marker in compact storage. Times are median milliseconds from request to first nonempty text, including reasoning, and to the first visible answer, after reasoning.
 
 | Visit | Old hits | Scan detection only | With loans | First text before → after | First answer before → after |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -83,7 +134,20 @@ These measurements used eight active histories, 180 MiB per Spark, the same prom
 
 All 64 streams in each run matched an independent set of reference replies. The full hit count means each return reused a checkpoint. Some reread the short tail after the last question boundary. The client still verifies the pickup code on every request.
 
+In the same 180 MiB test with saved checkpoints in the unoccupied slots, all 16 retries restored the complete prompt and opening marker. The previous version reread 208 tokens across those retries. All 64 reasoning and answer streams matched.
+
+| Visit | First text with loans | First text with saved markers | First answer with loans | First answer with saved markers |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 2,080.23 | 2,086.32 | 2,944.61 | 2,944.99 |
+| Follow-up | 132.37 | 133.81 | 943.31 | 948.38 |
+| Edited question | 114.13 | 115.06 | 843.22 | 839.77 |
+| Exact retry | 114.70 | 10.99 | 310.90 | 209.72 |
+
+The change mostly benefits retries. A follow-up or a different question still needs a fresh answer. The test includes other engine changes between these builds. The [larger 4,096 MiB comparison](#saving-the-start-of-a-reply) isolates the marker in a free gap.
+
 **Regression checks.** The state test fills the free slots, overwrites unused bytes, restores every compact record and recovers every slot. A separate test puts a long edited branch in a newly freed window. The server must reclaim the destination's free checkpoints *before* copying the branch. Doing it afterward can discard the only copy before the prompt is parked. The test compares the edited branch with a clean run on all four ranks.
+
+The marker checks cover free gaps, borrowed windows, unused padding and one-, two- and three-slot backups. Each runs with drafting on and off. To check that the tests can distinguish a bad restore, we deliberately skipped the version check separately on the single-slot and third-slot paths. Both attempts reused a stale checkpoint. A third change copied the wrong attention row while moving the record. The first token still matched, but the stored bytes differed. The tests rejected all three.
 
 ### Earlier 240 MiB experiment
 
@@ -145,6 +209,9 @@ Use the [launch instructions](../README.md) and a fresh, dedicated server per te
 | Sixteen chats under pressure | `8888 fp8 1 131072 29557 8 180` | `python3 tests/serve_bench.py --rotate-orders 16 --edit-orders` |
 | Deep edits under pressure | `8888 fp8 1 131072 29557 8 1` | `python3 tests/test_cache_pressure.py` |
 | Eight documents in changing order | `8888 fp8 1 8192 29557 3 181` | `python3 tests/test_rotation.py` |
+| Nine trims per document | `8888 fp8 1 131072 29557 8 4096` | `python3 tests/serve_bench.py --trim-orders` |
+| Same edits after displacement | `8888 fp8 1 131072 29557 8 4096` | `python3 tests/serve_bench.py --trim-orders --between-visits` |
+| Twelve competing sheets | `8888 fp8 1 131072 29557 8 4096` | `python3 tests/serve_bench.py --alternate-orders` |
 | Long dispatch sheets | `8888 fp8 1 131072 29557 8 4096` | `python3 tests/serve_bench.py --long-orders` |
 
 Run `./scripts/sparks.sh state-test fp8 1 5000` on idle GPUs with serving stopped to exercise the low-level state checks. For the deep-edit test, redirect stdout to a JSONL file. Pass `--reference` with that file on the second run to compare complete choices and token counts.

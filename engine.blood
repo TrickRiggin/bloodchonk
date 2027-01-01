@@ -324,9 +324,18 @@ pub struct PrefixCache {
     pub ssm_bytes_layer: u64
     // One contiguous [convolution, recurrent state, hidden row] per slot.
     pub checkpoints: u64
+    // Check versions before matching borrowed points. Discard stale
+    // references before assigning this request's checkpoints.
+    pub samples: Vec<EditSample>
     pub ckpt_pos: Vec<i32>
     pub ckpt_slot: Vec<i32>
     pub seed_by_slot: Vec<i32>
+    pub versions: Vec<u64>
+    pub borrowed_end: u64
+    // Skip a subset of live archive references when picking slots for
+    // ordinary checkpoints. The compact allocator can still reclaim them.
+    pub retained: i32
+    pub retain_slot: Vec<bool>
     pub system_end: i32
     pub user_start: i32
     pub has_marker: bool
@@ -353,9 +362,13 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
         conv_bytes_layer: conv_b,
         ssm_bytes_layer: ssm_b,
         checkpoints: storage,
+        samples: [],
         ckpt_pos: [],
         ckpt_slot: [],
         seed_by_slot: Vec.filled(mcu, -1),
+        versions: Vec.filled(mcu, 0u64),
+        borrowed_end: 0,
+        retained: 0, retain_slot: [],
         system_end: 0,
         user_start: 0,
         has_marker: false, retry_draft: [],
@@ -369,6 +382,9 @@ pub fn free_prefix_cache(c: PrefixCache) needs { BlCuda } {
 }
 
 pub fn prefix_cache_clear(mut c: PrefixCache) {
+    c.retain_slot = []
+    c.retained = 0
+    c.samples = []
     c.ckpt_pos = []
     c.ckpt_slot = []
     c.tokens = []
@@ -409,11 +425,11 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
     if n_cur > 0 && c.ckpt_pos[n_cur - 1] == pos { return -1 }
 
     let slot: i32 = -1
-    if n_cur.to_i32() < c.max_ckpts {
-        // Pick lowest unused pool slot in [0..max_ckpts-1]
+    if n_cur.to_i32() < c.max_ckpts - c.retained {
+        // Pick the lowest slot available to this prompt.
         let cand: i32 = 0
         while cand < c.max_ckpts {
-            let used = false
+            let used = !c.retain_slot.is_empty() && c.retain_slot[cand.to_u64()]
             let j: u64 = 0
             while j < n_cur {
                 if c.ckpt_slot[j] == cand { used = true; break }
@@ -429,7 +445,7 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
         // Keep room for the closely spaced end edits and turn markers.
         // When lending slots, scale both recent tiers together. Otherwise
         // they crowd out nearly every sample in the older document.
-        let spare = c.max_ckpts - PREFILL_BASE / PREFIX_STRIDE
+        let spare = c.max_ckpts - c.retained - PREFILL_BASE / PREFIX_STRIDE
         let window = (spare / 4) * PREFIX_STRIDE
         let recent = if window >= PREFILL_BASE { PREFILL_BASE }
                      else if window < 128 { 128i32 } else { window }
@@ -474,7 +490,7 @@ priv fn prefix_reserve(mut c: PrefixCache, pos: i32, seed: i32) -> i32 {
         c.ckpt_slot = []
     }
     assert slot >= 0
-    c.seed_by_slot[slot.to_u64()] = seed
+    claim_slot(mut c, slot.to_u64(), seed)
     c.ckpt_pos.push(pos)
     c.ckpt_slot.push(slot)
     slot
@@ -520,7 +536,8 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, user_end: i
             cuts.push(checkpoint_at(c, su, pos - pos0))
         }
     }
-    cuts
+    if c.samples.is_empty() { cuts }
+    else { merge_samples(mut c, cuts, pos0, chunk.len().to_i32()) }
 }
 
 // Chunk boundaries and prompt tails can copy the contiguous state in bulk.
@@ -547,6 +564,10 @@ pub fn prefix_cache_save(mut c: PrefixCache, st: KvState, d_last_h: u64, pos: i3
 // chunk. Reuse such a checkpoint for an identical retry only. Generated rows
 // are also decoded with different math and never masquerade as cold prefill.
 pub fn prefix_match(c: PrefixCache, prompt: Vec<i64>) -> i32 {
+    match_history(c, prompt, false).pos
+}
+
+priv fn match_history(c: PrefixCache, prompt: Vec<i64>, samples: bool) -> PrefixHit {
     let n = prompt.len().to_i32()
     let cn = c.tokens.len().to_i32()
     let limit = if n < cn { n } else { cn }
@@ -559,24 +580,185 @@ pub fn prefix_match(c: PrefixCache, prompt: Vec<i64>) -> i32 {
         if pos > lcp { break }
         if usable_checkpoint(pos, n) { best = pos }
     }
-    best
+    let sample = 0u64
+    if samples {
+        for point in c.samples {
+            if point.pos > lcp { break }
+            if point.ready && point.pos > best && usable_checkpoint(point.pos, n) {
+                sample = point.conv
+                best = point.pos
+            }
+        }
+    }
+    PrefixHit { pos: best, sample: sample }
+}
+
+// A short or idle history leaves some of its ordinary slots unwritten.
+// Borrow only the high end, below any region lent to compact records.
+// Each point belongs to exactly one parent. It becomes an ordinary
+// checkpoint in the child only after matching the actual input IDs.
+@derive(Copy)
+pub struct EditSample {
+    pub pos: i32
+    pub bank: u64
+    pub slot: u64
+    pub conv: u64
+    pub ready: bool
+    pub version: u64
+}
+
+// A generation follows its physical slot through clears, promotions,
+// forks and compact loans. A sample never owns the slot it references.
+pub fn claim_slot(mut c: PrefixCache, slot: u64, seed: i32) {
+    c.versions[slot] += 1
+    c.seed_by_slot[slot] = seed
+}
+
+pub fn live_sample(banks: Vec<PrefixCache>, point: EditSample) -> bool {
+    let c = banks[point.bank]
+    point.slot < c.max_ckpts.to_u64() && c.versions[point.slot] == point.version
+}
+
+priv fn expire_samples(mut banks: Vec<PrefixCache>) {
+    for i in 0..(banks.len() - 1) { banks[i].borrowed_end = 0 }
+    for i in 0..(banks.len() - 1) {
+        if banks[i].samples.is_empty() { continue }
+        let write = 0u64
+        let read = 0u64
+        while read < banks[i].samples.len() {
+            let point = banks[i].samples[read]
+            if live_sample(banks, point) {
+                if banks[point.bank].borrowed_end <= point.slot {
+                    banks[point.bank].borrowed_end = point.slot + 1
+                }
+                if write != read { banks[i].samples[write] = banks[i].samples[read] }
+                write += 1
+            }
+            read += 1
+        }
+        banks[i].samples.truncate(write)
+    }
+}
+
+// Assign rows halfway between stride boundaries. Space them across
+// the request, rotating through lenders so the next eviction does
+// not remove an entire interval. Ordinary samples always take priority.
+priv fn plan_samples(mut banks: Vec<PrefixCache>, owner: u64, end: u64) {
+    let n = banks.len() - 1
+    let start = banks[owner].tokens.len()
+    let stride = PREFIX_STRIDE.to_u64()
+    if owner >= n || n <= 1 || banks[owner].max_ckpts <= 1 ||
+       end <= start + banks[owner].max_ckpts.to_u64() * stride ||
+       !banks[owner].samples.is_empty() { return }
+    let first = (start / stride + 1) * stride + stride / 2
+    if end <= first + 2 * stride { return }
+    let points = (end - first - stride) / stride
+    expire_samples(mut banks)
+    let next: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        for slot in banks[i].ckpt_slot {
+            if slot.to_u64() >= next[i] { next[i] = slot.to_u64() + 1 }
+        }
+    }
+    // Prefer untouched space. When other documents hold the entire
+    // high end, take a stripe for the newcomer. Stagger the first slot
+    // across banks so edits near either end of an older document can hit.
+    next[owner] = banks[owner].max_ckpts.to_u64()
+    let owners = 1u64
+    let untouched = 0u64
+    for i in 0..n {
+        if !banks[i].samples.is_empty() { owners += 1 }
+        let first_free = next[i]
+        if first_free < banks[i].borrowed_end { first_free = banks[i].borrowed_end }
+        let count = banks[i].max_ckpts.to_u64()
+        assert first_free <= count
+        untouched += count - first_free
+    }
+    let hop = Vec.filled(n, 1u64)
+    let free = 0u64
+    for i in 0..n {
+        let count = banks[i].max_ckpts.to_u64()
+        if next[i] < banks[i].borrowed_end {
+            if untouched >= points {
+                next[i] = banks[i].borrowed_end
+            } else {
+                hop[i] = owners
+                let off = (owner + i) % owners
+                if next[i] + off < count { next[i] += off }
+            }
+        }
+        free += (count - next[i] + hop[i] - 1) / hop[i]
+    }
+    let total = if free < points { free } else { points }
+    let donor = owner
+    for i in 0..total {
+        donor = (donor + 1) % n
+        while next[donor] >= banks[donor].max_ckpts.to_u64() { donor = (donor + 1) % n }
+        let offset = (2 * i + 1) * points / (2 * total)
+        let pos = (first + offset * stride).to_i32()
+        let slot = next[donor]
+        next[donor] += hop[donor]
+        let conv = checkpoint_at(banks[donor], slot, 0).conv
+        claim_slot(mut banks[donor], slot, -1)
+        let version = banks[donor].versions[slot]
+        banks[owner].samples.push(EditSample {
+            pos: pos, bank: donor, slot: slot, conv: conv, ready: false, version: version,
+        })
+    }
+}
+
+priv fn merge_samples(mut c: PrefixCache, cuts: Vec<PrefixCut>, base: i32, rows: i32) -> Vec<PrefixCut> {
+    let result: Vec<PrefixCut> = []
+    let j = 0u64
+    for i in 0..c.samples.len() {
+        let at = c.samples[i].pos - base
+        if at <= 0 { continue }
+        if at >= rows { break }
+        while j < cuts.len() && cuts[j].end_row < at {
+            result.push(cuts[j])
+            j += 1
+        }
+        if j < cuts.len() && cuts[j].end_row == at { continue }
+        assert !c.samples[i].ready
+        let conv = c.samples[i].conv
+        let ssm = conv + c.conv_bytes_layer * N_GDP.to_u64()
+        let hidden = ssm + c.ssm_bytes_layer * N_GDP.to_u64()
+        result.push(PrefixCut { end_row: at, conv: conv, ssm: ssm, hidden: hidden })
+        c.samples[i].ready = true
+    }
+    while j < cuts.len() { result.push(cuts[j]); j += 1 }
+    assert result.len() < rows.to_u64()
+    result
+}
+
+priv struct PrefixHit {
+    pub pos: i32
+    pub sample: u64
 }
 
 // Preserve a sibling prompt on an edit. The active GDP rolling state has
 // already advanced into its answer, so clone a saved boundary, never that state.
 // Only the matching causal KV rows are live. MTP rows lag by one token.
 pub fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
-                    src: u64, dst: u64, hit: i32,
+                    src: u64, dst: u64, hit: i32, sample: u64,
                     mut pool: PrefixOverflow) needs { BlCuda, BlFabric } {
     let count = hit.to_u64()
-    let j: u64 = 0
-    while banks[src].ckpt_pos[j] < hit { j += 1 }
-    let slot = banks[src].ckpt_slot[j].to_u64()
-    let seed = banks[src].seed_by_slot[slot]
     let bytes = checkpoint_bytes(banks[src])
     assert checkpoint_bytes(banks[dst]) == bytes
-    let saved = checkpoint_at(banks[src], slot, 0)
-    assert BlCuda.copy_d2d(banks[dst].checkpoints, saved.conv, bytes) == 0
+    let seed = -1i32
+    let ptr = sample
+    if ptr == 0 {
+        let j: u64 = 0
+        while banks[src].ckpt_pos[j] < hit { j += 1 }
+        let slot = banks[src].ckpt_slot[j].to_u64()
+        seed = banks[src].seed_by_slot[slot]
+        ptr = checkpoint_at(banks[src], slot, 0).conv
+    }
+    assert ptr != banks[dst].checkpoints
+    assert BlCuda.copy_d2d(banks[dst].checkpoints, ptr, bytes) == 0
+    banks[dst].samples = []
+    banks[dst].retain_slot = []
+    banks[dst].retained = 0
     let work = states.len() - 1
     let original = banks[src].tokens.len()
     let limit = states[work].max_ctx
@@ -622,7 +804,7 @@ pub fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     banks[dst].tokens = prefix
     banks[dst].ckpt_pos = [hit]
     banks[dst].ckpt_slot = [0]
-    banks[dst].seed_by_slot[0] = seed
+    claim_slot(mut banks[dst], 0, seed)
 }
 
 // One extra working state lets a request end on a saved ancestor.
@@ -673,15 +855,56 @@ priv fn edit_guesses(c: PrefixCache, hit: i32, prompt: Vec<i64>) -> Vec<i32> {
     []
 }
 
+// A long prompt often replaces another long prompt. Both can fill
+// every available slot. Keep a spread of earlier restart points in
+// place, giving the current prompt at least half the bank and the
+// same working space guaranteed by loan_slots. Slots 0 and 1 are
+// needed for promotion. Skip the most recent two base chunks.
+// The packed question boundary already covers many small tail edits.
+priv fn preserve_edits(pool: PrefixOverflow, mut c: PrefixCache, bank: u64) {
+    c.retain_slot = []
+    c.retained = 0
+    let floor = 2 * (PREFILL_BASE / PREFIX_STRIDE)
+    if c.max_ckpts <= floor || pool.entries.is_empty() { return }
+    let count = c.max_ckpts.to_u64()
+    let eligible: Vec<u64> = []
+    for entry in pool.entries {
+        let n = entry.tokens.len()
+        if n < PREFILL_CHUNK.to_u64() { continue }
+        for point in entry.samples {
+            let j = point.slot
+            if point.bank == bank && j >= 2 && j < count && point.ready &&
+               point.pos.to_u64() + 2 * PREFILL_BASE.to_u64() < n && c.versions[j] == point.version {
+                eligible.push(j)
+            }
+        }
+    }
+    if eligible.is_empty() { return }
+    let share = count / 2
+    if share > count - floor.to_u64() { share = count - floor.to_u64() }
+    let total = if share < eligible.len() { share } else { eligible.len() }
+    c.retain_slot = Vec.filled(c.seed_by_slot.len(), false)
+    for i in 0..total {
+        let j = eligible[(2 * i + 1) * eligible.len() / (2 * total)]
+        if !c.retain_slot[j] {
+            c.retain_slot[j] = true
+            c.retained += 1
+        }
+    }
+}
+
 pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: Vec<i64>,
                      seq: u64, mut pool: PrefixOverflow, mut prior: Vec<i32>) -> u64 needs { BlCuda, BlFabric } {
     assert banks.len() > 1 && banks.len() == states.len()
     let histories = banks.len() - 1
     pool.restored = false
+    expire_samples(mut banks)
+    let sample = 0u64
     let best: u64 = 0
     let hit: i32 = 0
     for i in 0..histories {
-        let cp = prefix_match(banks[i], prompt)
+        let found = match_history(banks[i], prompt, true)
+        let cp = found.pos
         let full = banks[i].tokens.len() == cp.to_u64()
         let was_full = banks[best].tokens.len() == hit.to_u64()
         let prefer = if cp == 0 { banks[i].last_use < banks[best].last_use }
@@ -693,23 +916,29 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         if cp > hit || (cp == hit && prefer) {
             best = i
             hit = cp
+            sample = found.sample
         }
     }
     pool.cycling = false
     // Promote the longest compact hit. Keep the rewind workspace intact.
-    if overflow_match(pool, prompt, hit) is .Some(index) {
+    if packed_match(pool, banks, prompt, hit) is .Some(found) {
         pool.distance = 0
         let dst = 0u64
         for i in 1..histories {
             if banks[i].last_use < banks[dst].last_use { dst = i }
         }
         forget_window(mut pool, dst)
-        overflow_take(mut pool, index, mut banks[dst], states[dst])
+        if found.sample != 0 {
+            overflow_fork(mut pool, found, mut banks[dst], states[dst], seq)
+        } else {
+            take_packed(mut pool, found.index, found.retry, mut banks[dst], states[dst])
+        }
         let restored = prefix_match(banks[dst], prompt)
-        assert restored > hit
+        assert restored == found.pos && restored > hit
         prior = edit_guesses(banks[dst], restored, prompt)
         banks[dst].last_use = seq
         reclaim_slots(mut pool, mut banks[dst], dst)
+        preserve_edits(pool, mut banks[dst], dst)
         return dst
     }
     if hit == 0 {
@@ -733,7 +962,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         banks[best].last_use = seq
         let dst = histories
         if banks[dst].tokens.len() != prompt.len() || prefix_match(banks[dst], prompt) != hit {
-            fork_prefix(mut banks, states, best, dst, hit, mut pool)
+            fork_prefix(mut banks, states, best, dst, hit, sample, mut pool)
         }
         return dst
     }
@@ -742,17 +971,26 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         for i in 0..histories {
             if i != best && banks[i].last_use < banks[dst].last_use { dst = i }
         }
+        if sample != 0 {
+            // The lender could itself be replaced and lend its slots
+            // to the compact pool. Save the winner before either write.
+            prefix_cache_clear(mut banks[histories])
+            let tmp = banks[histories].checkpoints
+            assert BlCuda.copy_d2d(tmp, sample, checkpoint_bytes(banks[best])) == 0
+            sample = tmp
+        }
         overflow_save(mut pool, mut banks[dst], states[dst], true)
         // A new long branch can live exclusively in a borrowed window
         // until park_state runs. Reclaim the destination's free slots
         // before placing that window, never between the fork and the park.
         reclaim_slots(mut pool, mut banks[dst], dst)
-        fork_prefix(mut banks, states, best, dst, hit, mut pool)
+        fork_prefix(mut banks, states, best, dst, hit, sample, mut pool)
         // Reusing an ancestor is a cache access too. Retain it across
         // sibling edits, including the checkpoints before their fork.
         banks[best].last_use = seq
         best = dst
     } else {
+        assert sample == 0
         if hit == 0 || shorter {
             overflow_save(mut pool, mut banks[best], states[best], hit == 0)
         }
@@ -765,6 +1003,10 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         reclaim_slots(mut pool, mut banks[best], best)
     }
     banks[best].last_use = seq
+    if !pool.arrays.is_empty() {
+        preserve_edits(pool, mut banks[best], best)
+        plan_samples(mut banks, best, prompt.len())
+    }
     best
 }
 
@@ -790,7 +1032,9 @@ pub fn prefix_cache_restore(
         if !same { c.retry_draft = [] }
     }
     if best_pos <= 0 {
-        prefix_cache_clear(mut c)
+        // The selected empty bank may already have a plan for this input.
+        // Preserve those unused destinations, never old captured rows.
+        if !c.tokens.is_empty() { prefix_cache_clear(mut c) }
         reset_kv_state(st)
         return 0
     }
@@ -798,6 +1042,7 @@ pub fn prefix_cache_restore(
     while c.ckpt_pos[keep - 1] > best_pos { keep -= 1 }
     c.ckpt_pos.truncate(keep)
     c.ckpt_slot.truncate(keep)
+    if best_pos.to_u64() < c.tokens.len() { c.samples = [] }
     c.tokens.truncate(best_pos.to_u64())
     if c.system_end > best_pos { c.system_end = 0 }
     if c.user_start > best_pos { c.user_start = 0 }

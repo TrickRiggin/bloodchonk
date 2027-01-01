@@ -60,6 +60,8 @@ The [tokenizer test](tests/test_tokenizer.py) includes 13 message edits with 4,3
 
 An additional [eviction test](docs/cache.md#when-an-archived-document-gets-one-token-shorter) checked that shortening a long message by one token still left a usable checkpoint on the next edit.
 
+A [separate test of archived documents](docs/cache.md#editing-a-document-after-it-leaves-the-active-histories) inserted eight other chats between visits. Median time to the first answer after an edit fell from **8.96 to 1.21 seconds** over 27 edits. On an [exact retry](docs/cache.md#saving-the-start-of-a-reply), a saved opening marker can also avoid the first decode step.
+
 ### Preparing a reply during a pause
 
 After a response, chat clients usually return the visible assistant message with their next question. The optional final `serve` parameter sets an idle delay in milliseconds. With a positive delay the server can process that message in its rewind workspace. It starts only after a complete user turn, normal end of generation and a quiet interval. The default is **0**, which disables this extra GPU work.
