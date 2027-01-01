@@ -162,7 +162,7 @@ priv fn append_prefill(
         let wide_tail = clen <= 8 && pos % PREFILL_BASE > 8
         if wide_tail { assert BlCuda.prefill_wide(1) == 0 }
         let cuts = internal_cuts(mut cache, chunk, pos, user_end)
-        let .Some(out) = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, is_last, cuts, jobs)
+        let .Some(out) = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, false, is_last, cuts, jobs)
             else { return .None }
 
         let last_h_ptr = b_pf.final_h + (clen - 1).to_u64() * h_row_bytes
@@ -363,6 +363,20 @@ priv fn edited_suffix(mut stats: DecodeStats, offset: u64, rows: i32) -> EditGue
     EditGuess { start: found, rows: width }
 }
 
+// The second child occupies the last physical K/V row. If the target
+// chose it, compact that row into the end of the committed path.
+pub fn keep_sibling(st: KvState, at: i32) needs { BlCuda } {
+    let kv = DSA_FP8_ROW_BYTES.to_u64()
+    let ik = IDX_ROW_BYTES.to_u64()
+    let row = at.to_u64()
+    for layer in 0..N_DSA.to_u64() {
+        let a = st.dsa_kv[layer] + row * kv
+        let b = st.idx_k[layer] + row * ik
+        assert BlCuda.copy_d2d(a, a + kv, kv) == 0
+        assert BlCuda.copy_d2d(b, b + ik, ik) == 0
+    }
+}
+
 // Drafting only proposes IDs. The unmodified target verifies every emitted
 // token and all ranks roll back to the same last accepted recurrent state.
 pub fn lockstep_decode_round(
@@ -403,6 +417,7 @@ pub fn lockstep_decode_round(
         let retry = cache.retry_draft.len() > offset
         let found = if retry { 0u64 } else { lookup_suffix(mut stats.history) }
         let from_edit = false
+        let alternate = -1i32
         if retry || found > 0 {
             // Only the live row is certain. Append its K/V now and repair
             // any accepted continuation from verified target states below.
@@ -454,24 +469,47 @@ pub fn lockstep_decode_round(
                     }
                     break
                 }
-                if confidence < DRAFT_CONTINUE { break }
+                if confidence < DRAFT_CONTINUE {
+                    // A low-confidence first or second guess can have
+                    // two children at the same position. Stay within
+                    // the row, output, context and attention limits.
+                    if i <= 1 && proposed.len() < rows.to_u64() {
+                        alternate = draft.others[0]
+                    }
+                    break
+                }
             }
         }
+        let path_len = proposed.len()
+        let siblings = alternate >= 0 && alternate != proposed[path_len - 1].to_i32()
+        if siblings { proposed.push(alternate.to_i64()) }
         let tb = BlCuda.timer_ns()
         let tiled = proposed.len() > 8
         if tiled { assert BlCuda.verify_rows(1) == 0 }
-        let ver = forward_step_greedy(w, st, verify, plan, proposed, pos, true, true)
+        let .Some(ver) = forward_chunk(w, st, verify, plan, proposed, pos, true, true, siblings,
+                                       true, [], []) else { assert false; return [] }
         let tc = BlCuda.timer_ns()
         let accepted: u64 = 0
-        while accepted + 1 < proposed.len() && ver[accepted].to_i64() == proposed[accepted + 1] {
+        while accepted + 1 < path_len && ver[accepted].to_i64() == proposed[accepted + 1] {
             accepted += 1
         }
-        if accepted + 1 < proposed.len() { rollback_gdp_to_slot(st, verify, accepted.to_i32()) }
+        // accepted counts committed guesses. source_row identifies the
+        // physical row for the hidden vector and recurrent rollback.
+        let source_row = accepted
+        if siblings && accepted + 2 == path_len && ver[accepted] == alternate {
+            accepted += 1
+            source_row = path_len
+            keep_sibling(st, pos + accepted.to_i32())
+            proposed[accepted] = proposed[path_len]
+            // The verifier row contains the next token on that path.
+            ver[accepted] = ver[path_len]
+        }
+        if source_row + 1 < proposed.len() { rollback_gdp_to_slot(st, verify, source_row.to_i32()) }
         if accepted > 0 {
             let _ = mtp_step_greedy(w, st, verify, proposed[1..(accepted + 1)].to_vec(), verify.final_h, pos, false)
         }
         if tiled { assert BlCuda.verify_rows(0) == 0 }
-        assert BlCuda.copy_d2d(d_h_anchor, verify.final_h + accepted * h_row_bytes, h_row_bytes) == 0
+        assert BlCuda.copy_d2d(d_h_anchor, verify.final_h + source_row * h_row_bytes, h_row_bytes) == 0
         if from_edit { stats.prior_accepted += accepted }
         else if found > 0 { stats.lookup_accepted += accepted }
         for t in 1..(accepted + 1) { stats.history.ids.push(proposed[t]) }

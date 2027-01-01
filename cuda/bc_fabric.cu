@@ -1495,39 +1495,49 @@ int32_t bc_fabric_bcast_i32(int32_t* host_buf, int64_t count, int32_t root) {
     return 0;
 }
 
-// Distributed TP4 global argmax for vocab-sharded lm_head (8 bytes per token per rank -> ~10 us!)
+// Distributed TP4 top two for the vocab-sharded head.
 // Reduce two disjoint sets of logits. Preserve greedy's earliest-ID tie
 // rule and ignore NaNs just as the original max comparison does.
+// Ordinary decoding uses the winner. The draft head also needs the
+// runner-up ID, with the same lower-ID tie break across devices.
 struct BestTwo {
     float best, runner;
-    int32_t id;
+    int32_t id, alt;
 };
 
 static __host__ __device__ inline BestTwo bc_join_logits(BestTwo a, BestTwo b) {
     if (b.best > a.best || (b.best == a.best && b.id < a.id)) {
-        b.runner = fmaxf(b.runner, a.best);
+        if (a.best > b.runner || (a.best == b.runner && a.id < b.alt)) {
+            b.runner = a.best;
+            b.alt = a.id;
+        }
         return b;
     }
-    a.runner = fmaxf(a.runner, b.best);
+    if (b.best > a.runner || (b.best == a.runner && b.id < a.alt)) {
+        a.runner = b.best;
+        a.alt = b.id;
+    }
     return a;
 }
 
-static constexpr int BC_LOGIT_PARTS = 32;
+static constexpr int BC_MAX_LOGIT_PARTS = 32;
 
 __global__ void bc_logit_parts_kernel(const float* __restrict__ logits, int vocab,
                                        int offset, BestTwo* __restrict__ parts) {
     const int t = blockIdx.y, part = blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* row = logits + (int64_t)t * vocab;
-    BestTwo local{-INFINITY, -INFINITY, offset};
-    for (int j = part * blockDim.x + tid; j < vocab; j += BC_LOGIT_PARTS * blockDim.x) {
+    BestTwo local{-INFINITY, -INFINITY, offset, offset};
+    for (int j = part * blockDim.x + tid; j < vocab; j += gridDim.x * blockDim.x) {
         float v = row[j];
         if (v > local.best) {
             local.runner = local.best;
+            local.alt = local.id;
             local.best = v;
             local.id = j + offset;
         } else if (v > local.runner) {
             local.runner = v;
+            local.alt = j + offset;
         }
     }
     __shared__ BestTwo best[8];
@@ -1535,7 +1545,8 @@ __global__ void bc_logit_parts_kernel(const float* __restrict__ logits, int voca
     for (int step = 16; step > 0; step >>= 1) {
         BestTwo other{__shfl_xor_sync(0xffffffffu, local.best, step),
                       __shfl_xor_sync(0xffffffffu, local.runner, step),
-                      __shfl_xor_sync(0xffffffffu, local.id, step)};
+                      __shfl_xor_sync(0xffffffffu, local.id, step),
+                      __shfl_xor_sync(0xffffffffu, local.alt, step)};
         local = bc_join_logits(local, other);
     }
     if (!lane) best[warp] = local;
@@ -1544,35 +1555,42 @@ __global__ void bc_logit_parts_kernel(const float* __restrict__ logits, int voca
         BestTwo out = best[0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) out = bc_join_logits(out, best[w]);
-        parts[t * BC_LOGIT_PARTS + part] = out;
+        parts[t * gridDim.x + part] = out;
     }
 }
 
 uint64_t bc_logit_scratch_bytes(int32_t m) {
-    return (uint64_t)m * BC_LOGIT_PARTS * sizeof(BestTwo);
+    return (uint64_t)m * BC_MAX_LOGIT_PARTS * sizeof(BestTwo);
 }
 
-// One streaming launch and one small host transfer. Every peer sees the
-// same gap and can make the same speculative scheduling decision locally.
-int32_t bc_fabric_greedy(uint64_t logits, uint64_t scratch, int32_t m, int32_t vocab,
-                         int32_t offset, int32_t* ids, float* gaps, uint64_t stream_handle) {
+// On TP4 write directly into this rank's mapped send slot. A batch
+// with more rows needs fewer blocks per row to fill the GPU, and its
+// partial results cost less to merge on the host.
+int32_t bc_fabric_top_two(uint64_t logits, uint64_t scratch, int32_t m, int32_t vocab,
+                         int32_t offset, int32_t* ids, float* gaps, int32_t* others, uint64_t stream_handle) {
     cudaStream_t st = (cudaStream_t)stream_handle;
     // Match the row capacity of the original gather argmax API.
     if (m < 1 || m > 64 || vocab < 1 || g_fab.pending_buf >= 0) return -1;
-    BestTwo parts[64 * BC_LOGIT_PARTS];
-    dim3 grid(BC_LOGIT_PARTS, m);
-    bc_logit_parts_kernel<<<grid, 256, 0, st>>>((const float*)logits, vocab, offset, (BestTwo*)scratch);
-    if (cudaGetLastError() != cudaSuccess ||
-        cudaMemcpyAsync(parts, (const void*)scratch, bc_logit_scratch_bytes(m), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) return -1;
+    const int count = m <= 4 ? BC_MAX_LOGIT_PARTS : (m < 16 ? 16 : 8);
     const bool multi = g_fab.initialized && g_fab.world != 1;
     const int slot = multi ? (int)(g_fab.call_idx++ & 1u) : 0;
-    uint8_t* arena = multi ? g_fab.host_arena + (size_t)slot * BC_ARENA_BYTES : nullptr;
-    BestTwo* mine = multi ? (BestTwo*)(arena + (size_t)g_fab.rank * BC_SLOT_BYTES) : parts;
+    const size_t base = (size_t)slot * BC_ARENA_BYTES;
+    const size_t stripe = (size_t)g_fab.rank * BC_SLOT_BYTES;
+    static_assert(64 * BC_MAX_LOGIT_PARTS * sizeof(BestTwo) <= BC_SLOT_BYTES);
+    BestTwo local[64 * BC_MAX_LOGIT_PARTS];
+    uint8_t* arena = multi ? g_fab.host_arena + base : nullptr;
+    BestTwo* mine = multi ? (BestTwo*)(arena + stripe) : local;
+    BestTwo* out = multi ? (BestTwo*)(g_fab.dev_arena + base + stripe) : (BestTwo*)scratch;
+    bc_logit_parts_kernel<<<dim3(count, m), 256, 0, st>>>((const float*)logits, vocab, offset, out);
+    if (cudaGetLastError() != cudaSuccess) return -1;
+    if (!multi && cudaMemcpyAsync(local, out, m * count * sizeof(BestTwo),
+                                   cudaMemcpyDeviceToHost, st) != cudaSuccess) return -1;
+    if (cudaStreamSynchronize(st) != cudaSuccess) return -1;
+    // Compact in ascending row order. Only overwrite parts already read.
     for (int t = 0; t < m; ++t) {
-        BestTwo top = parts[t * BC_LOGIT_PARTS];
-        for (int j = 1; j < BC_LOGIT_PARTS; ++j)
-            top = bc_join_logits(top, parts[t * BC_LOGIT_PARTS + j]);
+        BestTwo top = mine[t * count];
+        for (int j = 1; j < count; ++j)
+            top = bc_join_logits(top, mine[t * count + j]);
         mine[t] = top;
     }
     if (multi && fabric_allgather_arena((size_t)m * sizeof(BestTwo), slot)) return -1;
@@ -1583,9 +1601,15 @@ int32_t bc_fabric_greedy(uint64_t logits, uint64_t scratch, int32_t m, int32_t v
                 top = bc_join_logits(top, ((const BestTwo*)(arena + (size_t)r * BC_SLOT_BYTES))[t]);
         }
         ids[t] = top.id;
+        if (others) others[t] = isfinite(top.runner) ? top.alt : -1;
         gaps[t] = top.best - top.runner;
     }
     return 0;
+}
+
+int32_t bc_fabric_greedy(uint64_t logits, uint64_t scratch, int32_t m, int32_t vocab,
+                         int32_t offset, int32_t* ids, float* gaps, uint64_t stream_handle) {
+    return bc_fabric_top_two(logits, scratch, m, vocab, offset, ids, gaps, nullptr, stream_handle);
 }
 
 struct ArgmaxPair {

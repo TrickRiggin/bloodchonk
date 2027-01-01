@@ -91,6 +91,12 @@ pub extern service BlCuda {
                    cuts: u64, count: i32, layer: i32) -> i32 = "bc_gdp_prefill_cuts"
     fn gdp_conv1d_silu(d_qkv_bf16: u64, d_conv_w_bf16: u64, d_conv_state_bf16: u64,
                        m: i32, conv_dim: i32, row_stride: i32) -> i32 = "bc_gdp_conv1d_silu"
+    fn gdp_siblings(qkv: u64, weights: u64, conv: u64, conv_snap: u64, db: u64, a: u64, bias: u64,
+                    ssm: u64, ssm_snap: u64, out: u64, rows: i32, heads: i32, stride: i32,
+                    lower: f32) -> i32 = "bc_gdp_siblings"
+    fn sibling_indices(q: u64, weights: u64, idx_k: u64, q8: u64, weff: u64, scores: u64,
+                       indices: u64, counts: u64, rows: i32, pos: i32, stride: i32, limit: i32,
+                       workspace: u64, available: u64) -> i32 = "bc_sibling_indices"
     fn gdp_conv1d_silu_snap(d_qkv_bf16: u64, d_conv_w_bf16: u64, d_conv_state_bf16: u64, d_conv_snap_bf16: u64,
                             m: i32, conv_dim: i32, row_stride: i32) -> i32 = "bc_gdp_conv1d_silu_snap"
     fn gdp_delta_rule(d_qkv_bf16: u64, d_decay_beta_bf16: u64,

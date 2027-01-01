@@ -2,6 +2,7 @@
 """Four-process RDMA differential test. Run one rank per Spark, no NumPy required."""
 import argparse
 import ctypes as C
+import math
 from pathlib import Path
 import random
 import struct
@@ -39,10 +40,57 @@ def repeat(tile, n):
     return tile*k + tile[:rem]
 
 
+def check_top_two(lib, ok, st, rank, m, errors):
+    i = C.c_int32
+    # Force rank ties, equal alternatives at different positions, and
+    # invalid shards. IDs are global and the smaller ID wins a tie.
+    vocab = 65536
+    trials = [
+        [(2, 9, 14), (1, 8192, 14), (0, 31, 13)],
+        [(3, 82, 9), (3, 8192 + 82, 9), (3, 16384 + 82, 9)],
+        [(1, 127, 9), (2, 31, 6), (0, 255, 6)],
+        [(2, 3, 0), (0, 5, -0.0), (1, 77, float("nan"))],
+        [(3, 65535, -4), (0, 8192, -6), (0, 0, float("nan"))],
+        [(0, 1, 8), (0, 2, float("nan"))],
+        [(3, 989, float("inf")), (3, 65, 3), (1, 78, 3)],
+        [],
+    ]
+    # Use different winners even when successive rows share the same
+    # distribution. A stale slot or row mix-up must be observable.
+    trials = [[(source, (col + 7919 * row) % vocab, value)
+               for source, col, value in trials[row % len(trials)]]
+              for row in range(m)]
+    scores = (C.c_float * (m * vocab))()
+    for row, trial in enumerate(trials):
+        values = bytearray(struct.pack("<f", float("-inf")) * vocab)
+        for source, col, value in trial:
+            if source == rank:
+                struct.pack_into("<f", values, 4 * col, value)
+        C.memmove(C.addressof(scores) + row * 4 * vocab, bytes(values), len(values))
+    d = lib.bc_alloc(C.sizeof(scores))
+    work = lib.bc_alloc(lib.bc_logit_scratch_bytes(m))
+    assert d and work
+    ok(lib.bc_upload_u8, d, scores, C.sizeof(scores))
+    first, second, gaps = (i * m)(), (i * m)(), (C.c_float * m)()
+    ok(lib.bc_fabric_top_two, d, work, m, vocab, rank * vocab, first, gaps, second, st)
+    for row, trial in enumerate(trials):
+        picks = sorted((-v, r * vocab + j) for r, j, v in trial if not math.isnan(v))
+        winner = picks[0][1] if picks else 0
+        runner = picks[1][1] if len(picks) > 1 else -1
+        margin = (picks[1][0] - picks[0][0] if len(picks) > 1
+                  else math.inf if picks else math.nan)
+        if first[row] != winner or second[row] != runner or not (
+                gaps[row] == margin or (math.isnan(gaps[row]) and math.isnan(margin))):
+            errors.append(("top two", m, row, first[row], second[row], gaps[row]))
+    ok(lib.bc_free, d)
+    ok(lib.bc_free, work)
+
+
 def run(rank, master, port):
     lib = C.CDLL(str(Path(__file__).resolve().parents[1] / "cuda/build/libbloodchonk_cuda.so"))
     u, i, p = C.c_uint64, C.c_int32, C.c_void_p
     for name, args in {
+        "logit_scratch_bytes": [i], "fabric_top_two": [u, u, i, i, i, p, p, p, u],
         "init": [i], "fabric_init": [i, i, C.c_char_p, i], "fabric_close": [],
         "alloc": [u], "free": [u], "upload_u8": [u, p, u], "download_u8": [p, u, u],
         "fabric_allreduce_bf16": [u, u, u], "fabric_allreduce2_bf16": [u, u, u, u, u],
@@ -60,7 +108,7 @@ def run(rank, master, port):
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
-        fn.restype = u if name in ("alloc", "stream_handle", "fabric_decode_slot", "fabric_routed_slot", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows") else i
+        fn.restype = u if name in ("logit_scratch_bytes", "alloc", "stream_handle", "fabric_decode_slot", "fabric_routed_slot", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows") else i
 
     def ok(fn, *args):
         rc = fn(*args)
@@ -76,6 +124,9 @@ def run(rank, master, port):
     cases += [(5632*m, 1536*m, False) for m in (1, 7, 64, 128, 512, 2048, 4096, 16384)]
     cases += [(17, 31, False), (524289, 257, False), (524288, 128, False)]
     errors = []
+    top_widths = (1, 2, 3, 4, 5, 8, 15, 16, 17, 32, 64)
+    for m in top_widths:
+        check_top_two(lib, ok, st, rank, m, errors)
     # Poison nonlocal quarters. Both a local full-copy fallback and a
     # swapped peer would now yield the wrong bytes. Check unaligned storage,
     # exact sizes, the inline and dual-rail thresholds, and both row types.
@@ -376,7 +427,7 @@ def run(rank, master, port):
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections, {len(direct)} paired projections, 24 pipelined decode reductions")
+    print(f"PASS rank {rank}, {sum(top_widths)} top-two rows, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections, {len(direct)} paired projections, 24 pipelined decode reductions")
 
 
 if __name__ == "__main__":

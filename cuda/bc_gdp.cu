@@ -50,6 +50,7 @@ __global__ void bc_gdp_conv1d_silu_kernel(
 }
 
 // Same causal conv1d + SiLU, additionally saving post-token conv state into conv_snap[t, 3, conv_dim]
+template<bool Siblings>
 __global__ void bc_gdp_conv1d_silu_snap_kernel(
     __nv_bfloat16* __restrict__ qkv_buf,
     const __nv_bfloat16* __restrict__ conv_w,
@@ -73,6 +74,7 @@ __global__ void bc_gdp_conv1d_silu_snap_kernel(
     float s2 = __bfloat162float(conv_state[2 * (int64_t)conv_dim + c]);
 
     for (int32_t t = 0; t < M; ++t) {
+        const float parent0 = s0, parent1 = s1, parent2 = s2;
         int64_t off = (int64_t)t * row_stride + c;
         float x = __bfloat162float(qkv_buf[off]);
         float acc = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
@@ -85,6 +87,13 @@ __global__ void bc_gdp_conv1d_silu_snap_kernel(
             conv_snap[base + 0 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s0);
             conv_snap[base + 1 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s1);
             conv_snap[base + 2 * (int64_t)conv_dim + c] = __float2bfloat16_rn(s2);
+        }
+        // Both last rows descend from the same prefix. Keep the first
+        // child's snapshot but start the second from the original state.
+        if (Siblings && t == M - 2) {
+            s0 = parent0;
+            s1 = parent1;
+            s2 = parent2;
         }
     }
 
@@ -205,6 +214,7 @@ __global__ void bc_gdp_delta_rule_kernel(
 }
 
 // Same 3-Householder GDP recurrence, additionally writing post-token FP32 state into ssm_snap[t, n_heads, 64, 128]
+template<bool Siblings>
 __global__ void bc_gdp_delta_rule_snap_kernel(
     const __nv_bfloat16* __restrict__ qkv_buf,
     const __nv_bfloat16* __restrict__ decay_beta_buf,
@@ -244,6 +254,7 @@ __global__ void bc_gdp_delta_rule_snap_kernel(
     const float bias_h = dt_bias[h];
 
     for (int32_t t = 0; t < M; ++t) {
+        const float4 parent = make_float4(s0, s1, s2, s3);
         const __nv_bfloat16* row = qkv_buf + (int64_t)t * qkv_row_stride;
         const __nv_bfloat16* db  = decay_beta_buf + (int64_t)t * db_row_stride;
 
@@ -293,6 +304,12 @@ __global__ void bc_gdp_delta_rule_snap_kernel(
         float o_val = bc_warp_sum(fmaf(s0, q0, fmaf(s1, q1, fmaf(s2, q2, s3 * q3))));
         if (lane == 0) {
             out_buf[(int64_t)t * (n_heads * V_DIM) + h * V_DIM + v_row] = __float2bfloat16_rn(o_val);
+        }
+        if (Siblings && t == M - 2) {
+            s0 = parent.x;
+            s1 = parent.y;
+            s2 = parent.z;
+            s3 = parent.w;
         }
     }
 
@@ -657,7 +674,7 @@ int32_t bc_gdp_conv1d_silu_snap(
     int32_t m, int32_t conv_dim, int32_t row_stride
 ) {
     int blocks = (conv_dim + 255) / 256;
-    bc_gdp_conv1d_silu_snap_kernel<<<blocks, 256, 0, bc_get_stream()>>>(
+    bc_gdp_conv1d_silu_snap_kernel<false><<<blocks, 256, 0, bc_get_stream()>>>(
         (__nv_bfloat16*)d_qkv_bf16,
         (const __nv_bfloat16*)d_conv_w_bf16,
         (__nv_bfloat16*)d_conv_state_bf16,
@@ -673,7 +690,7 @@ int32_t bc_gdp_delta_rule_snap(
     int32_t m, int32_t n_heads, int32_t qkv_row_stride, int32_t db_row_stride, float lower_bound
 ) {
     dim3 grid(n_heads, 16);
-    bc_gdp_delta_rule_snap_kernel<<<grid, 128, 0, bc_get_stream()>>>(
+    bc_gdp_delta_rule_snap_kernel<false><<<grid, 128, 0, bc_get_stream()>>>(
         (const __nv_bfloat16*)d_qkv_bf16,
         (const __nv_bfloat16*)d_decay_beta_bf16,
         (const float*)d_a_log_f32,
@@ -683,6 +700,28 @@ int32_t bc_gdp_delta_rule_snap(
         (__nv_bfloat16*)d_out_bf16,
         m, n_heads, qkv_row_stride, db_row_stride, lower_bound);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+
+int32_t bc_gdp_siblings(
+    uint64_t qkv, uint64_t weights, uint64_t conv, uint64_t conv_snap,
+    uint64_t db, uint64_t a, uint64_t bias,
+    uint64_t ssm, uint64_t ssm_snap, uint64_t out,
+    int rows, int heads, int stride, float lower
+) {
+    if ((rows != 3 && rows != 4) || heads < 1 || stride < 704 * heads ||
+        !qkv || !weights || !conv || !conv_snap || !db || !a || !bias || !ssm || !ssm_snap || !out)
+        return -1;
+    int dim = heads * 704;
+    cudaStream_t stream = bc_get_stream();
+    bc_gdp_conv1d_silu_snap_kernel<true><<<(dim + 255) / 256, 256, 0, stream>>>(
+        (__nv_bfloat16*)qkv, (const __nv_bfloat16*)weights, (__nv_bfloat16*)conv,
+        (__nv_bfloat16*)conv_snap, rows, dim, stride);
+    if (cudaGetLastError() != cudaSuccess) return -1;
+    bc_gdp_delta_rule_snap_kernel<true><<<dim3(heads, 16), 128, 0, stream>>>(
+        (const __nv_bfloat16*)qkv, (const __nv_bfloat16*)db, (const float*)a, (const float*)bias,
+        (float*)ssm, (float*)ssm_snap, (__nv_bfloat16*)out, rows, heads, stride, heads * 4, lower);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 } // extern "C"

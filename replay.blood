@@ -1072,6 +1072,73 @@ priv fn check_packed_fork(
     if w.rank == 0 { std.sys.Stdio.write_out("PACKED_FORK_TEST_PASS first=$first second=$second retired=$retired cases=8\n")? }
 }
 
+// A single ordinary target step is the reference for each logical
+// position, including the alternate at the same position as its sibling.
+priv fn check_siblings(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>,
+    anchor: u64, stream: Vec<i64>, gold: KvState, no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    let st = create_kv_state(b_pf.max_ctx, w.tp_size, false)
+    let verify = create_verifier(b_pf, true)
+    let cases = 0i32
+    let bytes = H.to_u64() * 2
+    let warm = create_prefix_cache(w.tp_size, 4)
+    let cb = no_cache.conv_bytes_layer * N_GDP.to_u64()
+    let sb = no_cache.ssm_bytes_layer * N_GDP.to_u64()
+    // Keep the end state too. When the second child wins the target
+    // commits the rolling state without restoring any snapshots.
+    let final = checkpoint_at(warm, warm.seed_by_slot.len(), 0)
+    let lens = [24i32, 1020, 1024, 2044, 2046, 2047, 2048, 16380, 16381, 131068]
+    for pos in lens {
+        if pos + 4 > b_pf.max_ctx { break }
+        let mark = pos.to_u64()
+        let context = stream[0..mark].to_vec()
+        let hit = 0i32
+        let seed = lockstep_prefill(w, gold, mut warm, b1, b_pf, plan, context, false, anchor, mut hit)
+        for m in [3i32, 4] {
+            let input = stream[mark..(mark + m.to_u64())].to_vec()
+            assert input[input.len() - 1] != input[input.len() - 2]
+            let reference = lockstep_prefill(w, gold, mut warm, b1, b_pf, plan, context, false, anchor, mut hit)
+            assert hit == pos && reference == seed
+            assert BlCuda.copy_d2d(st.gdp_conv[0], gold.gdp_conv[0], cb) == 0
+            assert BlCuda.copy_d2d(st.gdp_ssm[0], gold.gdp_ssm[0], sb) == 0
+            for i in 0..N_DSA.to_u64() {
+                assert BlCuda.copy_d2d(st.dsa_kv[i], gold.dsa_kv[i], mark * DSA_FP8_ROW_BYTES.to_u64()) == 0
+                assert BlCuda.copy_d2d(st.idx_k[i], gold.idx_k[i], mark * IDX_ROW_BYTES.to_u64()) == 0
+            }
+            let .Some(ids) = forward_chunk(w, st, verify, plan, input, pos, true, true,
+                                           true, true, [], []) else { assert false; return }
+            assert BlCuda.copy_d2d(final.conv, st.gdp_conv[0], cb) == 0
+            assert BlCuda.copy_d2d(final.ssm, st.gdp_ssm[0], sb) == 0
+            for second in [false, true] {
+                let ref = lockstep_prefill(w, gold, mut warm, b1, b_pf, plan, context, false, anchor, mut hit)
+                assert hit == pos && seed == ref
+                for j in 0..(input.len() - 1) {
+                    let alternate = second && j + 2 == input.len()
+                    let index = if alternate { j + 1 } else { j }
+                    let step = pos + j.to_i32()
+                    let one = forward_step_greedy(w, gold, b1, plan, [input[index]], step, true, false)
+                    if ids[index] != one[0] {
+                        fail LoadError { msg: "id at $index of $m positions $pos and $step" }
+                    }
+                    if alternate {
+                        keep_sibling(st, step)
+                        raw_equal(final.conv, gold.gdp_conv[0], cb, "committed child conv")?
+                        raw_equal(final.ssm, gold.gdp_ssm[0], sb, "committed child state")?
+                    }
+                    rollback_gdp_to_slot(st, verify, index.to_i32())
+                    check_live_state(st, gold, no_cache, verify.final_h + bytes * index, b1.final_h, step + 1, false)?
+                    cases += 1
+                }
+            }
+        }
+    }
+    free_work_bufs(verify)
+    free_kv_state(st)
+    free_prefix_cache(warm)
+    if w.rank == 0 { std.sys.Stdio.write_out("SIBLING_TEST_PASS cases=$cases\n")? }
+}
+
 pub fn state_cases(
     w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>, d_h: u64, prime: bool
 ) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
@@ -1088,7 +1155,8 @@ pub fn state_cases(
     let banks: Vec<PrefixCache> = []
     create_histories(mut banks, mut states, PREFIX_BANKS.to_u64(), PREFIX_MAX_CKPTS, b_pf.max_ctx, w.tp_size, prime)
     let stream: Vec<i64> = [BOS_TOKEN]
-    for i in 1..(2 * PREFILL_CHUNK + 1).to_u64() { stream.push((2000 + ((i * 293 + 137) % 41257)).to_i64()) }
+    let size = if b_pf.max_ctx > 2 * PREFILL_CHUNK { b_pf.max_ctx } else { 2 * PREFILL_CHUNK + 1 }
+    for i in 1..size.to_u64() { stream.push((2000 + ((i * 293 + 137) % 41257)).to_i64()) }
     stream[2176] = SYS_END
     stream[2255] = INST_START
     let lens: Vec<i32> = [
@@ -1255,6 +1323,9 @@ pub fn state_cases(
     if b_pf.max_ctx >= 4705 && w.tp_size == 4 {
         check_packed_fork(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
         check_edit_samples(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
+    }
+    if b_pf.max_ctx >= 28 && w.tp_size == 4 {
+        check_siblings(w, b1, b_pf, plan, anchor, stream, gold, no_cache)?
     }
     if b_pf.max_ctx >= 516 && w.tp_size == 4 {
         check_archived_marker(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?

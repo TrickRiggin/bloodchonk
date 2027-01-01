@@ -481,8 +481,12 @@ __device__ __forceinline__ void bc_select_ordered_row(
     bc_emit_ordered(srow, out_idx, seq_len, s_prefix, s_rem, 0, 0, 0, original);
 }
 
+// Two last children occupy different physical cache rows. For a second
+// child, select over the logical path first (including ties), then map
+// its last key back to the original physical address.
+template<bool Siblings>
 __global__ void bc_indexer_select_topk_kernel(
-    const float* __restrict__ scores,
+    float* __restrict__ scores,
     int32_t* __restrict__ topk_indices,
     int32_t* __restrict__ valid_counts,
     int32_t M,
@@ -493,17 +497,28 @@ __global__ void bc_indexer_select_topk_kernel(
     int32_t tok = (int32_t)blockIdx.x;
     if (tok >= M) return;
     int tid = (int)threadIdx.x; // 256 threads
-    int32_t seq_len = pos0 + tok + 1;
+    bool second = Siblings && tok + 1 == M;
+    int32_t seq_len = pos0 + tok + 1 - int(second);
     int32_t* out_idx = topk_indices + (int64_t)tok * topk;
 
     if (seq_len <= topk) {
-        for (int32_t i = tid; i < seq_len; i += blockDim.x) out_idx[i] = i;
+        for (int32_t i = tid; i < seq_len; i += blockDim.x) out_idx[i] = i + int(second && i + 1 == seq_len);
         if (tid == 0) valid_counts[tok] = seq_len;
         return;
     }
 
-    const float* srow = scores + (int64_t)tok * max_len;
+    float* srow = scores + (int64_t)tok * max_len;
+    if (second) {
+        if (tid == 0) srow[seq_len - 1] = srow[seq_len];
+        __syncthreads();
+    }
     bc_select_ordered_row(srow, out_idx, seq_len, topk, nullptr);
+    if (second) {
+        __syncthreads();
+        for (int i = tid; i < topk; i += blockDim.x) {
+            if (out_idx[i] == seq_len - 1) out_idx[i] = seq_len;
+        }
+    }
     if (!tid) valid_counts[tok] = topk;
 }
 
@@ -1041,12 +1056,20 @@ int32_t bc_indexer_k_write(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
-int32_t bc_indexer_workspace(
+// A split long batch assigns the second child to the final rank by
+// itself. Keep the same radix passes and tie ordering as a single step.
+__global__ void bc_map_child(int* indices, int last) {
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+        if (indices[i] == last) indices[i] = last + 1;
+    }
+}
+
+static int32_t bc_indexer_batch(
     uint64_t d_q_bf16, uint64_t d_kw_bf16, uint64_t d_idx_k_cache_u8,
     uint64_t d_q_fp8_scratch, uint64_t d_weff_scratch, uint64_t d_scores_scratch,
     uint64_t d_topk_indices_i32, uint64_t d_valid_counts_i32,
     int32_t m, int32_t pos0, int32_t kw_row_stride, int32_t topk,
-    uint64_t workspace, uint64_t available
+    uint64_t workspace, uint64_t available, bool siblings
 ) {
     cudaStream_t st = bc_get_stream();
     int32_t max_len = pos0 + m;
@@ -1064,7 +1087,16 @@ int32_t bc_indexer_workspace(
             (const uint8_t*)d_q_fp8_scratch, (const float*)d_weff_scratch,
             (const uint8_t*)d_idx_k_cache_u8, (float*)d_scores_scratch, m, pos0, max_len);
     }
-    if (m <= 8 && max_len >= 16384 && pos0 >= topk && workspace && available >= sizeof(BcTopKRow) * (size_t)m) {
+    if (m <= 8 && max_len >= 16384 && pos0 >= topk && (!siblings || m == 1) &&
+        workspace && available >= sizeof(BcTopKRow) * (size_t)m) {
+        if (siblings) {
+            // Select over the logical path, excluding the other child.
+            // max_len remains the physical row stride. Restore the
+            // physical address in the emitted indices below.
+            float* last = (float*)d_scores_scratch + max_len - 1;
+            if (cudaMemcpyAsync(last - 1, last, sizeof(float), cudaMemcpyDeviceToDevice, st) != cudaSuccess) return -1;
+            --pos0;
+        }
         auto* work = (BcTopKRow*)workspace;
         auto* scores = (const float*)d_scores_scratch;
         int parts = 32;
@@ -1076,6 +1108,7 @@ int32_t bc_indexer_workspace(
         bc_count_parts<<<gd, 256, 0, st>>>(scores, work, pos0, max_len);
         bc_emit_parts<<<gd, 256, 0, st>>>(scores, work, (int*)d_topk_indices_i32, (int*)d_valid_counts_i32,
                                            pos0, max_len, topk);
+        if (siblings) bc_map_child<<<1, 256, 0, st>>>((int*)d_topk_indices_i32, pos0);
         return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
     if (m >= 128 && pos0 >= topk && topk == 2048 && max_len >= 16384) {
@@ -1084,10 +1117,38 @@ int32_t bc_indexer_workspace(
             pos0, max_len, topk);
         return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
-    bc_indexer_select_topk_kernel<<<m, 256, 0, st>>>(
-        (const float*)d_scores_scratch, (int32_t*)d_topk_indices_i32,
-        (int32_t*)d_valid_counts_i32, m, pos0, max_len, topk);
+    auto run = [&](auto branch) {
+        bc_indexer_select_topk_kernel<decltype(branch)::value><<<m, 256, 0, st>>>(
+            (float*)d_scores_scratch, (int32_t*)d_topk_indices_i32,
+            (int32_t*)d_valid_counts_i32, m, pos0, max_len, topk);
+    };
+    if (siblings) run(std::true_type{});
+    else run(std::false_type{});
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int32_t bc_indexer_workspace(
+    uint64_t d_q_bf16, uint64_t d_kw_bf16, uint64_t d_idx_k_cache_u8,
+    uint64_t d_q_fp8_scratch, uint64_t d_weff_scratch, uint64_t d_scores_scratch,
+    uint64_t d_topk_indices_i32, uint64_t d_valid_counts_i32,
+    int32_t m, int32_t pos0, int32_t kw_row_stride, int32_t topk,
+    uint64_t workspace, uint64_t available
+) {
+    return bc_indexer_batch(d_q_bf16, d_kw_bf16, d_idx_k_cache_u8, d_q_fp8_scratch, d_weff_scratch,
+                            d_scores_scratch, d_topk_indices_i32, d_valid_counts_i32,
+                            m, pos0, kw_row_stride, topk, workspace, available, false);
+}
+
+int32_t bc_sibling_indices(uint64_t q, uint64_t weights, uint64_t keys, uint64_t q8,
+                           uint64_t weff, uint64_t scores, uint64_t indices, uint64_t counts,
+                           int rows, int pos, int stride, int limit, uint64_t workspace, uint64_t available) {
+    if (!indices || !counts || pos < 0 || stride != 136 || limit != 2048) return -1;
+    if (rows == 1) {
+        if (pos < 16383) return -1;
+    } else if ((rows != 3 && rows != 4) || (pos < 1024 && pos + rows > 1024)) return -1;
+    if (pos + rows > limit && (!scores || !q || !weights || !keys || !q8 || !weff)) return -1;
+    return bc_indexer_batch(q, weights, keys, q8, weff, scores, indices, counts,
+                            rows, pos, stride, limit, workspace, available, true);
 }
 
 // Engine path. The score rectangle is temporary storage here. Call

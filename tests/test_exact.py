@@ -536,7 +536,74 @@ def experts(c, full, verify=False):
         c.release()
 
 
+def sibling_indices(c, full):
+    """Select the two final keys independently using a single-step reference."""
+    lib.bc_sibling_indices.argtypes = lib.bc_indexer_topk.argtypes + [C.c_uint64] * 2
+    for m in (1, 3, 4):
+        lengths = [16384, 16385, 32768, 65537, 131072] if m == 1 else [
+            31, 1024, 1024 + m, 2048, 2049, 2050, 2051, 2052, 3079, 16383]
+        if full:
+            lengths += [19001, 32769, 131071] if m == 1 else [4096, 8193, 16384, 65537]
+        for length in lengths:
+            # The one-row case represents the partition containing only
+            # the alternate. In both layouts it skips the preceding key.
+            for kind in ("random", "ties", "last"):
+                keys = rng.integers(0, 256, (length, 132), dtype=np.uint8) & 0xfe
+                keys[:, 128:].view(np.float32)[:] = 2**-7
+                q = bfloat((m, 1024))
+                kw = bfloat((m, 136))
+                if kind == "ties":
+                    keys[:] = keys[np.arange(length) % 5]
+                elif kind == "last":
+                    # A high final score forces the selected output to
+                    # contain the remapped key even with 131,072 rows.
+                    keys[:, :128] = 0
+                    keys[-1, :128] = 0x38
+                    q.fill(0x3f80)
+                    kw.fill(0x3e00)
+
+                dq, dw, dk = c.put(q), c.put(kw), c.put(keys)
+                keys[-2] = keys[-1]
+                last = c.put(keys)
+                q8 = c.put(np.zeros((m, 1024), np.uint8))
+                weights = c.put(np.zeros((m, 8), np.float32))
+                scores = c.put(np.zeros((m, length), np.float32))
+                out = c.put(np.full((m, 2048), -1, np.int32))
+                cnt = c.put(np.zeros(m, np.int32))
+                avail = m * 65536 * 4
+                scratch = c.put(np.zeros(avail, np.uint8))
+                c.call(lib, "bc_sibling_indices", dq, dw, dk, q8, weights, scores, out, cnt,
+                       m, length - m, 136, 2048, scratch, avail)
+                assert lib.bc_sync() == 0
+                observed = gpu_download(out, (m, 2048), np.int32)
+                counts = gpu_download(cnt, (m,), np.int32)
+                for row in range(m):
+                    alternate = row == m - 1
+                    size = length - m + row + 1 - int(alternate)
+                    n = min(size, 2048)
+                    assert counts[row] == n
+                    # Erase the result before reusing storage on the
+                    # frozen library's independent stream.
+                    assert lib.bc_zero(out, 2048 * 4) == lib.bc_sync() == 0
+                    c.call(c.ref, "bc_indexer_topk", dq + row * 2048, dw + row * 272,
+                           last if alternate else dk, q8, weights, scores, out, cnt,
+                           1, size - 1, 136, 2048)
+                    assert c.ref.bc_sync() == 0
+                    assert gpu_download(cnt, (1,), np.int32)[0] == n
+                    expected = gpu_download(out, (n,), np.int32)
+                    if alternate:
+                        expected[expected == size - 1] += 1
+                        if kind == "last":
+                            assert length - 1 in expected and length - 2 not in expected
+                    actual = observed[row, :n]
+                    np.testing.assert_array_equal(expected, actual)
+                    c.gate("sibling-index", "i32", expected.tobytes(), actual.tobytes())
+                c.results.append(f"sibling-index m={m} length={length} {kind}")
+                c.release()
+
+
 def indexer(c, full):
+    sibling_indices(c, full)
     lib.bc_indexer_workspace.argtypes = lib.bc_indexer_topk.argtypes + [C.c_uint64]*2
     lib.bc_indexer_routes.argtypes = lib.bc_indexer_workspace.argtypes
     # The reference fills scores for the full rectangle including future keys.
@@ -734,6 +801,7 @@ def selection(c, full):
     lib.bc_stream_handle.restype = C.c_uint64
     lib.bc_logit_scratch_bytes.restype = C.c_uint64
     lib.bc_fabric_greedy.argtypes = [C.c_uint64] * 2 + [C.c_int32] * 3 + [C.c_void_p] * 2 + [C.c_uint64]
+    lib.bc_fabric_top_two.argtypes = lib.bc_fabric_greedy.argtypes[:-1] + [C.c_void_p, C.c_uint64]
     # Include ties within and across warps, negative zero, NaN, Inf and all invalid.
     for m in (1, 2, 3, 4, 5, 6, 7, 8, 13, 32, 64):
         for n in [*TAILS, 1024, 8193, 65536]:
@@ -771,6 +839,17 @@ def selection(c, full):
                 (np.full(m, -np.inf, np.float32), values))
             with np.errstate(invalid="ignore"):
                 np.testing.assert_array_equal(gaps, scores[:, 1] - scores[:, 0])
+            others = np.empty(m, np.int32)
+            top, margins = np.empty_like(ids), np.empty_like(gaps)
+            c.call(lib, "bc_fabric_top_two", dx, tmp, m, n, offset, top.ctypes.data,
+                   margins.ctypes.data, others.ctypes.data, lib.bc_stream_handle())
+            np.testing.assert_array_equal(top, ids)
+            np.testing.assert_array_equal(margins, gaps)
+            values[np.arange(m), ids - offset] = -np.inf
+            runner = np.argmax(values, axis=1)
+            target = np.where(np.isfinite(values[np.arange(m), runner]), offset + runner, -1)
+            np.testing.assert_array_equal(others, target)
+            c.gate("runner", "i32", target.astype(np.int32).tobytes(), others.tobytes())
             c.results.append(f"greedy m={m} vocab={n}")
             c.release()
 
@@ -861,13 +940,17 @@ def verify_batches(c, full):
         c.call(lib, "bc_verify_rows", 0)
 
 
-def verify_snapshots(c):
+def verify_snapshots(c, siblings=False):
     # Every proposed row can be the last accepted one. A match at the end
     # of a batch would miss a bad rollback to a partially accepted prefix.
     lib.bc_copy_d2d.argtypes = [C.c_uint64] * 3
     lib.bc_gdp_conv1d_silu_snap.argtypes = [C.c_uint64]*4 + [C.c_int32]*3
     lib.bc_gdp_delta_rule_snap.argtypes = [C.c_uint64]*7 + [C.c_int32]*4 + [C.c_float]
-    for m, heads in ((2, 2), (7, 2), (9, 3), (16, 10), (24, 10), (32, 10), (41, 10), (63, 10), (64, 10)):
+    lib.bc_gdp_siblings.argtypes = [C.c_uint64] * 10 + [C.c_int32] * 3 + [C.c_float]
+    cases = ((2, 2), (7, 2), (9, 3), (16, 10), (24, 10), (32, 10), (41, 10), (63, 10), (64, 10))
+    if siblings:
+        cases = [(m, h) for m in (3, 4) for h in (1, 2, 10)]
+    for m, heads in cases:
         dim, stride = heads * 704, heads * 768
         qkv, weights = bfloat((m, stride)), bfloat((dim, 4))
         decay, conv = bfloat((m, heads * 4)), bfloat((3, dim))
@@ -884,12 +967,18 @@ def verify_snapshots(c):
         def run(impl):
             for dst, src, size in ((dq, q, qkv.nbytes), (dh, h, conv.nbytes), (ds, s, ssm.nbytes)):
                 c.call(impl, "bc_copy_d2d", dst, src, size)
-            if impl is lib:
+            if impl is lib and siblings:
+                c.call(impl, "bc_gdp_siblings", dq, w, dh, dc, d, da, b, ds, dr, dy, m, heads, stride, -20.)
+            elif impl is lib:
                 c.call(impl, "bc_gdp_conv1d_silu_snap", dq, w, dh, dc, m, dim, stride)
                 c.call(impl, "bc_gdp_delta_rule_snap", dq, d, da, b, ds, dr, dy,
                        m, heads, stride, heads*4, -20.)
             else:
                 for i in range(m):
+                    if siblings and i == m - 1:
+                        # Restore the shared parent before the alternate.
+                        c.call(impl, "bc_copy_d2d", dh, dc + (i - 2) * conv.nbytes, conv.nbytes)
+                        c.call(impl, "bc_copy_d2d", ds, dr + (i - 2) * ssm.nbytes, ssm.nbytes)
                     row = dq + i*stride*2
                     c.call(impl, "bc_gdp_conv1d_silu", row, w, dh, 1, dim, stride)
                     c.call(impl, "bc_gdp_delta_rule", row, d + i*heads*8, da, b, ds,
@@ -897,7 +986,8 @@ def verify_snapshots(c):
                     c.call(impl, "bc_copy_d2d", dc + i*conv.nbytes, dh, conv.nbytes)
                     c.call(impl, "bc_copy_d2d", dr + i*ssm.nbytes, ds, ssm.nbytes)
 
-        c.compare(f"verify-rollback m={m} heads={heads}", run, out)
+        label = "sibling-rollback" if siblings else "verify-rollback"
+        c.compare(f"{label} m={m} heads={heads}", run, out)
         c.release()
 
 
@@ -1039,6 +1129,7 @@ if __name__ == "__main__":
         verification(check, args.full)
         verify_batches(check, args.full)
         verify_snapshots(check)
+        verify_snapshots(check, siblings=True)
     if args.only in (None, "wide"):
         residual(check, args.full)
     if args.only in (None, "suffix"):

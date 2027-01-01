@@ -30,7 +30,7 @@ The explicit prompts matched Mistral’s tokenizer (`mistral-common` 1.13.1) for
 
 ### Reusing unchanged messages
 
-Before reading a message through Tekken again, the server can reuse the active histories' token IDs at the same template offset. Both ends must be special-token boundaries and the entire decoded byte sequence must match. No second copy of the message text is retained. A different template, effort setting or earlier message can still invalidate the model state. The model cache always compares the resulting prompt IDs separately.
+Before reading a message through Tekken again, the server can reuse token IDs from active or archived histories at the same template offset. Both ends must be special-token boundaries and the entire decoded byte sequence must match. No second copy of the message text is retained. A different template, effort setting or earlier message can still invalidate the model state. The model cache always compares the resulting prompt IDs separately.
 
 Here are median milliseconds from sending a streaming request to receiving the first text. Each input contained 4,200 copies of a short line, with eight retries followed by eight different questions. The A/B builds shared the same GPU code, eight histories and a 4,096 MiB compact pool per rank. The change also switched the tokenizer to its ranked merge tree for pieces of eight or more bytes.
 
@@ -309,6 +309,62 @@ Screening has a fixed cost. The 312 comparisons below used real model inputs and
 | 16,384 | 12 | 161.429 | 87.929 | 1.836× |
 
 At 6,144 keys the two paths were essentially tied. The engine switches at 6,656 keys for batches with at least 128 local queries and a complete prior set of 2,048 keys. The [differential suite](tests/test_exact.py) checks the three lengths around the switch and the three query sizes around 128.
+
+### Giving the target a second choice
+
+When the draft model stops early on its first or second guess, the [decoder](server.blood) can ask the target to check two possible tokens at the **same** position. The other child cannot attend to the first. Both start from the same recurrent state. The target's ordinary greedy choice decides which state survives, even if it rejects both. The extra row fits inside the existing output, context and attention limits.
+
+The [indexer](cuda/bc_attn.cu) ranks indices on the logical path before translating the winning key back to its physical cache row. This matters for ties. The second child needs its own attention keys, recurrent snapshots and hidden row. If it wins, the decoder copies the winning keys into the committed path and uses the corresponding hidden row for the next step.
+
+We ran 24 short prompts with a 192-token budget in a balanced order, twice per method. Each run started with an empty history. All **27,648 generated token IDs** matched across the methods and agreed with an earlier reference. For each method we summed the per-prompt median decode times, excluding the seed. The intervals resample the 24 prompts in pairs 80,000 times. They describe this workload.
+
+| Second choice allowed | Target steps | Decode time | Throughput gain | 95% interval | Prompts faster |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Never, original single-ID scan | 1,747 | 67.389 s | Reference | | |
+| First guess only | 1,694 | 66.059 s | 2.01% | 1.28–2.79% | 20 / 24 |
+| First or second guess | 1,650 | 65.687 s | 2.59% | 1.30–3.95% | 20 / 24 |
+
+The experiment included the cost of returning both IDs. It used the two-ID implementation before the separate scan improvement below.
+
+We also tried ten questions about synthetic field records. For each question the prompt was already in memory. We cleared all saved reply guesses and the opening marker before every run. The one-token decoder ran once. Each speculative method ran twice in opposite orders. All **8,960 IDs** matched the reference, including each 128-token run's seed. The rates below count the remaining 127 tokens per run and use the mean elapsed time for each method.
+
+| Prompt tokens | One token at a time | No second choice | First guess only | First or second guess |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,026 | 35.89 | 83.48 | 83.55 | 82.37 |
+| 6,834 | 35.6 | 67.88 | 66.45 | 68.23 |
+| 16,320 | 34.97 | 79.63 | 79.63 | 78.13 |
+| 21,472 | 34.81 | 65.31 | 67.41 | 66.69 |
+| 32,770 | 34.78 | 67.65 | 68.58 | 68.81 |
+| 41,995 | 34.6 | 63.38 | 63.2 | 63.25 |
+| 65,503 | 34.32 | 59.18 | 61.4 | 62.4 |
+| 80,120 | 34.13 | 61.45 | 62.22 | 63.96 |
+| 113,702 | 33.54 | 60.46 | 62.44 | 62.51 |
+| 130,930 | 33.46 | 56.03 | 56.61 | 55.48 |
+| Combined, tokens/s | 34.59 | 65.49 | 66.29 | 66.39 |
+
+The default allows either of the first two guesses. The gain here was **1.38%** overall, with a paired 95% bootstrap interval of −0.05% to 2.86%. On the seven inputs above 20,000 tokens it was **2.17%** (0.55–3.79%). Four of the ten inputs were slower, including the longest one.
+
+#### Finding two candidates across four Sparks
+
+The [vocabulary scan](cuda/bc_fabric.cu) already split a single row across 32 blocks. The new version writes partial winners directly into the rank's mapped send buffer, then merges them in place before the exchange. It uses 32 blocks per row for up to four rows, 16 through fifteen rows and eight above that. The order for ties is score first, then lowest global token ID.
+
+Time per call in microseconds, including the exchange. For each of 48 groups of 80 calls we took the slowest rank's average, then the median across groups. These are isolated measurements. Five and eight rows were slightly slower than the original scan.
+
+| Rows | Previous one-ID scan | New two-ID scan | Two IDs with a separate copy |
+| ---: | ---: | ---: | ---: |
+| 1 | 14.59 µs | 13.82 µs | 15.41 µs |
+| 2 | 15.35 µs | 14.88 µs | 15.70 µs |
+| 3 | 15.44 µs | 14.56 µs | 15.87 µs |
+| 4 | 15.57 µs | 15.24 µs | 16.20 µs |
+| 5 | 15.60 µs | 16.19 µs | 16.40 µs |
+| 8 | 16.35 µs | 16.47 µs | 21.61 µs |
+| 15 | 25.38 µs | 19.58 µs | 27.63 µs |
+| 16 | 25.30 µs | 20.76 µs | 27.71 µs |
+| 17 | 25.35 µs | 20.65 µs | 27.60 µs |
+| 32 | 26.83 µs | 23.91 µs | 31.38 µs |
+| 64 | 41.88 µs | 34.86 µs | 47.99 µs |
+
+The [four-rank test](tests/test_fabric.py) checked both IDs and the gap for 167 rows on each Spark, including ties across ranks. The [state test](replay.blood) also checks both paths against one-token steps, including the final rolling state before a rollback. Removing the physical row translation in either the short or long attention path caused the comparison to fail, even when the greedy ID alone agreed.
 
 ### Grouping expert work for prefill
 

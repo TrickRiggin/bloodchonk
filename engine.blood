@@ -1100,7 +1100,7 @@ pub fn forward_step_greedy(
     tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool
 ) -> Vec<i32> needs { BlCuda, BlFabric } {
     let .Some(ids) = forward_chunk(w, st, buf, plan, tokens, pos0, compute_all_logits,
-                                   save_gdp_snap, true, [], []) else { assert false; return [] }
+                                   save_gdp_snap, false, true, [], []) else { assert false; return [] }
     ids
 }
 
@@ -1172,9 +1172,13 @@ priv fn project_rows(x: u64, w: u64, scale: u64, y: u64, cols: i32, begin: i32, 
 pub fn forward_chunk(
     w: ModelWeights, st: KvState, buf: WorkBufs, plan: Vec<BlockSpec>,
     tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool,
-    score: bool, cuts: Vec<PrefixCut>, jobs: Vec<std.sync.Atomic<u64>>
+    siblings: bool, score: bool, cuts: Vec<PrefixCut>, jobs: Vec<std.sync.Atomic<u64>>
 ) -> Option<Vec<i32>> needs { BlCuda, BlFabric } {
     let m = tokens.len().to_i32()
+    if siblings {
+        assert save_gdp_snap && compute_all_logits && score && (m == 3 || m == 4)
+        assert pos0 >= 1024 || pos0 + m <= 1024
+    }
     assert m > 0 && m <= buf.max_m && pos0 >= 0 && pos0 + m <= st.max_ctx
     let stream = BlCuda.stream_handle()
     let tp = w.tp_size
@@ -1327,7 +1331,11 @@ pub fn forward_chunk(
             if !side {
                 assert BlCuda.linear(buf.x_in, blk.gdp_w_decay_beta, 0, buf.gdp_db, m, gdp_h_l * 4, H) == 0
             }
-            if save_gdp_snap {
+            if siblings {
+                assert BlCuda.gdp_siblings(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], buf.gdp_conv_snap[gi],
+                    buf.gdp_db, blk.gdp_a_log, blk.gdp_dt_bias, st.gdp_ssm[gi], buf.gdp_ssm_snap[gi],
+                    buf.gdp_out, m, gdp_h_l, qkvg_l, DECAY_LOWER_BOUND) == 0
+            } else if save_gdp_snap {
                 assert BlCuda.gdp_conv1d_silu_snap(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], buf.gdp_conv_snap[gi], m, conv_dim_l, qkvg_l) == 0
                 assert BlCuda.gdp_delta_rule_snap(buf.gdp_qkv, buf.gdp_db, blk.gdp_a_log, blk.gdp_dt_bias,
                                                    st.gdp_ssm[gi], buf.gdp_ssm_snap[gi], buf.gdp_out, m, gdp_h_l, qkvg_l, gdp_h_l * 4, DECAY_LOWER_BOUND) == 0
@@ -1374,7 +1382,7 @@ pub fn forward_chunk(
             // Above the measured break-even lengths even a verify batch
             // benefits from dividing the index search among the four ranks.
             let threshold = if m == 2 { 65536 } else if m == 3 { 32768 } else { 16384 }
-            let long_batch = m >= 2 && pos0 + m >= threshold
+            let long_batch = m >= 2 && (pos0 + m >= threshold || (siblings && pos0 + m >= 16384))
             let split = tp == 4 && ((m >= 64 && pos0 + m > IDX_TOPK) || long_batch)
             let first = if split { m * w.rank / tp } else { 0 }
             let count = if split { m * (w.rank + 1) / tp - first } else { m }
@@ -1400,11 +1408,19 @@ pub fn forward_chunk(
                 } else {
                     m.to_u64() * (VOCAB / tp).to_u64() * 4
                 }
-                assert BlCuda.indexer_topk(buf.idx_q, buf.idx_kw + off * 136 * 2, st.idx_k[di],
-                                           buf.idx_q_fp8, buf.idx_weff, buf.idx_scores,
-                                           buf.topk_idx + off * IDX_TOPK.to_u64() * 4, buf.valid_cnt + off * 4,
-                                           count, pos0 + first, 136, IDX_TOPK,
-                                           arena, available) == 0
+                // Only the partition containing the last row needs the
+                // alternate key. With TP4 the last partition is one row.
+                if siblings && first + count == m {
+                    assert BlCuda.sibling_indices(buf.idx_q, buf.idx_kw + off * 136 * 2, st.idx_k[di],
+                        buf.idx_q_fp8, buf.idx_weff, buf.idx_scores, buf.topk_idx + off * IDX_TOPK.to_u64() * 4,
+                        buf.valid_cnt + off * 4, count, pos0 + first, 136, IDX_TOPK, arena, available) == 0
+                } else {
+                    assert BlCuda.indexer_topk(buf.idx_q, buf.idx_kw + off * 136 * 2, st.idx_k[di],
+                                               buf.idx_q_fp8, buf.idx_weff, buf.idx_scores,
+                                               buf.topk_idx + off * IDX_TOPK.to_u64() * 4, buf.valid_cnt + off * 4,
+                                               count, pos0 + first, 136, IDX_TOPK,
+                                               arena, available) == 0
+                }
             }
             if partition { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in, row_layout) == 0 }
             if split && by_rows {
@@ -1584,6 +1600,7 @@ pub fn greedy_head(w: ModelWeights, buf: WorkBufs, lm_in: u64, lm_m: i32) -> Vec
 pub struct HeadResult {
     pub ids: Vec<i32>
     pub gaps: Vec<f32>
+    pub others: Vec<i32>
 }
 
 priv fn score_head(w: ModelWeights, buf: WorkBufs, lm_in: u64, m: i32) -> HeadResult needs { BlCuda, BlFabric } {
@@ -1596,9 +1613,10 @@ priv fn rank_head(w: ModelWeights, buf: WorkBufs, m: i32) -> HeadResult needs { 
     let vocab_l = VOCAB / w.tp_size
     let ids: Vec<i32> = Vec.filled(m.to_u64(), 0)
     let gaps: Vec<f32> = Vec.filled(m.to_u64(), 0.0f32)
-    assert BlFabric.greedy(buf.logits, buf.logit_scratch, m, vocab_l, w.rank * vocab_l,
-                           mut ids, mut gaps, BlCuda.stream_handle()) == 0
-    HeadResult { ids: ids, gaps: gaps }
+    let others: Vec<i32> = Vec.filled(m.to_u64(), -1)
+    assert BlFabric.top_two(buf.logits, buf.logit_scratch, m, vocab_l, w.rank * vocab_l,
+                           mut ids, mut gaps, mut others, BlCuda.stream_handle()) == 0
+    HeadResult { ids: ids, gaps: gaps, others: others }
 }
 
 // Built-in Mistral 5 sequential MTP step (1 Sparse MQA + Latent MXFP4 MoE layer).
@@ -1658,7 +1676,7 @@ pub fn mtp_step_greedy(
     assert BlCuda.linear(buf.x_in, mtp.idx_wk_weights, 0, buf.idx_kw, m, 136, H) == 0
     assert BlCuda.indexer_k_write(buf.idx_kw, mtp.idx_k_norm_w, mtp.idx_k_norm_b, st.mtp_idx_k, m, pos0, 136, IDX_EPS) == 0
     if !compute_logits {
-        return HeadResult { ids: [], gaps: [] }
+        return HeadResult { ids: [], gaps: [], others: [] }
     }
     if pos0 + m > IDX_TOPK {
         assert BlCuda.layernorm(buf.x_in, mtp.idx_q_norm_w, mtp.idx_q_norm_b, IDX_EPS, m, H, buf.idx_qn) == 0
