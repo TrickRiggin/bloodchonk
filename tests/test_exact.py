@@ -500,17 +500,23 @@ def experts(c, full, verify=False):
                         # can assign a different order within an expert.
                         raw = gpu_download(da, act.shape, act.dtype).reshape(-1, n)
 
-                        def grouped(impl):
+                        def grouped(impl, cuts=(0, 768, k)):
                             if impl is not lib:
                                 routed(impl)
                                 return
                             c.call(lib, "bc_moe_prefill_begin", 4, dx, di, w1, s1, da, m, topk, n, k, 16.)
-                            for lo, hi in ((0, 768), (768, k)):
+                            for lo, hi in zip(cuts, cuts[1:]):
                                 c.call(lib, "bc_moe_prefill_columns", 4, slots, da, dw, wp, sp,
                                        dy, m, topk, n, k, lo, hi)
 
                         c.compare(f"expert-order-{label} m={m}", grouped,
                                   [(slots, (m * topk, k), np.float32), (dy, y.shape, y.dtype)])
+                        if m in (1024, 3071, 3072, 3073, 8193):
+                            # Mix a 64-column tail with 128-column tiles
+                            # starting at a nonzero weight and output offset.
+                            c.compare(f"expert-slices-{label} m={m}",
+                                      lambda impl: grouped(impl, (0, 64, 192, 704, 768, k)),
+                                      [(slots, (m * topk, k), np.float32), (dy, y.shape, y.dtype)])
                         actual = gpu_download(da, act.shape, act.dtype).reshape(-1, n)
                         if m < 1024:
                             assert np.array_equal(raw, actual)

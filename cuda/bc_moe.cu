@@ -830,11 +830,12 @@ static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns
                               bool masked = false, bool group_act = false) {
     auto launch = [&](auto tile, auto first) {
         using Tile = decltype(tile);
-        dim3 grid((columns + Tile::cols - 1) / Tile::cols, max_u);
-        auto run = [&](auto order, auto use_mask, auto group) {
-            bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Tile, decltype(first)::value,
+        auto run = [&](auto shape, auto order, auto use_mask, auto group) {
+            using Shape = decltype(shape);
+            dim3 grid((columns + Shape::cols - 1) / Shape::cols, max_u);
+            bc_moe_mxfp4_mma_grouped_kernel<IS_UP, Shape, decltype(first)::value,
                                             decltype(order)::value, decltype(use_mask)::value, decltype(group)::value>
-                <<<grid, Tile::threads, 0, st>>>(
+                <<<grid, Shape::threads, 0, st>>>(
                     x, g_moe_sc.d_uniq_exp, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx,
                     g_moe_sc.d_num_uniq, w, sf, y, topk, n, k, clamp, inv);
         };
@@ -842,18 +843,30 @@ static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns
             if (masked) {
                 bc_moe_activation_mask<<<max_u, 1792 / 4, 0, st>>>(
                     x, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
-                run(std::true_type{}, std::true_type{}, std::false_type{});
+                run(tile, std::true_type{}, std::true_type{}, std::false_type{});
                 return;
             }
         }
         if constexpr (Tile::rows > 32) {
             if (group_act) {
-                run(std::true_type{}, std::false_type{}, std::true_type{});
+                // The packed down projection reads transposed weights
+                // and contiguous rows of activations. Write 128 columns
+                // at a time for either kind of expert group. Keep the
+                // existing layout for narrower column slices.
+                if constexpr (!IS_UP) {
+                    if (columns % 128 == 0) {
+                        using Down = std::conditional_t<Tile::rows == 128,
+                            ExpertTile<128, 128, 64, 32, 64>, ExpertTile<64, 128, 64, 64, 16>>;
+                        run(Down{}, std::true_type{}, std::false_type{}, std::true_type{});
+                        return;
+                    }
+                }
+                run(tile, std::true_type{}, std::false_type{}, std::true_type{});
                 return;
             }
         }
-        if (packed) run(std::true_type{}, std::false_type{}, std::false_type{});
-        else run(std::false_type{}, std::false_type{}, std::false_type{});
+        if (packed) run(tile, std::true_type{}, std::false_type{}, std::false_type{});
+        else run(tile, std::false_type{}, std::false_type{}, std::false_type{});
     };
     constexpr std::integral_constant<int, 0> all{};
     if (shift == 7) {

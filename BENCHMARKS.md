@@ -389,6 +389,38 @@ These are median times for a full target pass on the four Sparks. Each width ran
 
 The two-size version saved 42.8 ms at 8,192 rows. Using a third launch for the smallest segments gave little additional benefit. The engine keeps the original dispatch below 3,072 rows.
 
+### Writing more expert columns per block
+
+For packed expert groups of 64 or 128 rows, the down projection now writes 128 columns per thread block and steps through 64 inputs at a time. The up projection and narrow slices keep their existing layouts. A split projection can still start at column 64.
+
+We tried 21 layouts across the two group sizes. The isolated tests used seeded data and routing lists from the model. Each GPU checked 154,226,350,080 bytes in 440 comparisons. At 6,841 rows, reshaping the large groups alone gained 28.27% in the down projection. At 16,384 it gained 30.95%. Those are averages of four per-device median speedups and exclude the rest of the model.
+
+The table measures **complete prefill** in milliseconds with both new shapes enabled. A single model load alternated the order of the two paths. Each row averages eight passes per path. The last column counts how often the new path finished first. The 1,023-token control uses the same kernels on both paths.
+
+| New tokens | Previous ms | Wider writes ms | Speedup | 95% interval | Wins |
+|---:|---:|---:|---:|---:|---:|
+| 1,023 | 420.613 | 419.466 | +0.27% | -0.67% to +1.19% | 4/8 |
+| 1,024 | 416.117 | 410.983 | +1.25% | +0.25% to +2.24% | 7/8 |
+| 1,280 | 501.232 | 492.047 | +1.87% | +1.36% to +2.61% | 8/8 |
+| 1,536 | 567.618 | 556.091 | +2.07% | +1.77% to +2.31% | 8/8 |
+| 2,048 | 698.228 | 683.279 | +2.19% | +1.52% to +2.70% | 8/8 |
+| 2,171 | 779.361 | 761.029 | +2.41% | +1.73% to +3.06% | 8/8 |
+| 2,897 | 952.327 | 933.011 | +2.07% | +1.81% to +2.27% | 8/8 |
+| 3,071 | 990.141 | 969.571 | +2.12% | +1.62% to +2.77% | 8/8 |
+| 3,072 | 987.217 | 960.255 | +2.81% | +2.40% to +3.16% | 8/8 |
+| 3,073 | 1,016.878 | 993.296 | +2.37% | +1.80% to +2.87% | 8/8 |
+| 4,096 | 1,267.469 | 1,228.193 | +3.20% | +2.65% to +3.65% | 8/8 |
+| 5,300 | 1,639.543 | 1,591.691 | +3.01% | +2.75% to +3.34% | 8/8 |
+| 6,841 | 2,047.525 | 1,985.683 | +3.11% | +2.92% to +3.29% | 8/8 |
+| 8,192 | 2,394.667 | 2,316.422 | +3.38% | +3.26% to +3.52% | 8/8 |
+| 12,289 | 3,535.069 | 3,420.171 | +3.36% | +3.31% to +3.43% | 8/8 |
+| 16,384 | 4,638.586 | 4,480.951 | +3.52% | +3.46% to +3.57% | 8/8 |
+| 1,024–3,071 | 4,905.025 | 4,806.009 | +2.06% | +1.84% to +2.28% | 55/56 |
+| 3,072–16,384 | 17,526.955 | 16,976.662 | +3.24% | +3.17% to +3.31% | 64/64 |
+| 1,024–16,384 | 22,431.980 | 21,782.671 | +2.98% | +2.91% to +3.05% | 119/120 |
+
+The grouped rows sum the means at the listed sizes. Intervals resample opposite-order pairs within each size 50,000 times, so they describe repeatability on these inputs. All 256 passes agreed with the first reference at their size on the next ID, last hidden row, live state and checkpoint contents. The [exact tests](tests/test_exact.py) also compare unsplit projections with mixed 64- and 128-column slices. Deliberately flipping one low bit in either new output path tripped the comparison. The compiled build added three GPU functions and left all 234 existing functions unchanged in normalized disassembly.
+
 ### Sharing activations across output channels
 
 For FP8 matrix-vector operations with at least 1,024 output channels, one warp can reuse the same input values across several channels. The [dense kernel](cuda/bc_dense.cu) preserves the multiply and add order for each output. The first experiment paired channels for eight-row groups. These are median target pass times for 18 passes per method and width, with the order rotated. Both methods used the same four Sparks and the same weight load.
