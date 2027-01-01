@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace {
-constexpr int inputs = 1792, stride = 1536, channels = 64, pairs = 5;
+constexpr int inputs = 1792, stride = 1536, channels = 128, pairs = 11;
 
 void checked(cudaError_t rc) {
     if (rc != cudaSuccess) {
@@ -73,9 +73,12 @@ int main() {
         x[2 * inputs + k] = __float2bfloat16(k % 33 == 2 ? 0.001f : 0.f);
         x[3 * inputs + k] = __float2bfloat16(mix(k) % 7 == 0 ? 0.000013f * (k % 317) : 0.f);
         x[4 * inputs + k] = __float2bfloat16(0.000017f * (k % 239));
+        for (int p = 5; p < pairs; ++p) {
+            x[p * inputs + k] = __float2bfloat16(k % 91 == p * 4 ? 0.0001f * p : 0.f);
+        }
     }
     // Two groups for one expert. The second group has an odd-sized tail.
-    std::vector<int> expert(pairs, 0), offsets{0, 2, 5}, indices{3, 1, 2, 4, 0}, groups{2};
+    std::vector<int> expert(pairs, 0), offsets{0, 2, pairs}, indices{3, 1, 2, 4, 0, 10, 6, 9, 8, 7, 5}, groups{2};
     auto d_w = upload(w);
     auto d_sf = upload(sf);
     auto d_x = upload(x);
@@ -118,12 +121,18 @@ int main() {
     // The prompt path uses the same fine-grained mask across the rows
     // sharing an expert. Compare every FP32 slot to a full tensor-core
     // pass, including scales that can make an individual weight infinite.
-    using Tile = ExpertTile<32, 64, 128, 16, 16>;
-    for (int split : {0, 1, 2}) {
+    using Narrow = ExpertTile<32, 64, 128, 16, 16>;
+    using Wide = ExpertTile<32, 128, 64, 16, 32>;
+    for (int split : {0, 1, 2, 3, 6, 7, 8, 10}) {
         int count = split ? 2 : 1;
         std::vector<int> ranges{0, split ? split : pairs, pairs};
         std::vector<int> ids(BC_MOE_MAX_PAIRS, -1);
+        // The second group has only sparse or zero rows for split >= 2.
+        // Put negative zero and the dense input first to exercise both
+        // sides of the row cutoff with nontrivial masks.
         for (int p = 0; p < pairs; ++p) ids[p] = p;
+        ids[0] = 4;
+        ids[4] = 0;
         auto d_ids = upload(ids);
         checked(cudaMemcpy(d_groups, &count, sizeof(int), cudaMemcpyHostToDevice));
         checked(cudaMemcpy(d_offsets, ranges.data(), ranges.size() * sizeof(int), cudaMemcpyHostToDevice));
@@ -137,11 +146,11 @@ int main() {
                 for (int r = ranges[t]; r < ranges[t + 1]; ++r) {
                     for (int j = 0; j < 128; ++j) {
                         unsigned short bits;
-                        std::memcpy(&bits, &x[r * inputs + 128 * i + j], sizeof(bits));
+                        std::memcpy(&bits, &x[ids[r] * inputs + 128 * i + j], sizeof(bits));
                         if (bits) mask |= 1u << (j / 4);
                     }
                 }
-                if (ranges[t + 1] - ranges[t] > 4) mask = ~0u;
+                if (ranges[t + 1] - ranges[t] > 8) mask = ~0u;
                 ids[BC_MASK_BASE + t * BC_MASK_WORDS + i] = int(mask);
             }
         }
@@ -149,32 +158,34 @@ int main() {
             std::fprintf(stderr, "Activity bits or routing address mismatch, split %d\n", split);
             return 1;
         }
-        auto run = [&](auto masked) {
+        auto run = [&](auto tile, auto masked) {
+            using Tile = decltype(tile);
             auto actual = out;
             checked(cudaMemcpy(d_out, out.data(), out.size() * sizeof(float), cudaMemcpyHostToDevice));
-            bc_moe_mxfp4_mma_grouped_kernel<false, Tile, 0, true, decltype(masked)::value>
-                <<<dim3(1, pairs), Tile::threads>>>(d_x, d_experts, d_offsets, d_ids, d_groups,
+            bc_moe_mxfp4_mma_grouped_kernel<false, Tile, 0, true, decltype(masked)::value, false>
+                <<<dim3(channels / Tile::cols, pairs), Tile::threads>>>(d_x, d_experts, d_offsets, d_ids, d_groups,
                     reinterpret_cast<const uint8_t*>(d_w), d_sf, d_out + 1, 10, stride, inputs, 0.f, 0.f);
             checked(cudaGetLastError());
             checked(cudaMemcpy(actual.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
             return actual;
         };
-        auto dense = run(std::false_type{});
-        auto masked = run(std::true_type{});
-        if (mismatch(dense, masked) || !mismatch(dense, out)) {
+        auto dense = run(Narrow{}, std::false_type{});
+        if (mismatch(dense, run(Narrow{}, std::true_type{})) ||
+            mismatch(dense, run(Wide{}, std::true_type{})) || !mismatch(dense, out)) {
             std::fprintf(stderr, "Masked projection mismatch or missing results, split %d\n", split);
             return 1;
         }
         if (split != 0) {
             checked(cudaMemset(d_ids + BC_MASK_BASE, 0, BC_MASK_WORDS * count * sizeof(int)));
-            if (!mismatch(dense, run(std::true_type{}))) {
+            if (!mismatch(dense, run(Narrow{}, std::true_type{})) ||
+                !mismatch(dense, run(Wide{}, std::true_type{}))) {
                 std::fprintf(stderr, "Missing weights went undetected, split %d\n", split);
                 return 1;
             }
         }
         checked(cudaFree(d_ids));
     }
-    std::puts("Prompt masks, FP32 slots, guards and two deliberately empty masks checked");
+    std::puts("Prompt masks, FP32 slots, guards and deliberately empty masks on both layouts checked");
     checked(cudaFree(d_out));
     checked(cudaFree(d_groups));
     checked(cudaFree(d_indices));

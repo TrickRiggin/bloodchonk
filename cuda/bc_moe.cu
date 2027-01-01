@@ -712,9 +712,11 @@ __global__ void bc_moe_mxfp4_mma_grouped_kernel(
             const int block = (int(row) / 32) * blocks + off / 32 + sub;
             e_sf = w_sf[block * 32 + lane];
             if constexpr (Masked) {
-                static_assert(BK == 128 && BM == 32);
+                static_assert((BK == 128 || BK == 64) && BM == 32);
                 const auto* masks = reinterpret_cast<const uint32_t*>(pair_idx + BC_MASK_BASE);
-                uint32_t mask = masks[u * BC_MASK_WORDS + off / BK] >> (8 * sub);
+                // One word covers 128 inputs. A 64-input step uses
+                // either the lower or the upper two bytes.
+                uint32_t mask = masks[u * BC_MASK_WORDS + off / 128] >> (8 * ((off / 32 + sub) & 3));
                 // Preserve the original weights when scaling may overflow.
                 // A zero input multiplied by infinity must still produce NaN.
                 raw = bc_down_block(w_u8, block, lane, mask);
@@ -843,7 +845,13 @@ static void launch_expert_mma(cudaStream_t st, int shift, int max_u, int columns
             if (masked) {
                 bc_moe_activation_mask<<<max_u, 1792 / 4, 0, st>>>(
                     x, g_moe_sc.d_exp_off, g_moe_sc.d_pair_idx, g_moe_sc.d_num_uniq);
-                run(tile, std::true_type{}, std::true_type{}, std::false_type{});
+                // A packed 128-column slice can halve the K step.
+                // Narrower slices still use a full 128-input step.
+                if (columns % 128 == 0) {
+                    run(ExpertTile<32, 128, 64, 16, 32>{}, std::true_type{}, std::true_type{}, std::false_type{});
+                } else {
+                    run(tile, std::true_type{}, std::true_type{}, std::false_type{});
+                }
                 return;
             }
         }
@@ -1030,7 +1038,7 @@ static int32_t down_accum(bool grouped,
             (const uint8_t*)d_w2_u8 + (size_t)first * (k_local / 2),
             (const uint8_t*)d_w2_sf_u8 + (size_t)first * (k_local / 32),
             (void*)(slots + first),
-            topk, n_latent, k_local, 0.0f, 0.0f, packed, packed && m <= 512, group_act);
+            topk, n_latent, k_local, 0.0f, 0.0f, packed, packed && m < 1024, group_act);
     }
     if (last < n_latent) return cudaGetLastError() == cudaSuccess ? 0 : -1;
     dim3 rgrid((n_latent + 255) / 256, m);

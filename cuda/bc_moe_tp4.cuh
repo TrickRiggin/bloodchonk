@@ -46,9 +46,10 @@ __global__ void bc_moe_activation_mask(
     int start = offsets[tile], count = offsets[tile + 1] - start;
     int tid = threadIdx.x;
     unsigned active = 0;
-    if (count <= 4) {
+    constexpr int max_rows = 8;
+    if (count <= max_rows) {
         #pragma unroll
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < max_rows; ++r) {
             if (r < count) {
                 auto a = acts + pairs[start + r] * 1792;
                 uint2 bits = reinterpret_cast<const uint2*>(a)[tid];

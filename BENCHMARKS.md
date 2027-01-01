@@ -575,7 +575,7 @@ The combined build passed 3,442 exact fixtures, 67 state comparisons and 20 acti
 
 ### Skipping zero inputs on short prompts
 
-A follow-up can add just a few tokens. That leaves many experts with one or two assigned rows. On the four-Spark layout, each expert now records one bit per four inputs, using the unused end of the routing workspace. If all rows in a small group have zeros there, the down projection skips that weight load. More than four assignments make the mask all ones. Extreme scale bytes above 250 retain the original load because a weight can round to infinity. Multiplying infinity by zero can produce a NaN.
+A follow-up can add just a few tokens. That leaves many experts with one or two assigned rows. On the four-Spark layout, each expert now records one bit per four inputs, using the unused end of the routing workspace. If all rows in a small group have zeros there, the down projection skips that weight load. In the first experiment, more than four assignments made the mask all ones. The current cutoff is eight. Extreme scale bytes above 250 retain the original load because a weight can round to infinity. Multiplying infinity by zero can produce a NaN.
 
 The table gives median milliseconds for a full target pass. Each of five variants ran ten times per width in rotating order in one weight load. Widths below nine use the same arithmetic as a short addition to an existing prompt. These are controlled GPU and network measurements, excluding the restore, model drafting, tokenization and client transport.
 
@@ -604,11 +604,33 @@ The table gives median milliseconds for a full target pass. Each of five variant
 | 768 | 353.143 | 350.977 | 348.979 | 352.121 | 353.381 |
 | 1023 | 429.422 | 427.684 | 427.530 | 429.634 | 432.010 |
 
-We chose **up to four rows with a reload for extreme scales**, through 512 new rows. At 17 rows it reduced the median from 77.283 to 72.445 ms. Past 512 the extra work bought less than 1% at either width measured for this variant. The selected kernel stores its bits next to the routing data. The experiment used separate scratch space.
+The first version used **up to four rows with a reload for extreme scales**, through 512 new rows. At 17 rows it reduced the median from 77.283 to 72.445 ms. Past 512 the extra work bought less than 1% at either width measured for this variant. The selected kernel stores its bits next to the routing data. The experiment used separate scratch space.
 
 All 1,100 passes matched the control for the selected token, hidden rows, recurrent state, convolution, attention cache and index bytes. [The small GPU test](tests/test_sparse_down.cu) also checks the mask against a CPU calculation, compares the FP32 results with unmasked loads, checks the untouched gaps and deliberately clears the masks in two cases. Both planted errors were caught. CUDA memory, race, initialization and synchronization checks were clean.
 
 The combined build passed 3,451 exact fixtures and five checks against real model layers. A GPU trace confirmed the mask ran on the HTTP path. All 48 streamed responses from 12 sheets matched the saved reference, including reasoning and answer text. A separate test returned to eight chats in shuffled order. All 56 replies matched and all 48 returns reused the cache.
+
+#### Reusing the mask for wider writes
+
+A block working on 128 output channels can use half as many input values per step. Each step reads the [lower or upper half of a mask](cuda/bc_moe.cu) covering 128 inputs. Either half must keep the original weights for extreme scales, where a zero times an infinite weight produces a NaN. The [mask](cuda/bc_moe_tp4.cuh) now covers groups of up to **eight** assignments and runs on prompt batches through 1,023 tokens. A slice that is only 64 columns wide retains the original block shape.
+
+We screened 26 layouts with the model's routing lists and seeded activations. Each GPU checked 29,396,459,520 bytes in 1,944 comparisons. The up projection kept its original layout. We then timed complete prefill on four Sparks with one model load and a fresh history for every pass. These tests isolate the down projection change from the separate FP8 experiment above.
+
+Four methods ran six times apiece per length in rotated order. The last alternative checked extreme scales before loading weights through 512 rows, then switched to a 64-input block without masks for longer batches. The table sums per-length medians in milliseconds. Speedup compares the eight-assignment policy with the original through-512 mask. Intervals resample paired lengths 50,000 times.
+
+| New tokens | Lengths | Previous | Wider, up to 4 | Wider, up to 8 | Alternative | Gain | 95% interval |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9–64 | 12 | 1,002.8 | 965.4 | 961.6 | 979.9 | +4.28% | +3.21% to +5.71% |
+| 65–192 | 7 | 1,072.1 | 1,028.4 | 1,023.3 | 1,044.4 | +4.77% | +4.13% to +5.35% |
+| 193–384 | 9 | 1,949.8 | 1,883.4 | 1,867.0 | 1,894.4 | +4.43% | +4.13% to +4.75% |
+| 385–512 | 3 | 825.7 | 794.8 | 797.6 | 805.9 | +3.52% | +3.19% to +3.69% |
+| 513–768 | 7 | 2,264.6 | 2,201.6 | 2,198.8 | 2,261.7 | +2.99% | +2.23% to +3.64% |
+| 769–1023 | 5 | 2,015.7 | 1,963.4 | 1,959.1 | 2,005.2 | +2.89% | +2.39% to +3.42% |
+| 9–512 | 31 | 4,850.3 | 4,672.0 | 4,649.5 | 4,724.6 | +4.32% | +3.97% to +4.72% |
+| 513–1023 | 12 | 4,280.3 | 4,165.1 | 4,157.9 | 4,267.0 | +2.94% | +2.49% to +3.38% |
+| 9–1023 | 43 | 9,130.7 | 8,837.1 | 8,807.4 | 8,991.5 | +3.67% | +3.31% to +4.07% |
+
+The new path won at all 43 affected lengths. Extending the group limit from four to eight added 0.34% (0.11–0.57%). All 1,056 passes including the eight-row control agreed on the next ID, last hidden row, live model state and checkpoint data. The [GPU test](tests/test_sparse_down.cu) checks both layouts against an unmasked projection, including sparse groups on both sides of the cutoff. It also checks untouched output gaps. Deliberately reading the lower mask twice instead of the upper half failed both the small test and the full expert comparison.
 
 ### Removing extra copies on four ranks
 

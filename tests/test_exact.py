@@ -568,7 +568,7 @@ def experts(c, full, verify=False):
 
                         c.compare(f"expert-order-{label} m={m}", grouped,
                                   [(slots, (m * topk, k), np.float32), (dy, y.shape, y.dtype)])
-                        if m in (1024, 3071, 3072, 3073, 8193):
+                        if m in (256, 511, 512, 513, 1023, 1024, 3071, 3072, 3073, 8193):
                             # Mix a 64-column tail with 128-column tiles
                             # starting at a nonzero weight and output offset.
                             c.compare(f"expert-slices-{label} m={m}",
