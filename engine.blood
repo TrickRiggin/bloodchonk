@@ -838,17 +838,56 @@ pub fn prefix_select(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     select_prefix(mut banks, states, prompt, seq, mut empty, mut unused)
 }
 
+// Carry a short substitution into the previous answer before using it
+// as a draft. Keep control tokens untouched. For longer edits or pure
+// insertions/deletions, just search the original answer as before.
+// The target still checks every guess, including any replacement here.
+priv fn revised_draft(old: Vec<i64>, fresh: Vec<i64>, at: u64, prior: Vec<i32>) -> Vec<i32> {
+    let left = old.len()
+    let right = fresh.len()
+    while left > at && right > at && old[left - 1] == fresh[right - 1] {
+        left -= 1
+        right -= 1
+    }
+    if left == at || right == at || left - at > 16 || right - at > 16 { return prior.clone() }
+    for i in at..left {
+        if old[i] < TEKKEN_SPECIAL_OFFSET.to_i64() { return prior.clone() }
+    }
+    for i in at..right {
+        if fresh[i] < TEKKEN_SPECIAL_OFFSET.to_i64() { return prior.clone() }
+    }
+    let out: Vec<i32> = []
+    let i = 0u64
+    while i < prior.len() {
+        let j = at
+        while j < left && i + (j - at) < prior.len() && prior[i + (j - at)].to_i64() == old[j] {
+            j += 1
+        }
+        if j == left {
+            for k in at..right { out.push(fresh[k].to_i32()) }
+            i += left - at
+        } else {
+            out.push(prior[i])
+            i += 1
+        }
+    }
+    out
+}
+
 // Only a replacement can borrow draft IDs from a different question.
 // Give the current request its own copy before a fork or truncation.
 // The previous answer is never a source of prompt tokens, KV or seeds.
-priv fn edit_guesses(c: PrefixCache, hit: i32, prompt: Vec<i64>) -> Vec<i32> {
+pub fn edit_guesses(c: PrefixCache, hit: i32, prompt: Vec<i64>) -> Vec<i32> {
     let n = prompt.len()
     if hit > 0 && hit.to_u64() < n && hit.to_u64() < c.tokens.len() {
         // The last checkpoint may have been ineligible for an extension.
         // Check the remaining IDs to distinguish edits from simple appends.
         let j = hit.to_u64()
         while j < n && j < c.tokens.len() {
-            if prompt[j] != c.tokens[j] { return c.retry_draft.clone() }
+            if prompt[j] != c.tokens[j] {
+                if c.retry_draft.is_empty() { return [] }
+                return revised_draft(c.tokens, prompt, j, c.retry_draft)
+            }
             j += 1
         }
     }

@@ -310,6 +310,29 @@ Screening has a fixed cost. The 312 comparisons below used real model inputs and
 
 At 6,144 keys the two paths were essentially tied. The engine switches at 6,656 keys for batches with at least 128 local queries and a complete prior set of 2,048 keys. The [differential suite](tests/test_exact.py) checks the three lengths around the switch and the three query sizes around 128.
 
+### Revising an answer
+
+When a prompt changes, a verified answer to the old prompt can suggest what to try next. If the edit replaces up to 16 ordinary tokens with up to 16 others, the server tries the same substitution in a **temporary copy** of the old answer. It skips template tokens, pure insertions and deletions. If the target chooses the same first text token, it can check up to 15 following guesses in one batch. An aligned match later in the answer can also take a longer step.
+
+The old answer supplies no prompt tokens, model state or trusted predictions. An opening can look plausible and be completely wrong. The target checks it, commits only the matching run and supplies the correction. The state test corrupts the first, middle and final guesses in a 16-row batch and checks the full continuation against plain greedy. A fourth case accepts the entire opening.
+
+We varied the proposal strategy over 24 dispatch edits and 24 other revisions. Each method used the same warm prompt with the exact-retry marker and guesses cleared. We alternated the order and ran each method twice with a 192-token budget. All 61,760 output IDs across five methods agreed. Counting decode after the prompt seed, the selected method improved throughput from 78.07 to 84.19 tokens/s (**7.84%**, 41 of 48 inputs faster). The 95% bootstrap interval across prompts was 5.84–10.02%. This measures edits with a previous answer available.
+
+We then served 24 new pairs through the HTTP endpoint, with a budget of 384 tokens per request. The second request either amended a few words or changed tasks under the same system message. In these two builds four returns had no reusable checkpoint. Every streamed fragment, finish reason and prompt hit length matched across the 48 requests.
+
+| Return visits only | Requests | Previous tokens/s | Revised tokens/s | Faster requests |
+|---|---:|---:|---:|---:|
+| Small edit | 16 | 75.33 | 77.98 | 16 |
+| Change of subject | 8 | 74.08 | 75.11 | 5 |
+| Combined | 24 | 74.95 | 77.11 | 21 |
+
+The 24 returns needed 2,074 verification rounds, down from 2,153. The 24 initial requests took 2,055 rounds in both runs. Rates use the server's combined decode time. Some responses reached the budget during reasoning, so no answer latency is inferred from these timings. To check the same requests, run the first command against the comparison server, then the second against a fresh candidate.
+
+```sh
+python3 tests/serve_bench.py --revisions > /tmp/bloodchonk-edits.jsonl
+python3 tests/serve_bench.py --revisions --reference /tmp/bloodchonk-edits.jsonl
+```
+
 ### Giving the target a second choice
 
 When the draft model stops early on its first or second guess, the [decoder](server.blood) can ask the target to check two possible tokens at the **same** position. The other child cannot attend to the first. Both start from the same recurrent state. The target's ordinary greedy choice decides which state survives, even if it rejects both. The extra row fits inside the existing output, context and attention limits.

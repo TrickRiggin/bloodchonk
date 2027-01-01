@@ -357,7 +357,10 @@ priv fn edited_suffix(mut stats: DecodeStats, offset: u64, rows: i32) -> EditGue
         j = stats.prior_previous[j - 1].to_u64()
     }
     if found == 0 { return EditGuess { start: 0, rows: 0 } }
-    let width = if best >= 32 { 32i32 } else if best >= 12 { 16i32 } else { 8i32 }
+    // An answer that still agrees from its very first token can
+    // justify a longer verification window than a shared phrase.
+    let aligned = best == offset && found == offset
+    let width = if best >= 32 { 32i32 } else if best >= 12 || aligned { 16i32 } else { 8i32 }
     if width > rows { width = rows }
     if (width - 1).to_u64() > n - found { width = (n - found).to_i32() + 1 }
     EditGuess { start: found, rows: width }
@@ -418,12 +421,22 @@ pub fn lockstep_decode_round(
         let found = if retry { 0u64 } else { lookup_suffix(mut stats.history) }
         let from_edit = false
         let alternate = -1i32
-        if retry || found > 0 {
+        // After a verified first text token, an edited reply often
+        // starts the same way. Try a short opening directly. As with
+        // exact retries, only target-approved tokens can be committed.
+        let opening = !retry && found == 0 && offset == 1 && rows > 4 &&
+                      stats.prior.len() >= 5 && stats.prior[0] == cur_tok
+        if retry || found > 0 || opening {
             // Only the live row is certain. Append its K/V now and repair
             // any accepted continuation from verified target states below.
             let _ = mtp_step_greedy(w, st, b1, [cur_tok.to_i64()], d_h_anchor, pos - 1, false)
             if retry {
                 stats.retry_rounds += 1
+            } else if opening {
+                from_edit = true
+                stats.prior_rounds += 1
+                if rows > 16 { rows = 16 }
+                if rows.to_u64() > stats.prior.len() { rows = stats.prior.len().to_i32() }
             } else {
                 stats.lookups += 1
                 if rows > LOOKUP_ROWS && !long_literal(stats.history, found, cache.tokens.len()) {
@@ -435,6 +448,7 @@ pub fn lockstep_decode_round(
                 if retry && offset + i >= cache.retry_draft.len() { break }
                 // A short repeated pattern may overlap itself.
                 let next = if retry { cache.retry_draft[offset + i].to_i64() }
+                           else if opening { stats.prior[offset + i].to_i64() }
                            else { stats.history.ids[found + i % available] }
                 proposed.push(next)
                 if next == EOS_TOKEN { break }

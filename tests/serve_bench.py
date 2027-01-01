@@ -197,6 +197,94 @@ def alternating_sheets():
             yield f"{name}-{i+1}", [{"role": "system", "content": body}, ask_order(number)], 512, codes[number]
 
 
+def revisions():
+    """Two visits per system prompt. Include both small edits and unrelated follow-ups."""
+    edits = [
+        ("notice", "You write concise building notices.",
+         "Announce a freight elevator closure on {} for maintenance. Offer one practical tip.",
+         "Tuesday", "Friday"),
+        ("pickup", "You confirm orders for a bakery.",
+         "Write a two-sentence pickup reminder for {}. The order is two lemon tarts and a rye loaf.",
+         "Yoko", "Cristina"),
+        ("chairs", "You plan event seating.",
+         "There are 18 chairs per full row. For {} guests, how many rows do I need and how many seats are empty?",
+         "145", "154"),
+        ("round", "You write unit tests.",
+         "Give two edge cases for {} in Python. Include the exact expected results.",
+         "math.ceil", "math.floor"),
+        ("trail", "You help a family get organized.",
+         "Write a packing list of exactly five items for {} in the rain. Give a short reason for each item.",
+         "a day hike", "a bicycle commute"),
+        ("plan", "You coordinate a small moving crew.",
+         "We need to move {} identical boxes. The lift takes twelve at a time. Plan the trips and state the last load.",
+         "82", "97"),
+        ("sort", "You coach someone learning the command line.",
+         "Show the steps to order a text file by the {} field with a stable sort. Assume tab-separated input.",
+         "third", "second"),
+        ("french", "Tu aides à rédiger des invitations.",
+         "Écris un court message pour inviter {} à un pique-nique dimanche. Demande si elle apporte un dessert.",
+         "Élodie", "Léa"),
+        ("tea", "あなたはお店のスタッフです。",
+         "{}の入荷を知らせる短いメッセージを作ってください。試飲のお誘いも入れてください。",
+         "ほうじ茶", "緑茶"),
+        ("time", "You help travelers follow a schedule.",
+         "The train leaves at {} and arrives one hour and 49 minutes later. What is the arrival time?",
+         "09:16", "23:41"),
+        ("spanish", "Responde en español y evita la jerga.",
+         "Explícale a un niño de siete años cómo funciona {} en tres frases.",
+         "un reloj de arena", "una brújula"),
+        ("table", "You keep an inventory for a bicycle workshop.",
+         "Return a two-column Markdown table of item and count. We received 4 tires, {} tubes, and 12 lights.",
+         "seven", "eleven"),
+        ("type", "You review TypeScript interfaces.",
+         "Define a generic {} type for a successful parse or a failure with an error message. Show both values.",
+         "ReadResult", "ParseOutcome"),
+        ("slogan", "You help a volunteer sign painter.",
+         "Suggest three signs, each seven words or fewer, for {}. Include a gentle joke.",
+         "a library book swap", "a neighborhood plant exchange"),
+        ("place", "You design puzzles for a magazine.",
+         "Write a one-line clue leading to the word {}. Keep the answer out of your clue.",
+         "umbrella", "lantern"),
+        ("split", "You manage a team calendar.",
+         "Split a 90-minute meeting into {} equal sessions with one five-minute break between sessions. Show the timing.",
+         "two", "three"),
+    ]
+    switches = [
+        ("style", "You are a copy editor.",
+         "Rewrite 'We are experiencing delays' in plain language.",
+         "Give me a numbered checklist for proofreading tables in a report."),
+        ("lesson", "You tutor arithmetic.",
+         "Explain the denominator of a fraction with a pizza example.",
+         "What is the smallest positive multiple of 6, 9 and 10? Show the steps."),
+        ("route", "You help visitors get around a campus.",
+         "Give directions from the entrance to the cafe, two doors down on the right.",
+         "Draft a short message about lost keys with a green tag."),
+        ("meter", "You help me write songs using original lyrics.",
+         "Make a two-line rhyme about a red wheelbarrow.",
+         "Explain iambic meter and give a new example."),
+        ("garden", "You edit a gardening newsletter.",
+         "Suggest three headlines for an article about compost.",
+         "Translate 'Our garden is open on Sundays' into German."),
+        ("format", "You support a classroom.",
+         "List three animals that hatch from eggs.",
+         "Return the numbers one to four as a JSON array of number words."),
+        ("code", "You help with small programming tasks.",
+         "Implement string reversal by character in Rust.",
+         "Give a SQLite query counting books grouped by author in a books table."),
+        ("invoice", "You handle customer messages for a fictional print shop.",
+         "Write a short thank you for ordering a poster.",
+         "We have a new address. Write a brief change of address notice with a placeholder for it."),
+    ]
+    for name, system, pattern, old, new in edits:
+        for stage, value in (("open", old), ("edit", new)):
+            yield (f"{stage}-{name}", [dict(role="system", content=system),
+                                        dict(role="user", content=pattern.format(value))], 384, None)
+    for name, system, old, new in switches:
+        for stage, question in (("open", old), ("switch", new)):
+            yield (f"{stage}-{name}", [dict(role="system", content=system),
+                                        dict(role="user", content=question)], 384, None)
+
+
 def message_reuse(inline=False):
     """Keep the notes fixed. Change the last question in this message or the next."""
     samples = [
@@ -301,6 +389,8 @@ if __name__ == "__main__":
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
                        help="open dispatch sheets (default 8) and return for a different code on each")
+    suite.add_argument("--revisions", action="store_true",
+                       help="compare 16 small edits and 8 changed tasks with the same system message")
     suite.add_argument("--message-reuse", action="store_true",
                        help="retry and edit prompts with unchanged English and multilingual bodies (131072 context)")
     suite.add_argument("--alternate-orders", action="store_true",
@@ -346,6 +436,8 @@ if __name__ == "__main__":
         if args.pasted_orders < 1:
             parser.error("--pasted-orders needs at least one sheet")
         rows = pasted_orders(args.pasted_orders)
+    elif args.revisions:
+        rows = revisions()
     elif args.trim_orders:
         rows = trimmed_orders()
     elif args.alternate_orders:

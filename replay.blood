@@ -2,6 +2,27 @@ namespace bloodchonk
 
 // Replay the serving path under a single weight load. Timings exclude tokenizer,
 // network and warmup. Emit complete token IDs for comparison with an older build.
+
+priv fn check_draft_edits(mut c: PrefixCache) fails { LoadError } {
+    prefix_cache_clear(mut c)
+    let prior: Vec<i32> = [2048, 2049, 35, 2048, 2049, 2048]
+    c.tokens = [BOS_TOKEN, INST_START, 2024, 2048, 2049, 2110, INST_END]
+    c.retry_draft = prior.clone()
+    let shorter: Vec<i64> = [BOS_TOKEN, INST_START, 2024, 3000, 2110, INST_END]
+    let longer: Vec<i64> = [BOS_TOKEN, INST_START, 2024, 3001, 3002, 3003, 2110, INST_END]
+    let special: Vec<i64> = [BOS_TOKEN, INST_START, 2024, INST_END, INST_START, 2110, INST_END]
+    let insert: Vec<i64> = [BOS_TOKEN, INST_START, 2024, 3000, 2048, 2049, 2110, INST_END]
+    compare_ids([3000, 35, 3000, 2048], edit_guesses(c, 2, shorter), "short substitution")?
+    compare_ids([3001, 3002, 3003, 35, 3001, 3002, 3003, 2048],
+                edit_guesses(c, 2, longer), "long substitution")?
+    compare_ids(prior, edit_guesses(c, 2, special), "control token")?
+    compare_ids(prior, edit_guesses(c, 2, insert), "insertion")?
+    compare_ids([], edit_guesses(c, 2, c.tokens), "same question")?
+    compare_ids([], edit_guesses(c, 0, shorter), "different history")?
+    compare_ids(prior, c.retry_draft, "saved draft changed")?
+    prefix_cache_clear(mut c)
+}
+
 // Compare the incremental index and the reverse Z scan to an exhaustive
 // search. Periodic rows exercise overlaps, ties and wrong recent matches.
 priv fn check_lookup() fails { LoadError } {
@@ -56,6 +77,16 @@ pub fn replay_one(
     let cur = seed
     let pos = plen
     let stats = new_stats()
+    if label == "opening" {
+        assert cache.retry_draft.len() >= 16 && seed == THINK_START
+        stats.prior = cache.retry_draft.clone()
+        if pass < 16 {
+            let i = pass.to_u64()
+            stats.prior[i] = (stats.prior[i] + 1) % VOCAB
+        }
+        cache.has_marker = false
+        cache.retry_draft = []
+    }
     if label == "changed" {
         // A prior response may agree at its original offsets or only after
         // a moved passage. Neither path may emit an unverified token.
@@ -74,6 +105,12 @@ pub fn replay_one(
     while ids.len().to_i32() < n_gen && !ended {
         steps += 1
         let batch = lockstep_decode_round(w, st, b1, verify, plan, draft, n_gen - ids.len().to_i32(), d_h, mut cache, mut stats, mut pos, mut cur)
+        if label == "opening" && steps == 2 {
+            if stats.prior_rounds != 1 || stats.prior_accepted != pass.to_u64() - 1 ||
+               stats.retry_rounds != 0 || batch.len() != pass.to_u64() {
+                fail LoadError { msg: "wrong acceptance in opening draft at $pass" }
+            }
+        }
         if steps == 1 { first_ns = BlCuda.timer_ns() }
         for id in batch {
             if ids.len().to_i32() >= n_gen { break }
@@ -1264,6 +1301,8 @@ pub fn state_cases(
     // The direct/split softmax transition at 1024 is numerically
     // observable. The old four-row verifier diverged at token 50 here.
     if prime {
+        check_draft_edits(mut banks[0])?
+        if w.rank == 0 { std.sys.Stdio.write_out("DRAFT_EDIT_PASS cases=7\n")? }
         let verify = create_verifier(b_pf, true)
         let cross: Vec<i64> = [BOS_TOKEN, INST_START]
         for k in 2..1020u64 { cross.push((1000 + ((k * 131 + 17) % 20000)).to_i64()) }
@@ -1307,6 +1346,22 @@ pub fn state_cases(
         let cold = replay_one(w, gold, mut no_cache, b1, verify, base, plan, cross, 64, false,
                               anchor, "follow", 0)?
         compare_ids(cold, follow, "marker invalidation")?
+        // Tekken IDs for "Explain how a bicycle works in five sentences."
+        let question: Vec<i64> = [BOS_TOKEN, INST_START, 212988, 4087, 1263, 148139,
+                                  8299, 1320, 14331, 58077, 1046, INST_END]
+        let expected = replay_one(w, gold, mut no_cache, b1, verify, base, plan, question,
+                                  64, false, anchor, "bicycle", 0)?
+        let first = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, question,
+                               64, true, d_h, "bicycle", 1)?
+        compare_ids(expected, first, "opening reference")?
+        // Reject the first, middle and last proposed token. Then accept
+        // the entire opening. Each continuation must also match.
+        for at in [1i32, 8, 15, 16] {
+            let output = replay_one(w, states[0], mut banks[0], b1, verify, b_pf, plan, question,
+                                    64, true, d_h, "opening", at)?
+            compare_ids(expected, output, "opening recovery")?
+        }
+        if w.rank == 0 { std.sys.Stdio.write_out("OPENING_TEST_PASS cases=4\n")? }
         free_work_bufs(verify)
     }
 
