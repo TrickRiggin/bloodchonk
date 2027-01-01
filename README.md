@@ -6,18 +6,24 @@ The serving process needs no Python, PyTorch, vLLM or NCCL. This is a single-req
 
 ## On four GB10s
 
-With the model loaded, **57.6 tokens/s** on fresh prose and **3,114 prompt tokens/s** on an 8,192-token input. In a separate eight-chat test, coming back with a new question took **0.96 seconds** to the first answer text, including the model's reasoning.
+With the model loaded, the four Sparks produced **64.3 tokens/s** on fresh prose and read **3,575 prompt tokens/s** on an 8,192-token input. After visiting seven other chats, asking a new question about the first one took **0.90 seconds** to the first answer, including reasoning.
 
 | Measured on the same ring | Original | Tuned |
 | --- | ---: | ---: |
-| Fresh prose, code, math (tokens/s) | 40.1 / 39.6 / 42.7 | 57.6 / 57.4 / 66.4 |
-| Read 8,192 prompt tokens | 7.70 s | 2.63 s |
-| Read 130,944 prompt tokens | 241.91 s | 48.64 s |
-| Process 32 more tokens after a cached 8,192 | 139.4 ms | 94.6 ms |
-| New question after seven other chats, first answer | 7.69 s | 0.96 s |
-| Server memory per Spark at 131,072 context | 61.61 GiB | 87.25 GiB |
+| Fresh prose, code, math (tokens/s) | 40.0 / 39.6 / 42.6 | 64.3 / 63.8 / 74.5 |
+| Read 8,192 prompt tokens | 7.70 s | 2.29 s |
+| Read 130,944 prompt tokens | 240.93 s | 37.70 s |
+| Process 32 more tokens after a cached 8,192 | 136.6 ms | 84.2 ms |
+| New question after seven other chats, first answer | 7.69 s | 0.90 s |
+| Server memory per Spark at 131,072 context | 61.61 GiB | 76.24 GiB |
 
-The [benchmark report](BENCHMARKS.md) separates new writing, copying, exact retries, time to the first streamed text and time to the first **answer**. It includes the original engine, test commands, memory cost, verification and one corrected decoding edge case.
+We [repeated the short writing and prompt tests](BENCHMARKS.md#repeating-the-comparison) in both run orders. The longest prompt ran once per build. The eight-chat and memory rows use eight active histories with no extra cache on the tuned build.
+
+**Longer answers.** Across [24 complete replies](BENCHMARKS.md#twenty-four-complete-answers), aggregate decode rose from **41.64 to 68.73 tokens/s**. Median first streamed text, including reasoning, arrived in 133 ms. The first answer after reasoning took 35.62 seconds, down from 59.29. All 24 streams matched the original plain greedy model. The timing comparison includes a one-line fix to the original speculative decoder, which otherwise diverged on 18 replies.
+
+**Returning to older chats.** The [400-chat test](docs/cache.md#four-hundred-conversations) used an extra 4 GiB per Spark, bringing total process memory to 80.24 GiB per Spark. The server reused 99.68% of input tokens across 800 follow-ups and edits. In a separate stress test, [all eight full-window retries](docs/cache.md#at-the-last-position) resumed without rereading a token.
+
+For a shorter wait, set [`reasoning_effort` to `low`](BENCHMARKS.md#shorter-reasoning-on-longer-questions). On the same 24 questions it brought median time to the first answer down to **12.54 seconds**. It changed all 24 answers, so the server still leaves effort unspecified unless requested.
 
 ## Run it
 
@@ -45,7 +51,7 @@ For a full-length regression check, run this from the controller with serving st
 
 ```bash
 set -o pipefail
-./scripts/sparks.sh replay 120 1 0 fp8 131072 29559 long | python3 tests/check_replay.py long
+./scripts/sparks.sh replay 128 1 1 fp8 131072 29559 long | python3 tests/check_replay.py long128
 ```
 
 4. Start the server from the controller. The wrapper launches all four ranks asynchronously. Allow time for weight loading, then check the endpoint on rank 0.

@@ -1,8 +1,12 @@
-# Four-Spark performance, December 31, 2026
+# Four-Spark performance, December 31, 2026 and January 1, 2027
+
+[Complete answers](#twenty-four-complete-answers) · [Decode and prefill](#repeating-the-comparison) · [400 chats](docs/cache.md#four-hundred-conversations) · [Verification](#what-was-checked) · [Reproduce](#reproduce)
+
+The timing tables for fresh replies, prefill and the two- and eight-chat tests compare the original release with [the tested engine](https://github.com/TrickRiggin/bloodchonk/tree/9861d5e). The individual tuning experiments compare the versions named in each section.
 
 All results use the same four GB10s, 200 GbE switchless ring, TP4 packs, Tekken tokenizer and greedy target. The baseline is [the previous engine at `47e7088`](https://github.com/TrickRiggin/bloodchonk/tree/47e7088). Both use FP8 dense weights and native MXFP4 routed experts. The model was already loaded. One request ran at a time.
 
-An 8,192-token prompt took **2.63 seconds** to process. For a different question after switching between two long chats, the first answer text arrived in **0.82 seconds**. These measure different parts of the interaction.
+An 8,192-token prompt took **2.29 seconds** to process. For a different question after switching between two long chats, the first answer text arrived in **0.78 seconds**. These measure different parts of the interaction.
 
 ## Time to an answer
 
@@ -12,21 +16,80 @@ An 8,192-token prompt took **2.63 seconds** to process. For a different question
 
 | Request in order | Prompt | Cached before → after | First text before → after | Answer before → after | Finished before → after |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Open sheet A | 6,845 | 0 → 0 | 6,520.7 → 2,300.9 ms | 7,772.6 → 3,282.0 ms | 7,830.1 → 3,324.1 ms |
-| New question on A | 6,863 | 6,845 → 6,845 | 182.2 → 125.5 ms | 1,025.9 → 767.4 ms | 1,084.4 → 807.0 ms |
-| Open sheet B | 6,841 | 0 → 0 | 6,518.1 → 2,312.3 ms | 7,727.6 → 3,214.4 ms | 7,786.4 → 3,251.2 ms |
-| Return to the same A question | 6,863 | 0 → 6,863 | 6,557.4 → 5.8 ms | 7,395.7 → 195.3 ms | 7,455.4 → 195.3 ms |
-| Retry that question | 6,863 | 6,144 → 6,863 | 832.3 → 4.6 ms | 1,678.3 → 193.0 ms | 1,738.7 → 193.0 ms |
-| Switch to B, ask a new question | 6,858 | 0 → 6,841 | 6,540.6 → 124.6 ms | 7,561.7 → 823.7 ms | 7,621.5 → 863.5 ms |
-| Switch to A, edit the question | 6,863 | 0 → 6,859 | 6,555.1 → 94.6 ms | 7,820.6 → 823.1 ms | 7,876.8 → 864.7 ms |
+| Open sheet A | 6,845 | 0 → 0 | 6,520.7 → 2,023.5 ms | 7,772.6 → 2,954.0 ms | 7,830.1 → 2,993.2 ms |
+| New question on A | 6,863 | 6,845 → 6,845 | 182.2 → 112.0 ms | 1,025.9 → 736.2 ms | 1,084.4 → 775.5 ms |
+| Open sheet B | 6,841 | 0 → 0 | 6,518.1 → 2,025.3 ms | 7,727.6 → 2,871.0 ms | 7,786.4 → 2,906.3 ms |
+| Return to the same A question | 6,863 | 0 → 6,863 | 6,557.4 → 3.6 ms | 7,395.7 → 160.5 ms | 7,455.4 → 160.5 ms |
+| Retry that question | 6,863 | 6,144 → 6,863 | 832.3 → 2.9 ms | 1,678.3 → 155.7 ms | 1,738.7 → 155.7 ms |
+| Switch to B, ask a new question | 6,858 | 0 → 6,841 | 6,540.6 → 113.5 ms | 7,561.7 → 778.4 ms | 7,621.5 → 814.0 ms |
+| Switch to A, edit the question | 6,863 | 0 → 6,859 | 6,555.1 → 85.8 ms | 7,820.6 → 639.2 ms | 7,876.8 → 675.5 ms |
 
 Medians of three sequences per build. Each sequence started with the dispatch sheets absent from cache. The last two questions have different answers from every earlier question. The old single history lost the sheet when the other chat ran. The new engine restored 6,841 of 6,858 tokens and 6,859 of 6,863 respectively. The return and retry rows measure identical prompts.
+
+### Twenty-four complete answers
+
+The short decode tests can finish while the model is still reasoning. We used a separate [set of 24 prompts](tests/fresh_prompts.json) covering writing, code, arithmetic and several languages. These ran to a natural stop with the default reasoning behavior. All 24 produced visible answers before the 8,192-token output budget. The aggregate was **69,057 generated tokens** per pass, including reasoning and stops. Reading the prompt and starting to answer are quite different measurements here.
+
+**Why the control needed a fix.** With the original speculative verifier, 18 of 24 streams differed from the same build running plain greedy. Both original speculative passes reproduced the same differences, even after reversing prompt order. The original and tuned plain greedy passes agreed on all 24, as did both tuned speculative passes. The first differences were near or beyond the [1,024-token attention transition](#long-context).
+
+We changed one condition in a separate copy of [the original server](https://github.com/TrickRiggin/bloodchonk/blob/47e7088/server.blood). For a four-row batch starting at position 1,021, 1,022 or 1,023 it runs the existing one-row path. Everything else is unchanged, including all 68 GPU functions.
+
+```diff
+-    if use_mtp && w.mtp.loaded && rem_toks >= 2 {
++    if use_mtp && w.mtp.loaded && rem_toks >= 2 && (pos <= 1020 || pos >= 1024) {
+```
+
+That single change restored all 18 streams. We then timed a new set of four loads in corrected, tuned, tuned, corrected order. Both builds ran the prompts forward once and in reverse once. All prompt cache hit counts were zero. Each response matched the original plain greedy run in ordered reasoning and answer pieces, generated count and stop reason.
+
+| Streamed replies | Original with boundary fix | Tuned | Tuned faster on |
+| --- | ---: | ---: | ---: |
+| First text including reasoning | 202.6 ms | 133.0 ms | 24/24 |
+| First answer after reasoning | 59.29 s | 35.62 s | 24/24 |
+| Completed answer | 73.14 s | 44.39 s | 24/24 |
+| Aggregate decode, tokens/s | 41.64 | 68.73 | 24/24 |
+
+Client times are medians across prompts after averaging each prompt's two runs. Decode divides the 69,033 tokens after the initial predictions by total decode seconds, averaged across runs. It includes the final stop token. All measurements are for one request at a time on a loaded server. The speed comparison never uses a shorter substitute answer.
+
+With speculation disabled on both sides, one pass through the same 24 prompts gave the following results. These include the original build without any fix.
+
+| Plain greedy | Original | Tuned |
+| --- | ---: | ---: |
+| First text | 179.5 ms | 131.6 ms |
+| First answer | 91.48 s | 64.75 s |
+| Completion | 123.42 s | 89.94 s |
+| Aggregate decode, tokens/s | 26.29 | 36.29 |
+
+#### Checking long answers
+
+Use a newly loaded server for each pass. Use the current [client](tests/serve_bench.py) with FP8 dense weights, no explicit reasoning effort and 131,072 context. The [offline checker](tests/check_answers.py) checks the warmup, both supported orders, all response digests, finish reasons, piece counts and timing fields. The digest covers the ordered nonempty text deltas, including the field name. It does not include HTTP metadata or raw token IDs. Use the [replay checker](tests/check_replay.py) for token IDs.
+
+```bash
+python3 tests/serve_bench.py --fresh-replies forward --fresh-tokens 8192 > /tmp/bc-full.jsonl
+python3 tests/check_answers.py /tmp/bc-full.jsonl
+```
+
+Use `reverse` for the second order. When checking the original server, add `--original-server` to the checker. It requires the old `stop` label for the deliberately capped 96-token warmup. The tuned server reports `length` there. That label is the only difference allowed by the option. The warmup is excluded from all timings.
 
 ### Optional reasoning effort
 
 All engine comparisons omit `reasoning_effort`. A separate test asked four short questions and four dispatch lookups at each level, rotating the order across tasks. All 32 requests finished and returned the expected text. Median time to the first answer was 819 ms with the field omitted, 502 ms at `low`, 818 ms at `high` and 960 ms at `max`. The median number of nonempty text deltas dropped from 51 to 24.5 at `low`. These are eight simple tasks. More difficult work can need longer reasoning, and these settings can change the result.
 
 The explicit prompts matched Mistral’s tokenizer (`mistral-common` 1.13.1) for six single-turn, multi-turn and Unicode fixtures at all three settings. The six omitted-field fixtures kept the original template. The [tokenizer tests](tests/test_tokenizer.py) include fixed token IDs. The [HTTP tests](tests/test_serving.py) check repeated and changed settings as well as invalid values.
+
+#### Shorter reasoning on longer questions
+
+The [24 complete answers](#twenty-four-complete-answers) above use the default. We also ran that prompt list on the tuned engine with `--reasoning-effort low`. Both settings ran forward and in reverse, each with a new server and the same 8,192-token budget. Every response finished. Client rows use the median of the two-run mean for each prompt.
+
+| Measure | Omitted | Low |
+| --- | ---: | ---: |
+| First text | 131.8 ms | 130.2 ms |
+| First answer | 35.63 s | 12.54 s |
+| Completion | 44.63 s | 21.48 s |
+| Output tokens per 24 prompts | 69,057 | 37,455 |
+
+Low reduced time to first answer on all 24 prompts. It added 12 prompt tokens, and all 24 requests reused a shared 14-token opening after the warmup on both passes. With the field omitted they all started cold. The main difference was how much the model generated.
+
+All 24 visible answers changed. The two settings gave the same key figures for five arithmetic questions, including 59 and 71 full pipe installations, 1,647 square feet of coverage and 1,771 square feet purchased, 21.6 liters of added solution, 99 shapes and a shortfall of 24 parts. Both grocery examples parsed as JSON with five orders each. The line items added up to every reported total. Those spot checks do not establish equal quality. The default is unchanged.
 
 ### Reusing unchanged messages
 
@@ -102,10 +165,16 @@ A second workload opens eight distinct 156-order sheets, then revisits them in t
 
 | Median of eight requests | Engine prefill before → after | First text before → after | Answer before → after | Finished before → after |
 | --- | ---: | ---: | ---: | ---: |
-| Open | 6,460.4 → 2,273.8 ms | 6,524.9 → 2,313.6 ms | 7,718.9 → 3,221.3 ms | 7,778.5 → 3,259.7 ms |
-| Follow-up | 6,484.6 → 85.8 ms | 6,550.8 → 124.3 ms | 7,693.5 → 964.5 ms | 7,752.7 → 1,007.0 ms |
+| Open | 6,460.4 → 1,990.7 ms | 6,524.9 → 2,027.4 ms | 7,718.9 → 2,871.2 ms | 7,778.5 → 2,906.0 ms |
+| Follow-up | 6,484.6 → 75.8 ms | 6,550.8 → 110.2 ms | 7,693.5 → 899.3 ms | 7,752.7 → 938.9 ms |
 
-The original engine hit **0 of 8** previous prompts. The tuned server reused the complete first prompt on **8 of 8**, reading only 17–18 new tokens per follow-up. Another 128 identical retries across those histories reproduced the full output streams. The eight histories share a single sequential server. After the first 16 requests, all 128 retries hit their complete prompts. Process memory and open file counts were unchanged across five samples during those retries.
+The original engine hit **0 of 8** previous prompts. The tuned server reused the complete first prompt on **8 of 8**, reading only 17–18 new tokens per follow-up. All 128 identical retries across those histories reused the full prompt and reproduced the original streamed replies. Reported process memory and open file counts were unchanged across five samples during those retries.
+
+### Four hundred conversations
+
+We repeated the rotation with 400 chats and a 4 GiB pool per Spark. Both servers had eight active histories. The comparison here starts from an [intermediate build](https://github.com/TrickRiggin/bloodchonk/tree/fdbe350) that could save a compact record but could still evict the next prompt needed. The tuned server reused **5,532,392 of 5,550,384 input tokens** across 400 follow-ups and 400 changed questions. Its median first answer went from 3.08 s to 948 ms on follow-ups and from 3.07 s to 799 ms on edits. The 400 exact retries are separate. All 1,600 streams matched, including reasoning and the expected pickup codes.
+
+The [cache guide](docs/cache.md#four-hundred-conversations) includes medians, 95th percentiles, prompt work and storage at 100, 144 and 400 chats. Requests ran one at a time. How many conversations fit depends on their lengths and which edit checkpoints must be kept.
 
 ### Returning to older conversations
 
@@ -137,9 +206,9 @@ The replay command clears history before every fresh pass and synchronizes the f
 
 | Prompt | Plain before → after | Speculative before → after | Gain | New speculative passes (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| Water systems | 28.23 → 34.59 | 40.12 → 57.62 | +43.6% | 57.25, 57.70, 57.62 |
-| Rust LRU cache | 28.22 → 34.56 | 39.64 → 57.40 | +44.8% | 57.26, 57.55, 57.40 |
-| Subset proof | 28.05 → 34.47 | 42.65 → 66.38 | +55.6% | 66.38, 66.51, 66.19 |
+| Water systems | 28.23 → 37.38 | 40.12 → 64.04 | +59.6% | 63.74, 64.31, 64.04 |
+| Rust LRU cache | 28.22 → 37.33 | 39.64 → 63.66 | +60.6% | 63.71, 63.66, 63.62 |
+| Subset proof | 28.05 → 37.14 | 42.65 → 74.28 | +74.2% | 74.14, 74.45, 74.28 |
 
 ### Additional prompts
 
@@ -147,13 +216,13 @@ One fresh 320-token run per task. These measure generation speed and determinist
 
 | Task | Prompt tokens | Before (tok/s) | After (tok/s) | Gain |
 | --- | ---: | ---: | ---: | ---: |
-| Outage scheduling | 67 | 41.93 | 58.34 | +39.1% |
-| Customer reply | 53 | 35.78 | 52.66 | +47.2% |
-| Python date ranges | 38 | 44.80 | 64.47 | +43.9% |
-| Ticket arithmetic | 79 | 45.70 | 66.44 | +45.4% |
-| Spanish explanation | 40 | 36.01 | 52.43 | +45.6% |
-| Japanese translation | 67 | 49.02 | 76.46 | +56.0% |
-| JSON extraction | 110 | 48.49 | 74.73 | +54.1% |
+| Outage scheduling | 67 | 41.93 | 66.53 | +58.7% |
+| Customer reply | 53 | 35.78 | 60.00 | +67.7% |
+| Python date ranges | 38 | 44.80 | 70.95 | +58.4% |
+| Ticket arithmetic | 79 | 45.70 | 73.35 | +60.5% |
+| Spanish explanation | 40 | 36.01 | 58.32 | +62.0% |
+| Japanese translation | 67 | 49.02 | 82.51 | +68.3% |
+| JSON extraction | 110 | 48.49 | 81.81 | +68.7% |
 
 ### Repeated passages and edits
 
@@ -161,19 +230,19 @@ One fresh 512-token run per task. A matching passage in the prompt or the text a
 
 | Task | Prompt tokens | Before (tok/s) | After (tok/s) | Gain |
 | --- | ---: | ---: | ---: | ---: |
-| Verbatim copy | 1,134 | 63.12 | 196.73 | +211.7% |
-| Edit repeated records | 1,156 | 59.97 | 116.54 | +94.3% |
-| Generate a table | 75 | 41.91 | 63.76 | +52.1% |
+| Verbatim copy | 1,134 | 63.12 | 227.40 | +260.3% |
+| Edit repeated records | 1,156 | 59.97 | 126.18 | +110.4% |
+| Generate a table | 75 | 41.91 | 70.93 | +69.3% |
 
 ### Identical retries
 
-The retry suite deliberately keeps the same prompt and its previous guesses. Each retry still runs the target verifier. Changing the prompt disables the exact retry path. The later [edit path](docs/cache.md) can verify individual passages that agree with the new continuation and the draft model. All three passes produced the same IDs as plain greedy.
+The retry suite deliberately keeps the same prompt and its previous guesses. Each retry still runs the target verifier. Changing the prompt ends the exact retry. A related edit can still suggest draft tokens, which the target must verify. All three passes produced the same IDs as plain greedy.
 
 | Prompt | First pass (tok/s) | Retry 1 | Retry 2 |
 | --- | ---: | ---: | ---: |
-| Water systems | 57.32 | 291.79 | 290.66 |
-| Rust LRU cache | 57.38 | 291.61 | 290.49 |
-| Subset proof | 66.62 | 293.80 | 294.46 |
+| Water systems | 63.77 | 347.26 | 348.20 |
+| Rust LRU cache | 63.49 | 346.18 | 347.83 |
+| Subset proof | 74.39 | 348.90 | 351.34 |
 
 ## Prefill and prefix reuse
 
@@ -181,14 +250,14 @@ Engine clock from entering prefill through the first predicted token, including 
 
 | Prompt | Before (ms) | After (ms) | Before (tok/s) | After (tok/s) | Speedup |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 128 | 218.77 | 195.82 | 585.1 | 653.7 | 1.12× |
-| 512 | 481.63 | 278.33 | 1,063.1 | 1,839.5 | 1.73× |
-| 1,024 | 864.43 | 435.95 | 1,184.6 | 2,348.9 | 1.98× |
-| 2,048 | 1,751.67 | 748.14 | 1,169.2 | 2,737.5 | 2.34× |
-| 4,096 | 3,676.16 | 1,372.60 | 1,114.2 | 2,984.1 | 2.68× |
-| 8,192 | 7,703.77 | 2,630.41 | 1,063.4 | 3,114.3 | 2.93× |
+| 128 | 218.77 | 148.45 | 585.1 | 862.2 | 1.47× |
+| 512 | 481.63 | 279.03 | 1,063.1 | 1,834.9 | 1.73× |
+| 1,024 | 864.43 | 412.28 | 1,184.6 | 2,483.8 | 2.10× |
+| 2,048 | 1,751.67 | 682.11 | 1,169.2 | 3,002.4 | 2.57× |
+| 4,096 | 3,676.16 | 1,227.63 | 1,114.2 | 3,336.5 | 2.99× |
+| 8,192 | 7,703.77 | 2,285.15 | 1,063.4 | 3,584.9 | 3.37× |
 
-For the same 8,224-token prompt, a cold pass went from 7,858.99 to 2,708.10 ms. With 8,192 prompt tokens cached, processing the 32 new tokens went from **139.37 to 94.58 ms**. The warm and cold runs produced identical 64-token sequences within each build. The new cold pass is 28.6× as long as its warm pass.
+For the same 8,224-token prompt, a cold pass went from 7,858.99 to 2,370.98 ms. With 8,192 prompt tokens cached, processing the 32 new tokens went from **139.37 to 83.73 ms**. The warm and cold runs produced identical 64-token sequences within each build. The new cold pass is 28.3× as long as its warm pass.
 
 ### Long context
 
@@ -196,15 +265,48 @@ One pass per synthetic length. Output budgets match across builds, including 120
 
 | Prompt tokens | Output tokens | Before prefill (s) | After prefill (s) | Before decode (tok/s) | After decode (tok/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,021 | 128 | 0.860 | 0.444 | 43.92 | 56.61 |
-| 1,025 | 128 | 0.911 | 0.473 | 46.76 | 57.61 |
-| 4,096 | 128 | 3.693 | 1.379 | 45.76 | 61.72 |
-| 16,384 | 128 | 16.419 | 5.100 | 42.51 | 55.98 |
-| 32,768 | 128 | 36.885 | 10.518 | 39.51 | 61.12 |
-| 65,536 | 128 | 89.986 | 22.222 | 36.36 | 52.73 |
-| 130,944 | 120 | 241.910 | 48.640 | 31.67 | 52.99 |
+| 1,021 | 128 | 0.860 | 0.417 | 43.92 | 66.70 |
+| 1,025 | 128 | 0.911 | 0.444 | 46.76 | 66.34 |
+| 4,096 | 128 | 3.693 | 1.232 | 45.76 | 68.73 |
+| 16,384 | 128 | 16.419 | 4.439 | 42.51 | 62.25 |
+| 32,768 | 128 | 36.885 | 8.968 | 39.51 | 65.58 |
+| 65,536 | 128 | 89.986 | 18.246 | 36.36 | 59.14 |
+| 130,944 | 120 | 241.910 | 37.617 | 31.67 | 58.68 |
 
 **Correction at 1,021 tokens.** In the original build, a speculative batch could straddle the switch from direct attention to split attention at 1,024. In this fixture the 50th output was ID 1046. Plain greedy produced ID 1044. The verifier now ends the batch at the boundary and matches all 128 plain greedy IDs. The old speed in that row describes the original divergent pass. The comparison uses original plain greedy as the correctness reference for that row.
+
+### Repeating the comparison
+
+We compared the original with [the release build](https://github.com/TrickRiggin/bloodchonk/tree/9861d5e) on the same ring in one session. The order was original, tuned, tuned, original. Every group loaded the weights anew for the writing test and again for the prefill test. The times exclude loading. We matched all 12,672 output IDs from the four writing runs, including their warmups, with the original greedy references. Each machine used the same model packs throughout.
+
+The first three rows are median output tokens/s over **six** fresh runs per build and prompt. The last three disable speculation and report medians of two runs per build. The gain compares the two medians.
+
+| Fresh writing | Original tokens/s | Tuned tokens/s | Gain |
+| --- | ---: | ---: | ---: |
+| Water systems | 40.01 | 64.34 | +60.8% |
+| Rust LRU cache | 39.57 | 63.81 | +61.3% |
+| Subset proof | 42.60 | 74.53 | +75.0% |
+| Water systems · plain | 28.16 | 37.57 | +33.4% |
+| Rust LRU cache · plain | 28.14 | 37.43 | +33.0% |
+| Subset proof · plain | 28.00 | 37.20 | +32.9% |
+
+Each prefill row shows the median of two runs per build. In each of the four 32-token additions, every one of the next 64 output IDs matched a full read.
+
+| Prompt | Original ms | Tuned ms | Speedup |
+| --- | ---: | ---: | ---: |
+| 128 tokens | 215.92 | 144.43 | 1.49× |
+| 512 tokens | 491.66 | 263.76 | 1.86× |
+| 1,024 tokens | 865.56 | 410.25 | 2.11× |
+| 2,048 tokens | 1,756.70 | 677.96 | 2.59× |
+| 4,096 tokens | 3,683.54 | 1,213.10 | 3.04× |
+| 8,192 tokens | 7,698.63 | 2,291.36 | 3.36× |
+| 32 more after 8,192 | 136.63 | 84.23 | 1.62× |
+
+A separate repeat of the 130,944-token prompt, original then tuned, took 240.93 and 37.70 seconds. Decode was 31.95 and 59.45 tokens/s respectively. Each run generated 120 tokens. As in the table above, these are single-ring measurements. Results can vary between runs.
+
+### Filling the last eight positions
+
+The 120-token budget in the timing table leaves eight spare positions in the original benchmark. In a separate check we generated all 128, reaching **131,072 prompt plus output tokens**. We gave the old plain greedy reference driver 132,096 positions for the longest input so it could retain its margin. The tested engine kept its normal 131,072 limit. We compared every ID at seven prompt lengths between 1,021 and 130,944, including both sides of the 1,024 boundary. Plain and speculative output matched the original target at all 896 positions plus the 96-token warmup. The [long128 check](tests/check_replay.py) contains the reference digests.
 
 ## Why the batch sizes change
 
@@ -587,6 +689,63 @@ On GB10 the decoder can unpack pairs of four-bit expert weights directly. We tri
 
 With a single token both new versions take the same path. Differences that small are within run-to-run variation.
 
+### Sharing weights within one expert
+
+During verification, several tokens can choose the same expert. The [down projection](cuda/bc_moe_tp4.cuh) now loads and decodes each needed group of weights once for two assignments. If one assignment remains, the whole block switches to a one-row dot product. Previously, two to five input rows went through the expert one assignment at a time. Larger inputs sent pairs through together but repeated the last assignment of every odd-sized group. The single-token path and large prompt kernels are unchanged.
+
+We checked raw FP32 output slots against the previous implementation, including nonconsecutive assignments, positive and negative zeros, sparse inputs, nonfinite values and guard regions. Across all variants the synthetic weight tests compared 2,429,952,000 bytes per Spark and detected all 2,470 planted changes per Spark. A deliberately incorrect arithmetic variant also failed. The public [projection test](tests/test_sparse_down.cu) independently computes expected values and tries every split of 11 assignments.
+
+For the timing check, the model stayed loaded. We ran both versions on each input, switching order and comparing next ID, hidden output, live attention and recurrent state after each pair. All **2,432 pairs** agreed. The prefixes were 128, 6,840, 32,640 and 121,846 tokens. The table shows mean time for a target pass and the change in throughput. Intervals resample adjacent opposite-order trials within each prefix. They describe these inputs and this hardware.
+
+| Rows | Pairs | Before, ms | After, ms | Change | 95% interval |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 192 | 29.708 | 29.607 | +0.34% | -0.25% to +0.92% |
+| 2 | 192 | 33.183 | 32.875 | +0.94% | +0.34% to +1.54% |
+| 3 | 192 | 36.166 | 35.602 | +1.58% | +1.03% to +2.15% |
+| 4 | 192 | 38.836 | 38.058 | +2.04% | +1.54% to +2.56% |
+| 5 | 192 | 42.104 | 40.936 | +2.85% | +2.30% to +3.39% |
+| 6 | 192 | 44.115 | 43.548 | +1.30% | +0.76% to +1.82% |
+| 7 | 192 | 47.396 | 46.596 | +1.72% | +1.25% to +2.17% |
+| 8 | 192 | 49.825 | 48.856 | +1.98% | +1.54% to +2.44% |
+| 9 | 112 | 55.363 | 54.761 | +1.10% | +0.43% to +1.80% |
+| 11 | 112 | 60.133 | 59.59 | +0.91% | +0.26% to +1.60% |
+| 13 | 112 | 65.783 | 65.035 | +1.15% | +0.58% to +1.71% |
+| 16 | 112 | 70.697 | 70.016 | +0.97% | +0.48% to +1.47% |
+| 24 | 112 | 90.841 | 90.707 | +0.15% | -0.34% to +0.62% |
+| 31 | 112 | 109.987 | 108.918 | +0.98% | +0.39% to +1.54% |
+| 32 | 112 | 112.346 | 111.255 | +0.98% | +0.63% to +1.34% |
+| 64 | 112 | 192.246 | 190.979 | +0.66% | +0.21% to +1.09% |
+
+A separate test tried changing the order in which blocks visit experts. At 32 rows it lost 0.59% inside the model, even though it looked faster in an isolated projection test. The release keeps the original order.
+
+We also tried three variants twice each over 24 prompts, reversing their order on the second pass. All 27,648 output IDs in the 144 measured replies agreed with the saved references. With the new projection, aggregate decode throughput changed by +1.74% (95% interval +1.61% to +1.86%), using the median decode duration per prompt and variant.
+
+#### Timing the same change over HTTP
+
+The [streaming benchmark](tests/serve_bench.py) uses [24 fixed prompts](tests/fresh_prompts.json) with a 192-token output budget. Start a fresh server before **each** command, using the same current client for both builds. We used eight active histories and a 4,096 MiB pool on each Spark. For the first set, run the [previous build](https://github.com/TrickRiggin/bloodchonk/tree/58129d9) first and last, and [the new build](https://github.com/TrickRiggin/bloodchonk/tree/9861d5e) for the two middle passes.
+
+```bash
+python3 tests/serve_bench.py --fresh-replies forward > /tmp/bc-before.jsonl
+python3 tests/serve_bench.py --fresh-replies forward --reference /tmp/bc-before.jsonl > /tmp/bc-after.jsonl
+python3 tests/serve_bench.py --fresh-replies reverse --reference /tmp/bc-before.jsonl > /tmp/bc-after-rev.jsonl
+python3 tests/serve_bench.py --fresh-replies reverse --reference /tmp/bc-before.jsonl > /tmp/bc-before-rev.jsonl
+```
+
+Each load starts with a 96-token warmup, excluded from timing. The first two pairs of loads showed quite different throughput gains, +0.05% in forward order and +3.14% in reverse order. To measure that variation, we ran all four commands three more times with separate output files, keeping the original reference. In sets two and three we swapped the builds within each pair of commands. The fourth set repeated the first.
+
+All 384 measured responses were cache misses. Every stream and finish reason matched across all 16 loads. All 24 prompts were still generating reasoning at the 192-token cutoff. These are throughput samples. They do not measure time to an answer. Total client time for the 24 prompts averaged **67.973 s before and 67.055 s after**, including prefill. That is +1.37% in aggregate throughput. The 95% paired bootstrap interval resampling both load pairs and prompts was +0.63% to +2.07%. The server's decode time alone fell from 65.439 to 64.521 seconds.
+
+| Pair | First build | Prompts | Previous, s | New, s | Client throughput change |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 1 | Previous | Forward | 67.732 | 67.696 | +0.05% |
+| 2 | New | Reverse | 68.859 | 66.760 | +3.14% |
+| 3 | New | Forward | 67.729 | 67.953 | -0.33% |
+| 4 | Previous | Reverse | 67.930 | 66.731 | +1.80% |
+| 5 | New | Forward | 67.799 | 66.721 | +1.62% |
+| 6 | Previous | Reverse | 67.893 | 66.846 | +1.57% |
+| 7 | Previous | Forward | 67.921 | 66.839 | +1.62% |
+| 8 | New | Reverse | 67.924 | 66.896 | +1.54% |
+
 ### Skipping zero groups in expert projections
 
 The four-way loader now reorders each expert down matrix and its scales in GPU memory. Groups of 32 neighboring outputs store the same four consecutive input weights together. If every one of those four inputs is zero for the rows being evaluated, a warp can skip that read. The partial sums, scale multiplications, and final sum across ten experts use the same order. The original files and the raw tensor API keep their existing layout.
@@ -784,6 +943,17 @@ All 608 passes matched the control on the next token, last hidden row, recurrent
 
 The target is the original model's greedy path with the same precision and weights. Exact comparisons below are against that engine. The independent FP64 and PyTorch checks use numerical tolerances where the formats differ.
 
+### Latest four-Spark build
+
+The [build script](scripts/sparks.sh) compiles the seven CUDA sources in parallel and links their object files in a fixed order, matching the benchmark. The previous single-command build produced identical GPU code but different host code. After rebuilding on all four machines, the Blood executables matched byte for byte. The CUDA libraries matched after excluding linker build IDs and temporary compiler file names.
+
+- All four machines built the [same engine](https://github.com/TrickRiggin/bloodchonk/tree/9861d5e). All 259 unchanged GPU functions matched the [previous release](https://github.com/TrickRiggin/bloodchonk/tree/58129d9) instruction for instruction. The new expert kernel matched the one used in the isolated comparison. A trace of the 48-request rotation on one rank confirmed that the [five through eight row kernels](#five-through-eight-candidate-rows) ran 30,973 times in total and the new expert kernel ran 25,812 times. Every stream matched the reference.
+- [Direct comparisons](tests/test_exact.py) passed 5,643 exact fixtures against the original CUDA library. Five real-weight checks passed against PyTorch, with cosine similarity at least 0.9994 where measured, and exact router choices. The fabric and reduction checks passed on all four ranks. The tokenizer matched 39,993 token IDs including edits.
+- The state comparisons passed 67 cases at 131,072 positions with FP8 and drafting, and 51 cases each with BF16 plus drafting and FP8 without drafting at 5,000 positions. These include uneven final chunks. Each configuration passed 156 short-system and 50 archived checkpoint cases. A stress test restored [all eight full-window prompts](docs/cache.md#at-the-last-position) without reading any part of the prompt again.
+- All five replay workloads passed. The release checks also covered the last eight positions of the longest prompt. Another 848 HTTP requests covered 384 shared headers, 296 first-piece and retry checks, 80 pickup-code requests with 48 in-place corrections, 40 restore and trim requests, and 48 writing revisions and topic changes. All expected streams matched. The [cache guide](docs/cache.md) describes which changes forced a full read.
+
+### First release checks
+
 - The four initial release builds produced matching machine instructions for 175 GPU functions. The compiler reported zero spill stores and loads. Relative to the baseline, 38 matching functions had identical instructions, nine changed, 21 older specializations disappeared and 128 appeared.
 - [The independent kernel suite](tests/test_kernels.py) passed 51 checks with planted faults. [The draft test](tests/test_draft.py) exercised 13 cases, including the exact rescore of 1,024 shortlisted logits per rank. Proposal errors can reduce acceptance. The final choice always comes from target verification.
 - [Raw GPU differential tests](tests/test_exact.py) passed 2,609 comparisons with a frozen CUDA library, covering awkward dimensions, causal boundaries, invalid slots, nonfinite inputs, exact reductions and large prompt tiles. The independent negative controls rejected single-bit changes.
@@ -807,13 +977,15 @@ On an isolated four-Spark run through a loopback SSH forward, [the same client t
 
 ## Memory and limits
 
-The 131,072-token test used eight resident histories, 96 recurrent checkpoints per history, and a separate rewind workspace. Each resident history in that build used approximately 2.40 GiB per Spark for attention and recurrent state at this capacity. The rewind workspace adds approximately 1.09 GiB. The model, including the draft index, uses 58.65 GiB per Spark. After the same dispatch tests, `nvidia-smi` reported **89,347 MiB (87.25 GiB)** for the server on each Spark, up from 63,091 MiB (61.61 GiB). This includes weights, caches, work buffers, communication storage and the CUDA runtime.
+At 131,072 positions the latest build used **76.24 GiB per Spark** with eight active histories after the dispatch rotation and **80.24 GiB** with the extra 4 GiB pool in the 400-chat test. The original engine used 61.61 GiB with one history. These are model process readings from the GPU driver on the same four machines. Cold loading time is excluded from the performance numbers.
+
+The first eight-history test at 131,072 tokens used eight resident histories, 96 recurrent checkpoints per history, and a separate rewind workspace. Each resident history in that build used approximately 2.40 GiB per Spark for attention and recurrent state at this capacity. The rewind workspace adds approximately 1.09 GiB. The model, including the draft index, uses 58.65 GiB per Spark. After the same dispatch tests, `nvidia-smi` reported **89,347 MiB (87.25 GiB)** for the server on each Spark, up from 63,091 MiB (61.61 GiB). This includes weights, caches, work buffers, communication storage and the CUDA runtime.
 
 The original rollout kept one history and 64 checkpoints. With shared scratch and 2,048 MiB of compact storage, the 32-chat test used **89,081 MiB per rank**, down 266 MiB from the earlier eight-history server. The sixth argument of the serve wrapper sets active histories. Its optional seventh argument sets compact storage in MiB per rank and defaults to zero.
 
 The 32-chat build stored a full copy of the replicated attention rows on every rank. The current TP4 layout divides those rows evenly across the four ranks. Each Spark now stores one 14,808,064-byte checkpoint plus 2,145 bytes per prompt token with speculation enabled, less 165 bytes for the missing first shifted row. The corresponding row costs used to be 8,580 and 660 bytes. A second checkpoint costs another 14,808,064 bytes and can be reclaimed when space runs low. Each record rounds up to a whole MiB. The allocator reuses gaps, even when a record needs more than one gap. Actual capacity depends on prompt length and the presence of earlier checkpoints.
 
-The [smaller active histories](docs/cache.md) use about **1.61 GiB each** per Spark at 131,072 positions. With eight of them and a 4,096 MiB compact pool, reported memory after loading fell from 88,586–88,588 to 82,165 MiB per rank. A long chat can use a free part of the compact pool to avoid a transfer between machines. Reclaiming the space for an evicted prompt takes priority. See the [long switch timings](docs/cache.md#switching-between-long-documents) and [shuffled chat test](docs/cache.md#returning-in-a-different-order).
+The [smaller active histories](docs/cache.md) use about **1.61 GiB each** per Spark at 131,072 positions. In the earlier layout experiment, with eight histories and a 4,096 MiB compact pool, memory after loading fell from 88,586–88,588 to 82,165 MiB per rank. A long chat can use a free part of the compact pool to avoid a transfer between machines. Reclaiming the space for an evicted prompt takes priority. See the [long switch timings](docs/cache.md#switching-between-long-documents) and [shuffled chat test](docs/cache.md#returning-in-a-different-order).
 
 In a separate restore test, we saved two prefixes across the four Sparks, cleared the destination buffers and compared the restored state with an independent prefill. The 16,384-token record occupied 49,951,579 bytes per rank and took about 10 ms to restore. The 131,072-token record occupied 295,957,339 bytes per rank and took about 60 ms. Both used one checkpoint. Each live byte and the next token matched. These figures exclude request handling and response generation.
 
@@ -830,19 +1002,18 @@ Use the [setup instructions](README.md#run-it). Run the offline commands with th
 ./scripts/sparks.sh fabric-test
 ./scripts/sparks.sh test-reductions
 ./scripts/sparks.sh prefill fp8 1 131072
-./scripts/sparks.sh state-test fp8 1 65536
+./scripts/sparks.sh state-test fp8 1 131072
 ./scripts/sparks.sh state-test bf16 1 5000
 ./scripts/sparks.sh state-test fp8 0 5000
-./scripts/sparks.sh replay 128 1 0 fp8 131072 29559 long
 ```
 
-Use the 128-token run through 65,536 prompt tokens and the 120-token run below for the final row. For this comparison a test-only driver set those two budgets in one pass. The old build needed a replay driver to invoke its existing prefill and decode functions and emit token IDs. The HTTP tests work directly with the original and current servers.
+The original engine needed a test driver to invoke its existing prefill and decode functions and emit token IDs. The HTTP tests work directly with the original and current servers.
 
 ### Check against the original target
 
 [The replay checker](tests/check_replay.py) holds a digest of each original plain greedy sequence. Each digest covers the comma-separated decimal token IDs, starting with the prefill seed. The check includes all repeats, warmups, generation lengths and cache use. It works offline and only needs Python 3.9 or later. It is specific to this checkpoint, tokenization, precision and prompt set.
 
-These commands run the benchmarks and check the results. Insert `tee /tmp/run.log` before the checker to save the timings from one run. Use the 120-token budget for **all** measured long prompts in this check. That keeps every case within the old driver's buffer. The longer timing runs above used 128 for the first six lengths.
+These commands run the benchmarks and check the results. Insert `tee /tmp/run.log` before the checker to save the timings from one run. Both long commands select the engine’s `long` suite. The checker takes `long` for a 120-token budget and `long128` for a 128-token budget. To reproduce the timing table, take the first six rows from the 128-token run and the final row from the 120-token run.
 
 ```bash
 set -eo pipefail
@@ -851,6 +1022,7 @@ set -eo pipefail
 ./scripts/sparks.sh replay 512 1 1 fp8 131072 29559 reuse    | python3 tests/check_replay.py reuse
 ./scripts/sparks.sh replay 256 3 0 fp8 131072 29559 retry    | python3 tests/check_replay.py retry
 ./scripts/sparks.sh replay 120 1 0 fp8 131072 29559 long     | python3 tests/check_replay.py long
+./scripts/sparks.sh replay 128 1 1 fp8 131072 29559 long     | python3 tests/check_replay.py long128
 ```
 
 You can also pass a saved rank 0 log as the second argument to the checker.
@@ -869,25 +1041,31 @@ For the real layer comparisons run `python3 tests/test_real_layers.py` on the ra
 
 ### Streaming clients
 
-For client timings, use a fresh server on rank 0 or forward its loopback port. The default benchmark repeats three short prompts. Use the first occurrence for fresh writing. The harness reports time to each type of text and a digest of the ordered, nonempty stream deltas. `--isolate-prefill` evicts histories before each prompt-length case. Set `--histories` to the configured count if different from eight. To reproduce the dispatch medians, run `--orders` three times per build, clearing histories before each run. We filled the configured histories with distinct, unrelated short prompts between sequences. A server restart also clears them.
+Use the **same current client** for both builds. Run it on rank 0 or forward that host’s loopback port. For timing, start with a fresh server. The default workload repeats three short prompts. Use the first occurrence for fresh writing. The client reports time to each type of text and a digest of the ordered, nonempty stream deltas.
+
+Each of the 22 default requests reaches its token budget while the model is still reasoning. The original server always reported `stop`, even at the budget. The tuned server reports `length` for these requests. The [prefill checker](tests/check_prefill.py) requires the correct label for each build and compares both sets of streams to the same original digests. For requests that finish naturally, the commands below use `--reference` to compare finish reasons, budgets, piece counts and digests directly.
+
+`--isolate-prefill` sends extra short prompts to evict earlier inputs before each prompt-length test. Set `--histories` and `--overflow-mib` to the running server’s values. Look for zero hits on the measured prompt-length requests in the rank 0 log. For the dispatch medians, run `--orders` three times per build, clearing histories between runs. We used unrelated prompts to replace the active sheets. A server restart clears all histories.
 
 ```bash
-# Save reference runs from the original server outside the checkout.
-python3 tests/serve_bench.py --isolate-prefill > /tmp/bloodchonk-before.jsonl
+# Original server at 47e7088, FP8 with drafting, one history.
+python3 tests/serve_bench.py --isolate-prefill --histories 1 > /tmp/bloodchonk-before.jsonl
+python3 tests/check_prefill.py --original-server /tmp/bloodchonk-before.jsonl
 python3 tests/serve_bench.py --orders > /tmp/bloodchonk-orders-before.jsonl
 python3 tests/serve_bench.py --rotate-orders > /tmp/bloodchonk-eight-before.jsonl
 
-# Save the rotation with just eight histories before enabling compact storage.
+# Tuned server with eight active histories and zero compact storage.
 python3 tests/serve_bench.py --rotate-orders 32 --edit-orders > /tmp/bloodchonk-32-before.jsonl
 
-# After starting the tuned server with eight histories and 2,048 MiB of compact storage.
-python3 tests/serve_bench.py --isolate-prefill --overflow-mib 2048 --reference /tmp/bloodchonk-before.jsonl
+# Restart the tuned server with eight histories and 4,096 MiB per Spark.
+python3 tests/serve_bench.py --isolate-prefill --overflow-mib 4096 > /tmp/bloodchonk-after.jsonl
+python3 tests/check_prefill.py /tmp/bloodchonk-after.jsonl
 python3 tests/serve_bench.py --orders --reference /tmp/bloodchonk-orders-before.jsonl
 python3 tests/serve_bench.py --rotate-orders --reference /tmp/bloodchonk-eight-before.jsonl
 python3 tests/serve_bench.py --rotate-orders 32 --edit-orders --reference /tmp/bloodchonk-32-before.jsonl
 python3 tests/serve_bench.py --pasted-orders 16
-python3 tests/test_serving.py --full-context --overflow-mib 2048
+python3 tests/test_serving.py --full-context --overflow-mib 4096
 python3 tests/test_responsiveness.py
 ```
 
-**Takeaway.** Long prompts finish sooner, and switching between chats usually leaves just the new question to read. Judge writing speed on fresh prompts and measure the first answer separately from the start of reasoning.
+**TL;DR** The model reads long prompts faster, and switching between chats usually leaves just the new question to read. Measure how long it takes to start answering separately from when it starts thinking.

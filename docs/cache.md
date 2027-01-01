@@ -2,6 +2,8 @@
 
 A cache hit means the server finds an exact token prefix and a usable model checkpoint. The reply still runs through the target model. To see how much of a prompt was reused, check `usage.prompt_tokens_details.cached_tokens` on a nonstreaming response, or `hit` on the server log line.
 
+See the [400-chat measurements](#four-hundred-conversations) for the latest rotation at the README settings. The smaller experiments below isolate changes to individual cache policies.
+
 ## Where a prompt lives
 
 1. **Active history.** Each chat has its own attention rows, recurrent checkpoints, opening marker and prior token guesses. A request first looks for the longest usable match. An edit can fork a sibling from a saved checkpoint. A rewind to an earlier question can borrow the full workspace without displacing another history.
@@ -324,3 +326,97 @@ python3 tests/serve_bench.py --rotate-orders 16 --edit-orders --only edit-{1..16
 ```
 
 For a paired check, redirect the first client’s standard output to a JSONL file outside the repository. Run the same client against the second build with `--reference` and the file path. The history and shuffled-document tests compare complete nonstreaming choices and token counts. Both dispatch tests check streamed text, reasoning and the expected answers. To record a shuffled-document baseline on an older allocator, add `--baseline` only to the reference run of `tests/test_rotation.py`. This allows partial hit rates while keeping the input and output checks.
+
+## Four hundred conversations
+
+We opened 400 different dispatch sheets, asked a second question about each one, then replaced that question and asked about a different order. The last pass repeated the edited prompts exactly. That makes **1,600 requests**, sent one at a time. Each opening prompt held 156 orders and 6,827–7,011 tokens. Each response had to contain only the expected six-letter pickup code in the answer field.
+
+### What changed under pressure
+
+Both 400-chat servers kept eight active histories at a 131,072-token limit and reserved **4 GiB per Spark** for older conversations. The tuned engine also borrowed unused checkpoint slots inside the memory it had already allocated. The earlier engine lost the next chat it needed on each pass. In the tuned run, all 800 changed questions reused part of the prompt. An exact retry can still require a few tokens of prefill if its terminal snapshot has been released.
+
+The changed questions shared **5,532,392 of 5,550,384 input tokens** (99.68%). The most space on loan at any one time was 7,032.79 MiB per Spark. The compact records occupied up to 11,126.00 MiB per Spark. Longer documents and deeper edits change how much fits.
+
+### First text and first answer
+
+All times below are **milliseconds from the streaming client**. Each row shows medians, with the 95th percentile of the tuned answer start in the last column. First text can be reasoning. First answer measures when the pickup code starts appearing.
+
+| Chats | Pass | Earlier first text | Tuned first text | Earlier first answer | Tuned first answer | Tuned answer p95 |
+|---:|---|---:|---:|---:|---:|---:|
+| 100 | Open | 2,322.5 | 2,026.7 | 3,219.8 | 2,869.5 | 2,957.5 |
+| 100 | Follow-up | 2,337.3 | 119.8 | 3,222.5 | 936.1 | 1,546.3 |
+| 100 | Edit | 2,328.5 | 111.6 | 3,211.9 | 788.4 | 1,350.5 |
+| 100 | Retry | – | 8.8 | – | 207.2 | 326.9 |
+| 144 | Open | 2,162.4 | 2,025.4 | 3,039.6 | 2,866.3 | 2,952.8 |
+| 144 | Follow-up | 2,167.1 | 119.3 | 3,016.3 | 932.0 | 1,555.4 |
+| 144 | Edit | 2,164.0 | 110.0 | 3,019.7 | 785.5 | 1,285.8 |
+| 144 | Retry | – | 9.5 | – | 208.9 | 361.0 |
+| 400 | Open | 2,198.4 | 2,059.3 | 3,073.5 | 2,888.9 | 3,105.2 |
+| 400 | Follow-up | 2,204.6 | 128.0 | 3,078.1 | 948.4 | 1,490.4 |
+| 400 | Edit | 2,201.3 | 109.7 | 3,066.8 | 799.2 | 1,395.1 |
+| 400 | Retry | – | 42.2 | – | 284.4 | 428.9 |
+
+The earlier runs each had three passes. They missed every returning chat. We checked the tuned retry pass against each earlier edit. A dash means there was no timed earlier retry. A full hit below means zero prompt rows were read. The last column counts hits that also restored the state after the reasoning marker.
+
+| Chats | Pass | Hits | Tokens reused | New tokens in pass | Most new in one request | Full hits | Marker hits |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 100 | Follow-up | 100 | 99.747% | 1,737 | 18 | 0 | 0 |
+| 100 | Edit | 100 | 99.810% | 1,300 | 13 | 0 | 0 |
+| 100 | Retry | 100 | 100.000% | 0 | 0 | 100 | 100 |
+| 144 | Follow-up | 144 | 99.704% | 2,921 | 31 | 0 | 0 |
+| 144 | Edit | 144 | 99.810% | 1,872 | 13 | 0 | 0 |
+| 144 | Retry | 144 | 99.967% | 325 | 13 | 119 | 119 |
+| 400 | Follow-up | 400 | 99.546% | 12,586 | 33 | 0 | 0 |
+| 400 | Edit | 400 | 99.805% | 5,406 | 14 | 0 | 0 |
+| 400 | Retry | 400 | 99.910% | 2,502 | 14 | 221 | 0 |
+
+Every one of the **2,576 tuned requests** matched the expected answer and earlier stream, including the reasoning pieces, generated length and finish reason. All three runs used FP8, four ranks, drafting enabled and the model's default reasoning setting. The earlier 100-chat run used [eight active histories](https://github.com/TrickRiggin/bloodchonk/commit/a778534) with no compact pool. The 144-chat and 400-chat references used the earlier [full-record](https://github.com/TrickRiggin/bloodchonk/commit/70eb333) and [optional terminal](https://github.com/TrickRiggin/bloodchonk/commit/fdbe350) policies respectively, each with the same 4 GiB per Spark as the tuned run. These comparisons include changes to prefill and decode. Compare rows **within** a chat count.
+
+Run one size at a time on a fresh server. The second command below repeats only the edited questions.
+
+```sh
+python3 tests/serve_bench.py --rotate-orders 400 --edit-orders > /tmp/sheets.jsonl
+python3 tests/serve_bench.py --rotate-orders 400 --edit-orders --reference /tmp/sheets.jsonl \
+  --only $(seq -f 'edit-%.0f' 1 400)
+```
+
+### At the last position
+
+With a full 131,072-token input, the model can return its first prediction but has no room to process a hidden opening marker. One stress test exposed a missed opportunity. After enough history turnover the previous build could return to a complete prompt and still reread its last eight tokens. A saved edit boundary was intact, but the exact end state was missing.
+
+The [updated engine](https://github.com/TrickRiggin/bloodchonk/tree/9861d5e) can keep the end state in a single free checkpoint. If there is no spare slot, it can still refer to the existing end state while that slot’s version matches. An overwrite or a loan invalidates the reference. The edit boundary remains usable even after that happens. This uses the existing allocation.
+
+The [server test](../tests/test_serving.py) filled eight distinct branches to the context limit, pushed one out, and rotated through all eight again. All eight came from compact storage. Each reused **131,072 of 131,072 tokens** and returned the same single prediction. The calls took 79.4–85.9 ms at the client. A separate [state test](../replay.blood) checks the version guard after a deliberate overwrite. Full reuse depends on the saved slot still being available.
+
+### Repeatability of exact retries
+
+We ran all three rotations before and after the full-window fix and the final expert change. All 2,576 responses matched between builds. This table isolates the final pass of each rotation, repeating the last question without changes. Each cell gives the [previous build](https://github.com/TrickRiggin/bloodchonk/tree/aaaba57) and the [updated build](https://github.com/TrickRiggin/bloodchonk/tree/9861d5e) in that order. The timing columns are medians from separate runs. Small differences include normal run variation.
+
+| Chats | Skipped all prompt work | Most tokens reread | First text | First answer |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 100 → 100 | 0 → 0 | 9.4 → 8.8 ms | 207.5 → 207.2 ms |
+| 144 | 119 → 119 | 13 → 13 | 10.0 → 9.5 ms | 212.1 → 208.9 ms |
+| 400 | 220 → 221 | 14 → 14 | 42.2 → 42.2 ms | 287.3 → 284.4 ms |
+
+### Doubling the compact pool
+
+This is a separate comparison on [the same build before the final expert change](https://github.com/TrickRiggin/bloodchonk/tree/58129d9). Each budget started with an empty server. We used eight active histories and the same 400 synthetic chats in the same order. We changed only the compact pool from 4,096 to 8,192 MiB per Spark. All 1,600 streamed replies matched between the two runs. The memory row is the total reported for the model process, including the pool.
+
+| Measure | 4 GiB pool | 8 GiB pool |
+| --- | ---: | ---: |
+| Process memory per Spark | 80.24 GiB | 84.24 GiB |
+| Exact retries skipping prefill | 221 of 400 | 400 of 400 |
+| Exact retries with opening marker | 0 of 400 | 0 of 400 |
+| Follow-up, tokens reread over 400 requests | 12,586 | 12,037 |
+| Follow-up, first text, median / p95 | 127.4 ms / 132.3 ms | 129.0 ms / 134.8 ms |
+| Follow-up, first answer, median / p95 | 962.9 ms / 1,511.3 ms | 967.3 ms / 1,509.1 ms |
+| Edit, tokens reread over 400 requests | 5,406 | 5,406 |
+| Edit, first text, median / p95 | 109.6 ms / 114.6 ms | 111.2 ms / 116.1 ms |
+| Edit, first answer, median / p95 | 814.4 ms / 1,406.6 ms | 823.8 ms / 1,419.1 ms |
+| Exact retry, tokens reread over 400 requests | 2,502 | 0 |
+| Exact retry, first text, median / p95 | 42.2 ms / 113.8 ms | 41.3 ms / 42.9 ms |
+| Exact retry, first answer, median / p95 | 286.1 ms / 429.3 ms | 241.3 ms / 389.0 ms |
+
+This was a single run at each budget. Both budgets reused earlier work for all 800 follow-ups and edits. With 4 GiB, the 179 partial retries read at most 14 tokens each. Going to 8 GiB helped the slowest retries. Their 95th percentile for first text fell from 113.8 ms to 42.9 ms.
+
+**TL;DR** Start with 4 GiB per Spark for older chats. Doubling that space helped when repeating hundreds of identical questions, but it didn’t shorten the typical wait for an answer to a new or edited question.
