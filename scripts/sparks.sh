@@ -10,7 +10,7 @@ CUDA_SRCS="cuda/bc_fabric.cu cuda/bc_mem.cu cuda/bc_resid.cu cuda/bc_dense.cu cu
 sync_one() {
   local h="$1"
   ssh -o BatchMode=yes "$h" "mkdir -p ~/bloodchonk/cuda/build"
-  (cd "$LOCAL_ROOT" && tar -cf - *.blood cuda/*.cu cuda/*.cuh scripts/shard_tp4.py scripts/ring_cp.py tests/*.py tests/*.cu) \
+  (cd "$LOCAL_ROOT" && tar -cf - *.blood cuda/*.cu cuda/*.cuh scripts/shard_tp4.py scripts/ring_cp.py tests/*.py tests/*.cu tests/fresh_prompts.json) \
     | ssh -o BatchMode=yes "$h" "tar -C ~/bloodchonk -xf -"
 }
 

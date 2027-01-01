@@ -12,6 +12,15 @@ import urllib.parse
 from pathlib import Path
 
 
+def fresh_replies(order, budget=192):
+    """Use a newly loaded server for each pass. The warmup always runs first."""
+    prompts = json.loads(Path(__file__).with_name("fresh_prompts.json").read_text(encoding="utf-8"))
+    yield "warmup", [{"role": "user", "content": prompts.pop("warmup")}], 96, None
+    names = reversed(prompts) if order == "reverse" else prompts
+    for name in names:
+        yield name, [{"role": "user", "content": prompts[name]}], budget, None
+
+
 def turnover_count(histories, overflow_mib):
     # At TP4 each compact chat takes over 14 MiB, even for one token.
     # A bank can lend 64 checkpoints of 14,808,064 bytes apiece.
@@ -490,6 +499,10 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:8888/v1")
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument("--decode-only", action="store_true")
+    suite.add_argument("--fresh-replies", choices=("forward", "reverse"),
+                       help="warm up once, then stream 24 distinct prompts on a fresh server")
+    parser.add_argument("--fresh-tokens", type=int,
+                        help="output budget after the warmup for --fresh-replies (default 192)")
     suite.add_argument("--orders", action="store_true",
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
@@ -529,6 +542,8 @@ if __name__ == "__main__":
     parser.add_argument("--isolate-prefill", action="store_true",
                         help="evict all histories with unique short prompts before each pp case")
     args = parser.parse_args()
+    if args.fresh_tokens is not None and (not args.fresh_replies or args.fresh_tokens < 1):
+        parser.error("--fresh-tokens needs --fresh-replies and a positive output budget")
     if args.between_visits and not args.trim_orders:
         parser.error("--between-visits requires --trim-orders")
     if args.edit_orders and args.rotate_orders is None:
@@ -569,6 +584,8 @@ if __name__ == "__main__":
         rows = message_reuse(args.inline_edits)
     elif args.long_orders:
         rows = long_orders()
+    elif args.fresh_replies:
+        rows = fresh_replies(args.fresh_replies, args.fresh_tokens or 192)
     elif args.orders:
         rows = service_orders()
     else:
