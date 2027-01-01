@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Serial, repeatable SSE workloads. Record wall clock independently of server timing."""
 import argparse
-from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
@@ -9,6 +8,7 @@ import random
 import string
 import time
 import urllib.parse
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -61,8 +61,8 @@ def cases(long=True):
 
 def order_sheet(base):
     """A synthetic pick list. A stable identifier maps to an arbitrary code."""
-    lines = ["The following list is the entire dispatch sheet for today. Use the requested order only. "
-             "Return just its six-letter pickup code in uppercase, without other words or formatting."]
+    lines = [("The following list is the entire dispatch sheet for today. Use the requested order only. "
+              "Return just its six-letter pickup code in uppercase, without other words or formatting.")]
     codes = {}
     for i in range(156):
         number = base + i * 7
@@ -209,7 +209,8 @@ def alternating_sheets():
 
 def short_systems():
     """Sixteen headers per template boundary from four to nine Tekken tokens."""
-    langs = "French English German Spanish Italian Japanese Chinese Korean Polish Danish Dutch Russian Arabic Hindi Swedish Turkish".split()
+    langs = ["French", "English", "German", "Spanish", "Italian", "Japanese", "Chinese", "Korean",
+             "Polish", "Danish", "Dutch", "Russian", "Arabic", "Hindi", "Swedish", "Turkish"]
     short = "French English German Spanish Italian Japanese Chinese Dutch Russian Hindi Latin Thai Direct Simple Brief Short"
     five = "French. English. German. Spanish. Italian. Japanese. Chinese. Korean Polish Danish Dutch. Russian. Arabic Hindi. Turkish Greek"
     headers = [(4, short.split()), (5, five.split())]
@@ -390,12 +391,12 @@ def revisions():
     ]
     for name, system, pattern, old, new in edits:
         for stage, value in (("open", old), ("edit", new)):
-            yield (f"{stage}-{name}", [dict(role="system", content=system),
-                                        dict(role="user", content=pattern.format(value))], 384, None)
+            yield (f"{stage}-{name}", [{"role": "system", "content": system},
+                                        {"role": "user", "content": pattern.format(value)}], 384, None)
     for name, system, old, new in switches:
         for stage, question in (("open", old), ("switch", new)):
-            yield (f"{stage}-{name}", [dict(role="system", content=system),
-                                        dict(role="user", content=question)], 384, None)
+            yield (f"{stage}-{name}", [{"role": "system", "content": system},
+                                        {"role": "user", "content": question}], 384, None)
 
 
 def message_reuse(inline=False):
@@ -434,8 +435,8 @@ def open_chat(url, body):
 def turnover(url, text):
     # A one-token request can end on a hidden reasoning marker. Read
     # non-streaming usage so a valid empty piece cannot mask a failed run.
-    body = dict(model="nemochonk-flash-422b", messages=[{"role": "user", "content": text}],
-                stream=False, max_tokens=1, temperature=0)
+    body = {"model": "nemochonk-flash-422b", "messages": [{"role": "user", "content": text}],
+            "stream": False, "max_tokens": 1, "temperature": 0}
     with open_chat(url, body) as (response, _):
         data = json.load(response)
     if data["usage"]["completion_tokens"] != 1 or data["choices"][0]["finish_reason"] not in ("stop", "length"):
@@ -443,8 +444,8 @@ def turnover(url, text):
 
 
 def request(url, messages, count, expected=None, effort=None):
-    body = dict(model="nemochonk-flash-422b", messages=messages, stream=True,
-                max_tokens=count, temperature=0)
+    body = {"model": "nemochonk-flash-422b", "messages": messages, "stream": True,
+            "max_tokens": count, "temperature": 0}
     if effort is not None:
         body["reasoning_effort"] = effort
     with open_chat(url, body) as (response, t0):
@@ -487,11 +488,18 @@ def read_stream(response, t0, count, expected):
         answer = "".join(text for field, text in pieces if field == "content")
         if answer != expected or finish != "stop":
             raise AssertionError(f"{req_id} expected {expected!r}, got {answer!r} ({finish})")
-    return dict(req_id=req_id, finish=finish, max_tokens=count, first_ms=min(first.values()),
-                first_reasoning_ms=first.get("reasoning_content"), first_answer_ms=first.get("content"),
-                total_ms=round(1000*(end-t0), 3), pieces=len(pieces),
-                first_sha256=hashlib.sha256(json.dumps(pieces[:1], ensure_ascii=False).encode()).hexdigest(),
-                sha256=hashlib.sha256(json.dumps(pieces, ensure_ascii=False).encode()).hexdigest())
+    return {
+        "req_id": req_id,
+        "finish": finish,
+        "max_tokens": count,
+        "first_ms": min(first.values()),
+        "first_reasoning_ms": first.get("reasoning_content"),
+        "first_answer_ms": first.get("content"),
+        "total_ms": round(1000 * (end - t0), 3),
+        "pieces": len(pieces),
+        "first_sha256": hashlib.sha256(json.dumps(pieces[:1], ensure_ascii=False).encode()).hexdigest(),
+        "sha256": hashlib.sha256(json.dumps(pieces, ensure_ascii=False).encode()).hexdigest(),
+    }
 
 
 if __name__ == "__main__":
