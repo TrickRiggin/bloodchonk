@@ -841,7 +841,7 @@ __global__ void bc_sparse_mqa_fp8_direct_kernel(
 // One block per query token. Warps share the double-buffered K/V
 // rows. Each warp unpacks every FP8 pair once for its group of query
 // heads, with separate FP32 softmax and output accumulators per head.
-template <int TILE_K, int HEADS, int V>
+template <int TILE_K, int HEADS, int V, bool Local = false>
 __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(const __nv_bfloat16* __restrict__ q_buf,
                                                           const uint8_t* __restrict__ kv_cache,
                                                           const int32_t* __restrict__ topk_indices,
@@ -850,10 +850,11 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(const __nv_bfloat16* _
                                                           int32_t n_heads, int32_t q_row_stride, int32_t topk,
                                                           float sm_scale) {
     static_assert(8 % HEADS == 0 && TILE_K <= 32 && TILE_K % V == 0 && 32 % V == 0);
-    constexpr int WARPS = 8 / HEADS, THREADS = 32 * WARPS, LANES = 32 / V;
+    constexpr int WARPS = (Local ? 16 : 8) / HEADS, THREADS = 32 * WARPS, LANES = 32 / V;
     __shared__ alignas(16) uint8_t s_kv[2][TILE_K][BC_MQA_FP8_ROW_BYTES];
     __shared__ unsigned masks[2];
-    const int32_t tok = (int32_t)blockIdx.x;
+    const int32_t tok = Local ? blockIdx.x / 2 : blockIdx.x;
+    const int group = Local ? (blockIdx.x % 2) * 2 : 0;
     if (tok >= M) return;
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
@@ -869,7 +870,8 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(const __nv_bfloat16* _
         e_max[h] = -INFINITY;
         int head = warp + WARPS * h;
         if (head < n_heads) {
-            const __nv_bfloat16* qh = q_buf + (int64_t)tok * q_row_stride + head * BC_MQA_HEAD_DIM;
+            int row = Local ? tok + (group + head / 8) * M : tok;
+            const __nv_bfloat16* qh = q_buf + (int64_t)row * q_row_stride + (Local ? (head & 7) : head) * BC_MQA_HEAD_DIM;
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 q0[h][j] = __bfloat162float(qh[lane * 4 + j]);
@@ -1022,7 +1024,8 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(const __nv_bfloat16* _
     for (int h = 0; h < HEADS; h++) {
         int head = warp + WARPS * h;
         if (head < n_heads) {
-            __nv_bfloat16* out_h = out_buf + ((int64_t)tok * n_heads + head) * BC_MQA_HEAD_DIM;
+            int row = Local ? tok + (group + head / 8) * M : tok;
+            __nv_bfloat16* out_h = out_buf + ((int64_t)row * (Local ? 8 : n_heads) + (Local ? (head & 7) : head)) * BC_MQA_HEAD_DIM;
             float inv = e_sum[h] > 0 ? 1.0f / e_sum[h] : 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; j++) {
@@ -1031,6 +1034,17 @@ __global__ void bc_sparse_mqa_fp8_prefill_sharedkv_kernel(const __nv_bfloat16* _
             }
         }
     }
+}
+
+// Four consecutive query planes contain eight heads each. Two CTAs
+// per row each share the selected K/V tiles across 16 heads.
+extern "C" int bc_mqa_planes(uint64_t query, uint64_t kv, uint64_t ids,
+                             uint64_t valid, uint64_t out, int32_t m) {
+    if (!query || !kv || !ids || !valid || !out || m <= 0 || m > 4096) return -1;
+    bc_sparse_mqa_fp8_prefill_sharedkv_kernel<8, 4, 4, true><<<2 * m, 128, 0, bc_get_stream()>>>(
+        (const __nv_bfloat16*)query, (const uint8_t*)kv, (const int32_t*)ids, (const int32_t*)valid,
+        (__nv_bfloat16*)out, m, 16, 2048, 2048, 0.0625f);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 extern "C" {

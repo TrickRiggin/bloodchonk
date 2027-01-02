@@ -1081,7 +1081,7 @@ constexpr int BC_LATENT = 1536;
 // attention reduction and the latent reduction are the only possible
 // predecessors. A row exchange or an index transfer has its own protocol.
 uint64_t bc_fabric_decode_slot(int32_t m, uint64_t stream) {
-    if (!g_fab.initialized || g_fab.world != 4 || m < 1 || m > 8 ||
+    if (!g_fab.initialized || g_fab.world != 4 || m < 1 || m > 32 ||
         g_fab.pending_rows || g_fab.pending_topk || g_fab.projection_rows) return 0;
     const int next = g_fab.call_idx & 1u;
     if (g_fab.pending_buf >= 0) {
@@ -1099,8 +1099,8 @@ int32_t bc_fabric_begin_decode(uint64_t slot, uint64_t dst, int32_t m, int32_t n
     uint64_t base = (uint64_t)g_fab.dev_arena;
     uint64_t bytes = uint64_t(m) * n * sizeof(__nv_bfloat16);
     if (dst > UINT64_MAX - bytes || (dst < base + BC_NUM_BUFS * BC_ARENA_BYTES && dst + bytes > base)) return -1;
-    // The result goes back into ordinary device memory, regardless
-    // of which registered buffer currently holds this rank's input.
+    // Record the fallback destination for a standalone sum. A fused
+    // consumer can instead borrow all four registered planes.
     g_fab.pending_buf = (int)(g_fab.call_idx++ & 1u);
     g_fab.pending_elems = m * n;
     g_fab.pending_dst = dst;
@@ -1131,6 +1131,28 @@ int32_t bc_fabric_begin_projection(uint64_t slot, uint64_t dst, int32_t m, uint6
     g_fab.pending_dst = dst;
     g_fab.pending_stream = st;
     return cudaEventRecord(g_fab.stage_ready, st) == cudaSuccess ? 0 : -1;
+}
+
+// A non-routed recurrent block has no expert pass to hide a wide
+// reduction. Send 640 BF16 inputs instead of 5632 projected values.
+// Read the mapped receive buffer once into the existing GPU workspace
+// before the four matrix multiplies reuse each input many times.
+int32_t bc_fabric_gdp_rows(uint64_t slot, uint64_t dst, int32_t m, uint64_t stream) {
+    if (!slot || !dst || g_fab.pending_buf >= 0 || slot != bc_fabric_projection_slot(m)) return -1;
+    constexpr int width = 640;
+    const size_t rows = (m + 3) & ~size_t(3);
+    const size_t bytes = (rows / 4) * width * sizeof(__nv_bfloat16);
+    auto st = (cudaStream_t)stream;
+    auto* tail = (__nv_bfloat16*)slot + (size_t)m * width;
+    if (rows != m && cudaMemsetAsync(tail, 0, (rows - m) * width * 2, st) != cudaSuccess) return -1;
+    size_t base = (g_fab.call_idx++ & 1u) * BC_ARENA_BYTES;
+    if (cudaStreamSynchronize(st) != cudaSuccess || scatter_inputs(base, bytes)) return -1;
+    auto* local = g_fab.dev_arena + base + g_fab.rank * bytes;
+    for (int r = 0; r < 4; ++r) {
+        if (cudaMemcpyAsync((uint8_t*)dst + r * bytes, local + (size_t)r * BC_SLOT_BYTES,
+                            bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) return -1;
+    }
+    return 0;
 }
 
 static int sum_local_rows(size_t base, size_t n, uint64_t a, cudaStream_t st) {
@@ -1203,6 +1225,46 @@ int32_t bc_fabric_reduce_pair(uint64_t shared, uint64_t slot, uint64_t latent,
 }
 
 
+// A row partition owns the queries for all 32 heads. Append the new
+// keys and values to the existing router transfer. No peer needs the
+// query or its 2,048 selected indices. All ranks retain the exact same
+// history for decode and eviction. The last rank can have padding.
+__global__ void bc_collect_dsa(const uint8_t* arena, uint8_t* kv, uint8_t* idx, int m, int local) {
+    const int peer = blockIdx.y;
+    const int start = peer * local;
+    const int n = min(local, m - start);
+    // A packed K/V row is 33 uint4 values. Its index key occupies
+    // 33 uint32 values. A thread copies one vector from each plane.
+    const auto* data = arena + (size_t)peer * BC_SLOT_BYTES + local * 4 * BC_SHORTCUT_BYTES;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n * 33) {
+        reinterpret_cast<uint4*>(kv)[start * 33 + i] = reinterpret_cast<const uint4*>(data)[i];
+        reinterpret_cast<uint32_t*>(idx)[start * 33 + i] =
+            reinterpret_cast<const uint32_t*>(data + local * 528)[i];
+    }
+}
+
+int32_t bc_fabric_finish_dsa(uint64_t gate, uint64_t latent, uint64_t kv, uint64_t idx, int32_t m) {
+    if (!g_fab.pending_shortcut || g_fab.pending_buf < 0 || !gate || !latent ||
+        !kv || !idx || m <= 0 || m > 16384 || (m + 3) / 4 * 4 != g_fab.pending_elems) return -1;
+    const int slot = g_fab.pending_buf;
+    const int rows = int(g_fab.pending_elems);
+    const int local = rows / 4;
+    const size_t bytes = rows * BC_SHORTCUT_BYTES + local * (528 + 132);
+    auto st = g_fab.pending_stream;
+    if (bytes > BC_SLOT_BYTES || cudaEventSynchronize(g_fab.stage_ready) != cudaSuccess ||
+        fabric_allgather_arena(bytes, slot)) return -1;
+    g_fab.pending_shortcut = false;
+    g_fab.pending_buf = -1;
+    const auto* arena = g_fab.dev_arena + (size_t)slot * BC_ARENA_BYTES;
+    dim3 grid((rows * (BC_GATE_VECS + BC_LATENT_VECS) + 127) / 128, 4);
+    bc_collect_shortcut<<<grid, 128, 0, st>>>(arena, (uint4*)gate, (uint4*)latent, rows, true);
+    if (cudaGetLastError() != cudaSuccess) return -1;
+    bc_collect_dsa<<<dim3((local * 33 + 127) / 128, 4), 128, 0, st>>>(
+        arena, (uint8_t*)kv, (uint8_t*)idx, m, local);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 // The single KV head and the index keys are replicated in all TP4 packs.
 // Save disjoint, equal byte ranges. On promotion, concatenate them in rank
 // order without applying any numerical conversion or reduction. An index
@@ -1238,6 +1300,71 @@ int32_t bc_fabric_prefix_bytes(uint64_t packed, uint64_t live, uint64_t bytes,
         off += chunk;
     }
     return 0;
+}
+
+// Restore the replicated KV and index arrays together. Their local
+// quarters can start on odd bytes and have independent rank boundaries.
+// A layer's two quarters fit in 21 MiB even at 131072 tokens. Use three
+// disjoint parts of the current arena so both GPU copies can run while
+// the CPU exchanges the middle group on the ring.
+int32_t bc_fabric_prefix_batch(const uint64_t* saved, const uint64_t* live,
+                              const uint64_t* bytes, int32_t n, uint64_t stream) {
+    constexpr size_t room = BC_SLOT_BYTES / 3;
+    constexpr size_t target = 768 * 1024;
+    if (!g_fab.initialized || g_fab.world != BC_WORLD || !saved || !live || !bytes ||
+        n <= 0 || n % 2 || g_fab.pending_rows || g_fab.pending_buf >= 0) return -1;
+    for (int i = 0; i < n; i += 2) {
+        for (int j = i; j < i + 2; ++j)
+            if (!saved[j] || !live[j] || !bytes[j] || bytes[j] % BC_WORLD ||
+                bytes[j] / BC_WORLD > room) return -1;
+        if ((bytes[i] + bytes[i+1]) / BC_WORLD > room) return -1;
+    }
+    struct Group { int first, end; size_t base, part; };
+    auto st = (cudaStream_t)stream;
+    const size_t arena = (g_fab.call_idx++ & 1u) * BC_ARENA_BYTES;
+    auto stage = [&](int first, int index, Group& g) {
+        g = {first, first, arena + (index % 3) * room * BC_WORLD, 0};
+        while (g.end < n) {
+            size_t pair = (bytes[g.end] + bytes[g.end + 1]) / BC_WORLD;
+            if (g.part && g.part + pair > target) break;
+            g.part += pair;
+            g.end += 2;
+        }
+        auto* dst = g_fab.dev_arena + g.base + g_fab.rank * g.part;
+        for (int i = first; i < g.end; ++i) {
+            const auto* src = (const uint8_t*)saved[i];
+            size_t len = bytes[i] / BC_WORLD;
+            while (i + 1 < g.end && saved[i+1] == (uint64_t)src + len)
+                len += bytes[++i] / BC_WORLD;
+            if (cudaMemcpyAsync(dst, src, len, cudaMemcpyDeviceToDevice, st) != cudaSuccess) return -1;
+            dst += len;
+        }
+        return 0;
+    };
+    auto place = [&](Group g) {
+        auto* src = g_fab.dev_arena + g.base;
+        for (int i = g.first; i < g.end; ++i) {
+            size_t len = bytes[i] / BC_WORLD;
+            if (cudaMemcpy2DAsync((void*)live[i], len, src, g.part, len, BC_WORLD,
+                                  cudaMemcpyDeviceToDevice, st) != cudaSuccess) return -1;
+            src += len;
+        }
+        return 0;
+    };
+    Group prev = {}, cur = {};
+    if (stage(0, 0, cur)) return -1;
+    for (int step = 1; ; ++step) {
+        // Wait for the current input and drain the oldest placement
+        // before reusing its region. No rank sends to its own slot.
+        if (cudaStreamSynchronize(st) != cudaSuccess) return -1;
+        Group next = {};
+        if (cur.end < n && stage(cur.end, step, next)) return -1;
+        if (prev.part && place(prev)) return -1;
+        if (fabric_allgather_slots(cur.part, cur.base, cur.part)) return -1;
+        if (cur.end == n) return place(cur);
+        prev = cur;
+        cur = next;
+    }
 }
 
 // The fifth slot packs all four row ranges contiguously. It belongs to this
@@ -1337,7 +1464,7 @@ int32_t bc_fabric_begin_bf16(uint64_t d_buf, int64_t n_elems, uint64_t stream_ha
     return cudaEventRecord(g_fab.stage_ready, g_fab.pending_stream) == cudaSuccess ? 0 : -1;
 }
 
-static int32_t finish_bf16(bool overlap) {
+static int32_t finish_bf16(bool overlap, uint64_t* planes = nullptr) {
     if (!g_fab.initialized || g_fab.world == 1) return 0;
     if (g_fab.pending_buf < 0 || g_fab.pending_shortcut || g_fab.pending_topk) return -1;
     const int buf_idx = g_fab.pending_buf;
@@ -1368,6 +1495,10 @@ static int32_t finish_bf16(bool overlap) {
     g_fab.prof_ar_rdma_ns += (ts2 - ts1);
     if (scatter) return 0;
 
+    if (planes) {
+        *planes = (uint64_t)(g_fab.dev_arena + buf_base);
+        return 0;
+    }
     // Canonical order FP32 sum directly back into d_buf on GPU (zero H2D copy!)
     int64_t threads_needed = (n_elems + 3) / 4;
     int blocks = (int)((threads_needed + 255) / 256);
@@ -1379,6 +1510,21 @@ static int32_t finish_bf16(bool overlap) {
         reinterpret_cast<const __nv_bfloat16*>(g_fab.dev_arena + buf_base + 3 * BC_SLOT_BYTES),
         n_elems);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int32_t bc_fabric_plane_stride() {
+    return BC_SLOT_BYTES / sizeof(__nv_bfloat16);
+}
+
+// Borrow all four rank planes without copying them to another scratch
+// buffer. Enqueue their last reader before recording the next event.
+uint64_t bc_fabric_finish_planes(int32_t m, int32_t n, uint64_t stream) {
+    if (!g_fab.initialized || g_fab.world != BC_WORLD || g_fab.pending_buf < 0 ||
+        g_fab.pending_shortcut || g_fab.pending_topk || g_fab.pending_rows || g_fab.projection_rows ||
+        m < 1 || m > 32 || (n != BC_H && n != BC_LATENT) || g_fab.pending_elems != m*n ||
+        g_fab.pending_stream != (cudaStream_t)stream) return 0;
+    uint64_t out = 0;
+    return finish_bf16(true, &out) ? 0 : out;
 }
 
 int32_t bc_fabric_finish_bf16() {

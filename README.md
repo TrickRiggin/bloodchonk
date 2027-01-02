@@ -6,24 +6,25 @@ The serving process needs no Python, PyTorch, vLLM or NCCL. This is a single-req
 
 ## On four GB10s
 
-With the model loaded, the four Sparks produced **64.3 tokens/s** on fresh prose and read **3,575 prompt tokens/s** on an 8,192-token input. After visiting seven other chats, asking a new question about the first one took **0.90 seconds** to the first answer, including reasoning.
+BloodChonk generated **75.50 tokens/s** across 24 complete replies and read **3,914 tokens/s** on a nearly full window. After cycling through 400 different conversations, retrying an edited question took **7.1 ms** to the first text and **187.4 ms** to the first answer.
 
-| Measured on the same ring | Original | Tuned |
+| Same checkpoint and switchless ring | Previous release | Current |
 | --- | ---: | ---: |
-| Fresh prose, code, math (tokens/s) | 40.0 / 39.6 / 42.6 | 64.3 / 63.8 / 74.5 |
-| Read 8,192 prompt tokens | 7.70 s | 2.29 s |
-| Read 130,944 prompt tokens | 240.93 s | 37.70 s |
-| Process 32 more tokens after a cached 8,192 | 136.6 ms | 84.2 ms |
-| New question after seven other chats, first answer | 7.69 s | 0.90 s |
-| Server memory per Spark at 131,072 context | 61.61 GiB | 76.24 GiB |
+| Complete replies, tokens/s | 69.02 | 75.50 |
+| Fresh prose, code, math in tokens/s | 63.3 / 63.0 / 73.9 | 69.9 / 69.5 / 81.9 |
+| Read 8,192 tokens | 2.29 s | 2.06 s |
+| Read 130,944 tokens | 37.67 s | 33.46 s |
+| First answer after editing an older question | 806.7 ms | 720.4 ms |
+| Retries with no prompt rereading | 221 / 400 | 400 / 400 |
+| First text on a retry, including reasoning | 42.1 ms | 7.1 ms |
+| First answer on a retry, after reasoning | 283.7 ms | 187.4 ms |
+| Process memory per Spark | 80.24 GiB | 84.10 GiB |
 
-We [repeated the short writing and prompt tests](BENCHMARKS.md#repeating-the-comparison) in both run orders. The longest prompt ran once per build. The eight-chat and memory rows use eight active histories with no extra cache on the tuned build.
+The [four-Spark measurements](docs/four-sparks.md) compare fresh runs against [the previous release](https://github.com/TrickRiggin/bloodchonk/tree/d162c77). We used one request at a time, a loaded model, 131,072 positions, eight active histories and 4 GiB of compact storage per Spark. Each build answered the same 24 prompts in both orders. All 1,600 streams in the [400-chat rotation](docs/four-sparks.md#returning-to-400-conversations) matched across builds. Keeping more weights local and saving extra state cost about **3.9 GiB per Spark**.
 
-**Longer answers.** Across [24 complete replies](BENCHMARKS.md#twenty-four-complete-answers), aggregate decode rose from **41.64 to 68.73 tokens/s**. Median first streamed text, including reasoning, arrived in 133 ms. The first answer after reasoning took 35.62 seconds, down from 59.29. All 24 streams matched the original plain greedy model. The timing comparison includes a one-line fix to the original speculative decoder, which otherwise diverged on 18 replies.
+**Waiting for an answer.** The short pickup-code task above finishes reasoning much sooner than the long writing and problem-solving prompts. On the latter, setting [`reasoning_effort` to `low`](docs/four-sparks.md#low-reasoning) reduced the median wait for an answer from 32.47 s to 11.39 s. It changes the model's responses. The server leaves the setting unspecified by default.
 
-**Returning to older chats.** The [400-chat test](docs/cache.md#four-hundred-conversations) used an extra 4 GiB per Spark, bringing total process memory to 80.24 GiB per Spark. The server reused 99.68% of input tokens across 800 follow-ups and edits. In a separate stress test, [all eight full-window retries](docs/cache.md#at-the-last-position) resumed without rereading a token.
-
-For a shorter wait, set [`reasoning_effort` to `low`](BENCHMARKS.md#shorter-reasoning-on-longer-questions). On the same 24 questions it brought median time to the first answer down to **12.54 seconds**. It changed all 24 answers, so the server still leaves effort unspecified unless requested.
+[What helped and what lost time](docs/four-sparks.md#what-runs-on-each-spark) · [Earlier 41.64 to 68.73 tokens/s comparison](BENCHMARKS.md#twenty-four-complete-answers) · [How to repeat the tests](docs/four-sparks.md#repeat-the-measurements)
 
 ## Run it
 
@@ -87,11 +88,11 @@ Check `~/model-lab-data/logs/bloodchonk_serve.log` on each rank. Once requests h
 
 ## What the engine does
 
-- **Weights and math.** [weights.blood](weights.blood) loads per-rank packs. The fast path converts dense weights to row-scaled FP8 on load and keeps the routed experts in native MXFP4. On four Sparks the loader [reorders down-projection weights](cuda/bc_moe_tp4.cuh) in place, so a group of zero activations can skip a weight read during decoding. Choose `bf16` for the alternate dense path. The [52-block schedule](config.blood) combines 40 gated delta product mixers, 12 sparse attention mixers, 36 routed expert layers and four dense feed-forward layers.
-- **Prefill.** [engine.blood](engine.blood) batches up to 16,384 prompt rows. GPU kernels overlap projections and expert work with ring transfers. Long batches partition residual work by row, keep the original rank summation order and write selected projections straight to the registered network buffer. Large projections use the Tensor Memory Accelerator to load activations. The [long-context index](docs/indexer.md) rules out losing keys before computing the original scores of all contenders.
+- **Weights and math.** [weights.blood](weights.blood) loads per-rank packs. The fast path converts dense weights to row-scaled FP8 on load and keeps the routed experts in native MXFP4. On four Sparks the loader [reorders down-projection weights](cuda/bc_moe_tp4.cuh) in place, so a group of zero activations can skip a weight read during decoding. An [expert row map](docs/four-sparks.md#skipping-a-disconnected-channel) also lets the FP8 path skip work for channels that feed only zero weights. Choose `bf16` for the alternate dense path. The [52-block schedule](config.blood) combines 40 gated delta product mixers, 12 sparse attention mixers, 36 routed expert layers and four dense feed-forward layers.
+- **Prefill.** [engine.blood](engine.blood) batches up to 16,384 prompt rows. GPU kernels overlap projections and expert work with ring transfers. When there is enough context, each Spark handles [all 32 attention heads on its own rows](docs/four-sparks.md#reading-by-row). Long batches partition residual work by row, keep the original rank summation order and write selected projections straight to the registered network buffer. Large projections use the Tensor Memory Accelerator to load activations. The [long-context index](docs/indexer.md) rules out losing keys before computing the original scores of all contenders.
 - **Decode.** [server.blood](server.blood) adapts how many tokens to propose. A compact signed index shortlists vocabulary entries for the **draft only**. For an uncertain first or second guess the target can [verify two alternatives at once](BENCHMARKS.md#giving-the-target-a-second-choice). Matching prompt passages or previous guesses from the same request can supply longer proposals. The target scores the full vocabulary, accepts only a matching greedy prefix and restores the recurrent state at the first disagreement. Set `MTP=0` for plain greedy decoding.
 - **Prefix reuse.** The default eight histories retain attention rows, up to 96 recurrent checkpoints each and a saved state after the hidden opening marker. Short prompts stay local. Longer requests borrow free space in the compact pool or share a full window, which also handles rewinds without losing a longer chat. The cache matches token IDs, so stable system text and an unchanged transcript help. Exact retries still run target verification. Use fewer histories to trade reuse for memory.
-- **Older conversations.** [Compact storage](docs/cache.md) keeps each Spark’s own recurrent state and one quarter of the replicated attention rows. When possible it keeps checkpoints both before and after the last question. Under pressure, it releases optional end checkpoints and borrows spare edit slots before evicting whole prompts. The next visit may reread a short tail. The model still verifies guesses from an earlier reply.
+- **Older conversations.** [Compact storage](docs/cache.md) keeps each Spark’s own recurrent state and one quarter of the replicated attention rows. For a [short question](docs/four-sparks.md#saving-short-questions-between-visits), a compact record can rebuild intermediate checkpoints from the original recurrent inputs. Under pressure, it releases optional end checkpoints and borrows spare edit slots before evicting whole prompts. The next visit may reread a short tail. The model still verifies guesses from an earlier reply.
 - **Scope.** Generation runs one request at a time. The cache is shared across requests in one process. Use it on a trusted endpoint. The API implements a subset of chat completions, with no sampling, tool execution, image processing or persistent session storage.
 
 ### Code map

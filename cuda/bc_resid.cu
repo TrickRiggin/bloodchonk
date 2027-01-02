@@ -326,14 +326,79 @@ __global__ void bc_concat2_bf16_kernel(
 // Write once, then use the *rounded* streams for the following block's
 // mixer and optional shortcut read. The reduction tree and BF16 boundaries
 // match bc_wide_write + bc_wide_read_rmsnorm, including the last half tile.
-template<int READS, bool EXTRA>
+// Fold four local output planes in their original rank order. The
+// intermediate BF16 rounding is observable even when the sum becomes
+// the extra operand of a later FP32 addition.
+__device__ __forceinline__ uint2 bc_fold_planes(const __nv_bfloat16* base, int off, int plane) {
+    uint2 v[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        v[r] = *reinterpret_cast<const uint2*>(base + off + r * plane);
+    uint2 out;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float2 x = __bfloat1622float2(reinterpret_cast<__nv_bfloat162*>(&v[0])[j]);
+        #pragma unroll
+        for (int r = 1; r < 4; ++r) {
+            float2 y = __bfloat1622float2(reinterpret_cast<__nv_bfloat162*>(&v[r])[j]);
+            x.x += y.x;
+            x.y += y.y;
+        }
+        reinterpret_cast<__nv_bfloat162*>(&out)[j] = __float22bfloat162_rn(x);
+    }
+    return out;
+}
+
+// The latent width gives each thread exactly six values. Round each
+// ordered sum before the same thread incorporates it into the RMS.
+__global__ void bc_latent_norm4_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
+    float eps, __nv_bfloat16* __restrict__ y, int stride
+) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int start = blockIdx.x * 1536 + threadIdx.x;
+    float values[6], ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        const auto* src = x + start + i*256;
+        float total = __bfloat162float(*src);
+        #pragma unroll
+        for (int r = 1; r < 4; ++r) total += __bfloat162float(src[r*stride]);
+        float v = __bfloat162float(__float2bfloat16_rn(total));
+        values[i] = v;
+        ss += v * v;
+    }
+    __shared__ float sq[8];
+    ss = bc_warp_sum(ss);
+    if (!lane) sq[warp] = ss;
+    __syncthreads();
+    if (!warp) {
+        float s = bc_warp_sum(lane < 8 ? sq[lane] : 0.0f);
+        if (!lane) sq[0] = rsqrtf(s / 1536.f + eps);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        float w = __bfloat162float(weight[threadIdx.x + i*256]);
+        y[start + i*256] = __float2bfloat16_rn(values[i] * sq[0] * w);
+    }
+}
+
+extern "C" int32_t bc_latent_norm4(uint64_t x, uint64_t w, float eps, uint64_t y, int32_t m, int32_t stride) {
+    if (!x || !w || !y || m <= 0 || m > 32 || stride < 1536*m || stride > INT32_MAX/4) return -1;
+    bc_latent_norm4_kernel<<<m,256,0,bc_get_stream()>>>((const __nv_bfloat16*)x, (const __nv_bfloat16*)w,
+                                                         eps, (__nv_bfloat16*)y, stride);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+template<int READS, bool EXTRA, bool FOLD = false>
 __global__ void bc_wide_transition_kernel(
     __nv_bfloat16* __restrict__ streams,
     const __nv_bfloat16* __restrict__ update, const __nv_bfloat16* __restrict__ extra,
     const float* write, const float* retention, float forget,
     const float* read0, const __nv_bfloat16* norm0, __nv_bfloat16* out0,
     const float* read1, const __nv_bfloat16* norm1, __nv_bfloat16* out1,
-    float eps
+    float eps, int stride
 ) {
     constexpr int H = 5632, STEPS = (H + 1023) / 1024;
     int tid = threadIdx.x, row = blockIdx.x;
@@ -354,9 +419,11 @@ __global__ void bc_wide_transition_kernel(
         int c = 1024 * t + tid * 4;
         if (c < H) {
             int off = row * H + c;
-            uint2 u = *reinterpret_cast<const uint2*>(update + off);
-            uint2 e;
-            if constexpr (EXTRA) e = *reinterpret_cast<const uint2*>(extra + off);
+            uint2 u, e;
+            if constexpr (FOLD && !EXTRA) u = bc_fold_planes(update, off, stride);
+            else u = *reinterpret_cast<const uint2*>(update + off);
+            if constexpr (FOLD && EXTRA) e = bc_fold_planes(extra, off, stride);
+            else if constexpr (EXTRA) e = *reinterpret_cast<const uint2*>(extra + off);
             uint2 v[3];
             #pragma unroll
             for (int s = 0; s < 3; ++s)
@@ -428,10 +495,11 @@ __global__ void bc_wide_transition_kernel(
     }
 }
 
-extern "C" int32_t bc_wide_transition(
+template<bool Fold>
+static int32_t launch_transition(
     uint64_t streams, uint64_t update, uint64_t extra, uint64_t write, uint64_t retention, float forget,
     uint64_t read0, uint64_t norm0, uint64_t out0, uint64_t read1, uint64_t norm1, uint64_t out1,
-    float eps, int32_t m, int32_t h
+    float eps, int32_t m, int32_t h, int32_t stride = 0
 ) {
     if (h != 5632) return -1;
     auto launch = [&](auto kernel) {
@@ -439,16 +507,40 @@ extern "C" int32_t bc_wide_transition(
             (__nv_bfloat16*)streams, (const __nv_bfloat16*)update, (const __nv_bfloat16*)extra,
             (const float*)write, (const float*)retention, forget,
             (const float*)read0, (const __nv_bfloat16*)norm0, (__nv_bfloat16*)out0,
-            (const float*)read1, (const __nv_bfloat16*)norm1, (__nv_bfloat16*)out1, eps);
+            (const float*)read1, (const __nv_bfloat16*)norm1, (__nv_bfloat16*)out1, eps, stride);
     };
     if (extra) {
-        if (out1) launch(bc_wide_transition_kernel<2, true>);
-        else launch(bc_wide_transition_kernel<1, true>);
+        if (out1) launch(bc_wide_transition_kernel<2, true, Fold>);
+        else launch(bc_wide_transition_kernel<1, true, Fold>);
     } else {
-        if (out1) launch(bc_wide_transition_kernel<2, false>);
-        else launch(bc_wide_transition_kernel<1, false>);
+        if (out1) launch(bc_wide_transition_kernel<2, false, Fold>);
+        else launch(bc_wide_transition_kernel<1, false, Fold>);
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+extern "C" int32_t bc_wide_transition(
+    uint64_t streams, uint64_t update, uint64_t extra, uint64_t write, uint64_t retention, float forget,
+    uint64_t read0, uint64_t norm0, uint64_t out0, uint64_t read1, uint64_t norm1, uint64_t out1,
+    float eps, int32_t m, int32_t h
+) {
+    return launch_transition<false>(streams, update, extra, write, retention, forget, read0, norm0, out0, read1, norm1, out1, eps, m, h);
+}
+
+extern "C" int32_t bc_transition_rows(
+    uint64_t streams, uint64_t update, uint64_t extra, uint64_t write, uint64_t retention, float forget,
+    uint64_t read0, uint64_t norm0, uint64_t out0, uint64_t read1, uint64_t norm1, uint64_t out1,
+    float eps, int32_t m, int32_t h, int32_t pitch
+) {
+    // A zero pitch selects a single, already reduced source. A nonzero
+    // pitch is the distance in BF16 elements between successive ranks.
+    if (pitch) {
+        if (pitch < int64_t(m) * h || pitch > INT32_MAX/4 || (pitch & 3)) return -1;
+        return launch_transition<true>(streams, update, extra, write, retention, forget,
+                                       read0, norm0, out0, read1, norm1, out1, eps, m, h, pitch);
+    }
+    return launch_transition<false>(streams, update, extra, write, retention, forget,
+                                    read0, norm0, out0, read1, norm1, out1, eps, m, h);
 }
 
 extern "C" {

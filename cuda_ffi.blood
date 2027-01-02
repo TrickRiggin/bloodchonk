@@ -4,6 +4,7 @@ namespace bloodchonk
 // Blood owns all GPU device pointers as opaque u64 handles — zero std.Unsafe required.
 
 pub extern service BlCuda {
+    fn mqa_planes(q: u64, kv: u64, indices: u64, valid: u64, out: u64, m: i32) -> i32 = "bc_mqa_planes"
     // TP4 draft ranking only. Target argmax always uses linear_f32.
     fn proposal_bytes(rows: i32, cols: i32) -> u64 = "bc_proposal_bytes"
     fn build_proposals(w: u64, scales: u64, index: u64) -> i32 = "bc_build_proposals"
@@ -55,13 +56,14 @@ pub extern service BlCuda {
     // Wide Residuals, Norms, Embed
     fn embed_wide_init(d_tokens_i64: u64, m: i32, h: i32, d_embed_bf16: u64, d_streams_bf16: u64) -> i32 = "bc_embed_wide_init"
     fn embed_single(d_tokens_i64: u64, m: i32, h: i32, d_embed_bf16: u64, d_out_bf16: u64) -> i32 = "bc_embed_single"
-    fn wide_transition(streams: u64, update: u64, extra: u64, write: u64, ret: u64, forget: f32,
+    fn transition_rows(streams: u64, update: u64, extra: u64, write: u64, ret: u64, forget: f32,
                        read0: u64, norm0: u64, out0: u64, read1: u64, norm1: u64, out1: u64,
-                       eps: f32, m: i32, h: i32) -> i32 = "bc_wide_transition"
+                       eps: f32, m: i32, h: i32, pitch: i32) -> i32 = "bc_transition_rows"
     fn wide_write(d_streams_bf16: u64, d_update_bf16: u64, d_extra_bf16: u64,
                   d_write_logit_f32: u64, d_ret_logit_f32: u64, max_forget: f32, m: i32, h: i32) -> i32 = "bc_wide_write"
     fn wide_read_rmsnorm(d_streams_bf16: u64, d_read_logit_f32: u64, d_norm_w_bf16: u64,
                          eps: f32, m: i32, h: i32, d_out_bf16: u64) -> i32 = "bc_wide_read_rmsnorm"
+    fn latent_norm4(x: u64, w: u64, eps: f32, y: u64, m: i32, stride: i32) -> i32 = "bc_latent_norm4"
     fn rmsnorm(d_x_bf16: u64, d_res_bf16: u64, d_w_bf16: u64, eps: f32, m: i32, h: i32, d_out_bf16: u64) -> i32 = "bc_rmsnorm"
     fn layernorm(d_x_bf16: u64, d_w_bf16: u64, d_b_bf16: u64, eps: f32, m: i32, h: i32, d_out_bf16: u64) -> i32 = "bc_layernorm"
     fn add_bf16(d_a: u64, d_b: u64, d_out: u64, n: i64) -> i32 = "bc_add_bf16"
@@ -86,6 +88,9 @@ pub extern service BlCuda {
                         d_out_max_f32: u64, d_out_id_i32: u64) -> i32 = "bc_argmax_local_f32"
 
     // GDP Linear Attention (num_householder=3)
+    fn tail_inputs(archive: u64, qkv: u64, db: u64, count: i32, stride: i32, pitch: i32, restore: i32) -> i32 = "bc_tail_inputs"
+    fn retry_size(bytes: u64) -> u64 = "bc_retry_size"
+    fn retry_code(raw: u64, packed: u64, bytes: u64, flag: u64, read: i32) -> i32 = "bc_retry_code"
     fn gdp_prefill_cuts(qkv: u64, conv_w: u64, conv_state: u64, db: u64, a_log: u64, bias: u64, ssm: u64,
                    out: u64, scratch: u64, bytes: u64, m: i32, heads: i32, stride: i32, lower: f32,
                    cuts: u64, count: i32, layer: i32) -> i32 = "bc_gdp_prefill_cuts"
@@ -130,9 +135,14 @@ pub extern service BlCuda {
                           m: i32, n_heads: i32, q_row_stride: i32, topk: i32, max_valid_hint: i32) -> i32 = "bc_sparse_mqa_fp8_fwd"
 
     // Native MXFP4 Latent MoE
+    fn expert_rows(w2: u64, sf1: u64, sf2: u64, rows: u64,
+                   down_size: u64, up_scales: u64, down_scales: u64, size: u64) -> i32 = "bc_expert_rows"
+    fn moe_target(rows: u64, tp: i32, slots: u64, x: u64, ids: u64, wts: u64,
+                  w1: u64, sf1: u64, w2: u64, sf2: u64, act: u64, out: u64,
+                  m: i32, topk: i32, n: i32, k: i32, clamp: f32) -> i32 = "bc_moe_target"
     fn prepare_expert_down(w: u64, sf: u64, bytes: u64, scale_bytes: u64) -> i32 = "bc_prepare_expert_down"
-    fn moe_begin(tp: i32, x: u64, ids: u64, w1: u64, sf1: u64, act: u64,
-                 m: i32, topk: i32, n: i32, k: i32, clamp: f32) -> i32 = "bc_moe_prefill_begin"
+    fn moe_begin(rows: u64, slots: u64, tp: i32, x: u64, ids: u64, w1: u64, sf1: u64, act: u64,
+                 m: i32, topk: i32, n: i32, k: i32, clamp: f32) -> i32 = "bc_moe_target_begin"
     fn moe_columns(tp: i32, slots: u64, act: u64, wts: u64, w2: u64, sf2: u64, out: u64,
                    m: i32, topk: i32, n: i32, k: i32, first: i32, last: i32) -> i32 = "bc_moe_prefill_columns"
     fn moe_mxfp4_forward(tp: i32, slots: u64, x: u64, ids: u64, wts: u64, w1: u64, sf1: u64, w2: u64, sf2: u64, act: u64, out: u64,

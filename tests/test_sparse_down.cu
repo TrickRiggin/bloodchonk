@@ -1,5 +1,5 @@
 // Bitwise oracle for the packed single-token and grouped expert kernels.
-// Compile with the CUDA memory unit. Only two channel blocks are needed.
+// Compile with the CUDA memory unit. Test one panel of 128 channels.
 #include "../cuda/bc_moe.cu"
 #include <cmath>
 #include <cstdio>
@@ -97,10 +97,12 @@ int main() {
     }
     bc_pack_down_kernel<<<channels / 32, 256>>>(d_w, d_sf);
     checked(cudaGetLastError());
+    bc_interleave_down_kernel<<<channels / 32, 256>>>(d_w);
+    checked(cudaGetLastError());
     auto check_decode = [&](int mode) {
         auto actual = out;
         checked(cudaMemcpy(d_out, out.data(), out.size() * sizeof(float), cudaMemcpyHostToDevice));
-        dim3 grid(channels / 32, pairs);
+        dim3 grid(channels / 128, pairs);
         auto check = [&](auto width, auto direct) {
             bc_moe_down_sparse_kernel<decltype(width)::value, decltype(direct)::value>
                 <<<grid, 512>>>(d_x, d_experts, d_offsets, d_indices, d_groups, d_w, d_sf, d_out + 1);
@@ -108,6 +110,7 @@ int main() {
         if (mode == 0) check(std::integral_constant<int, 1>{}, std::true_type{});
         if (mode == 1) check(std::integral_constant<int, 1>{}, std::false_type{});
         if (mode == 2) check(std::integral_constant<int, 2>{}, std::false_type{});
+        if (mode == 3) check(std::integral_constant<int, 3>{}, std::false_type{});
         checked(cudaGetLastError());
         checked(cudaMemcpy(actual.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
         int bad = mismatch(expected, actual);
@@ -126,7 +129,7 @@ int main() {
     for (int split = 0; split <= pairs; ++split) {
         offsets[1] = split;
         checked(cudaMemcpy(d_offsets, offsets.data(), offsets.size() * sizeof(int), cudaMemcpyHostToDevice));
-        if (!check_decode(1) || !check_decode(2)) return 1;
+        if (!check_decode(1) || !check_decode(2) || !check_decode(3)) return 1;
     }
     std::puts("Decode FP32 slots, guards and planted faults checked at every group boundary");
     // The prompt path uses the same fine-grained mask across the rows
@@ -155,10 +158,10 @@ int main() {
             for (int i = 0; i < BC_MASK_WORDS; ++i) {
                 unsigned mask = 0;
                 for (int r = ranges[t]; r < ranges[t + 1]; ++r) {
-                    for (int j = 0; j < 128; ++j) {
+                    for (int j = 0; j < 32; ++j) {
                         unsigned short bits;
-                        std::memcpy(&bits, &x[ids[r] * inputs + 128 * i + j], sizeof(bits));
-                        if (bits) mask |= 1u << (j / 4);
+                        std::memcpy(&bits, &x[ids[r] * inputs + 32 * i + j], sizeof(bits));
+                        if (bits) mask |= 1u << j;
                     }
                 }
                 if (ranges[t + 1] - ranges[t] > 8) mask = ~0u;

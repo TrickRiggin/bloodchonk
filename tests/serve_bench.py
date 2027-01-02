@@ -98,10 +98,10 @@ def service_orders():
     yield "switch-edit", follow[:-1] + [ask_order(new_a)], 1024, codes_a[new_a]
 
 
-def rotated_orders(sheets=8, edit=False):
+def rotated_orders(sheets=8, edit=False, first_sheet=0):
     """Return to each distinct conversation with a new question."""
     for label in (("open", "follow", "edit") if edit else ("open", "follow")):
-        for i in range(sheets):
+        for i in range(first_sheet, first_sheet + sheets):
             base = 32000 + 5000 * i
             sheet, codes = order_sheet(base)
             first_row = (17 * i + 29) % len(codes)
@@ -120,6 +120,17 @@ def rotated_orders(sheets=8, edit=False):
                 target = base + row * 7
                 messages += [{"role": "assistant", "content": codes[first]}, ask_order(target)]
             yield f"{label}-{i+1}", messages, 1024, codes[target]
+
+
+def immediate_edits(sheets):
+    """Open, follow up, change the last question, undo it and restore the change."""
+    for i in range(sheets):
+        start, follow, edit = rotated_orders(1, True, i)
+        yield start
+        yield follow
+        yield edit
+        yield f"undo-{i + 1}", *follow[1:]
+        yield f"redo-{i + 1}", *edit[1:]
 
 
 def long_orders():
@@ -513,6 +524,8 @@ if __name__ == "__main__":
                         help="output budget after the warmup for --fresh-replies (default 192)")
     suite.add_argument("--orders", action="store_true",
                        help="time first answer text on two synthetic dispatch sheets and check the pickup codes")
+    suite.add_argument("--immediate-edits", type=int, metavar="N",
+                       help="edit and undo a follow-up before leaving each of N orders")
     suite.add_argument("--rotate-orders", type=int, nargs="?", const=8, metavar="SHEETS",
                        help="open dispatch sheets (default 8) and return for a different code on each")
     suite.add_argument("--short-systems", action="store_true",
@@ -564,7 +577,11 @@ if __name__ == "__main__":
             row = json.loads(line)
             reference[row["case"]] = row
     seen = set()
-    if args.rotate_orders is not None:
+    if args.immediate_edits is not None:
+        if args.immediate_edits < 1:
+            parser.error("--immediate-edits needs at least one order")
+        rows = immediate_edits(args.immediate_edits)
+    elif args.rotate_orders is not None:
         if args.rotate_orders < 1:
             parser.error("--rotate-orders needs at least one sheet")
         rows = rotated_orders(args.rotate_orders, args.edit_orders)
@@ -622,6 +639,13 @@ if __name__ == "__main__":
             result = dict(case=name, **request(args.url, messages, count, expected, args.reasoning_effort))
             if args.reasoning_effort:
                 result["reasoning_effort"] = args.reasoning_effort
+            if args.immediate_edits is not None:
+                label, key = name.split("-")
+                original = {"undo": "follow", "redo": "edit"}.get(label)
+                if original is None:
+                    body_checks[name] = result["sha256"]
+                elif original + "-" + key in body_checks and result["sha256"] != body_checks[original + "-" + key]:
+                    raise AssertionError(f"{name} changed the complete response")
             if args.retry_starts:
                 key = name.rsplit("-", 1)[1]
                 if name.startswith("open-"):

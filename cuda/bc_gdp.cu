@@ -725,3 +725,126 @@ int32_t bc_gdp_siblings(
 }
 
 } // extern "C"
+
+// Keep the complete projection and hidden row so that an edit can stop
+// anywhere inside a saved question. The marker occupies the next row.
+template<bool Restore>
+__global__ void bc_tail_rows(uint32_t* saved, uint32_t* qkv, uint32_t* db, int stride, int pitch) {
+    constexpr int width = 7040/2, gates = 40/2;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y;
+    if (col >= width + gates) return;
+    uint32_t* live = col < width ? qkv + row * stride + col : db + row * gates + col - width;
+    if constexpr (Restore) *live = saved[row * pitch + col];
+    else saved[row * pitch + col] = *live;
+}
+
+extern "C" int32_t bc_tail_inputs(uint64_t archive, uint64_t qkv, uint64_t db, int32_t n,
+                                   int32_t stride, int32_t pitch, int32_t restore) {
+    if (!archive || !qkv || !db || (archive | qkv | db) % 4 || stride < 7040 ||
+        stride % 2 || pitch < 7080*2 || pitch % 4 || n < 1) return -1;
+    dim3 grid(((7040 + 40) / 2 + 255) / 256, n);
+    auto run = [&](auto kernel) {
+        kernel<<<grid, 256, 0, bc_get_stream()>>>((uint32_t*)archive, (uint32_t*)qkv, (uint32_t*)db,
+                                                 stride/2, pitch/4);
+    };
+    if (restore) run(bc_tail_rows<true>);
+    else run(bc_tail_rows<false>);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// Lossless BF16 storage. A warp keeps 256 sign/mantissa bytes, 128
+// exponent-code bytes and 48 bytes for a base and exceptional exponents.
+// Codes 0 and 15 mean zero exponent and literal exponent respectively.
+// An outlier-heavy block declines this format for the entire record.
+static constexpr unsigned BC_RETRY_BLOCK = 432;
+static constexpr unsigned BC_RETRY_LITERALS = 385;
+static_assert(BC_RETRY_BLOCK % 8 == 0);
+
+extern "C" uint64_t bc_retry_size(uint64_t bytes) {
+    if ((bytes & 1) || bytes > UINT32_MAX) return 0;
+    return ((bytes + 511) / 512) * BC_RETRY_BLOCK;
+}
+
+template<bool Read>
+__global__ void bc_retry_blocks(uint16_t* raw, uint8_t* packed, unsigned* overflow, unsigned count) {
+    unsigned tile = blockIdx.x * (blockDim.x/32) + threadIdx.x/32;
+    unsigned lane = threadIdx.x & 31;
+    if (tile * 256 >= count) return;
+    auto* dest = packed + tile * BC_RETRY_BLOCK;
+    unsigned off = tile * 256 + lane * 8;
+    uint64_t signs = 0;
+    unsigned codes = 0;
+    unsigned base = 0, escapes = 0;
+    unsigned exp[8];
+    if constexpr (!Read) {
+        int sum = 0, valid = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            unsigned x = off+j < count ? raw[off + j] : 0;
+            signs |= uint64_t((x & 127) | ((x >> 8) & 128)) << (8*j);
+            exp[j] = (x >> 7) & 255;
+            sum += exp[j];
+            valid += exp[j] != 0;
+        }
+        sum = __reduce_add_sync(0xffffffff, sum);
+        valid = __reduce_add_sync(0xffffffff, valid);
+        // A block may straddle channels at different scales. Reserve
+        // five codes below the mean and eight above it, with literals
+        // on either side. This choice only affects whether a record fits.
+        base = min(242, max(1, sum / max(1, valid) - 5));
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            unsigned e = exp[j];
+            unsigned id = e == 0 ? 0 : e - base < 14 ? e - base + 1 : 15;
+            codes |= id << (j*4);
+            escapes += id == 15;
+        }
+    } else {
+        signs = reinterpret_cast<const uint64_t*>(dest)[lane];
+        codes = reinterpret_cast<const unsigned*>(dest + 256)[lane];
+        base = dest[384];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) escapes += ((codes >> (4*j)) & 15) == 15;
+    }
+    unsigned upto = escapes;
+    #pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        unsigned u = __shfl_up_sync(0xffffffff, upto, d);
+        if (lane >= d) upto += u;
+    }
+    if (__shfl_sync(0xffffffff, upto, 31) > BC_RETRY_BLOCK - BC_RETRY_LITERALS) {
+        if (!lane) atomicExch(overflow, 0x3f80u);  // 1.0 BF16, then 0.0
+        return;
+    }
+    unsigned at = BC_RETRY_LITERALS + upto - escapes;
+    if constexpr (!Read) {
+        reinterpret_cast<uint64_t*>(dest)[lane] = signs;
+        reinterpret_cast<unsigned*>(dest + 256)[lane] = codes;
+        if (!lane) dest[384] = base;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        unsigned id = (codes >> (4*j)) & 15;
+        if constexpr (Read) {
+            unsigned e = !id ? 0 : id == 15 ? dest[at++] : base + id - 1;
+            unsigned x = (signs >> (j*8)) & 255;
+            if (off+j < count) raw[off + j] = (x & 127) | ((x & 128) << 8) | (e << 7);
+        } else if (id == 15) {
+            dest[at++] = exp[j];
+        }
+    }
+}
+
+extern "C" int32_t bc_retry_code(uint64_t raw, uint64_t packed, uint64_t bytes, uint64_t overflow, int32_t read) {
+    if (!raw || !packed || !overflow || !bc_retry_size(bytes) ||
+        raw % 2 || packed % 8 || overflow % 4) return -1;
+    auto st = bc_get_stream();
+    if (cudaMemsetAsync((void*)overflow, 0, 8, st) != cudaSuccess) return -1;
+    auto run = [&](auto kernel) {
+        kernel<<<(bytes + 4095)/4096, 256, 0, st>>>((uint16_t*)raw, (uint8_t*)packed, (unsigned*)overflow, bytes/2);
+    };
+    if (read) run(bc_retry_blocks<true>);
+    else run(bc_retry_blocks<false>);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}

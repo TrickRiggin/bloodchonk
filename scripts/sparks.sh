@@ -84,6 +84,8 @@ nvcc -O3 -std=c++17 -arch=sm_121a tests/test_unpack.cu -o cuda/build/test_unpack
 ./cuda/build/test_unpack
 nvcc -O3 -std=c++17 -arch=sm_121a tests/test_sparse_down.cu cuda/bc_mem.cu -o cuda/build/test_sparse_down
 ./cuda/build/test_sparse_down
+nvcc -O3 -std=c++17 -arch=sm_121a tests/test_index_bounds.cu -o cuda/build/test_index_bounds
+./cuda/build/test_index_bounds
 EOF
     ;;
   build-blood)

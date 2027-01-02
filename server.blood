@@ -162,8 +162,18 @@ priv fn append_prefill(
         let wide_tail = clen <= 8 && pos % PREFILL_BASE + clen > 8
         if wide_tail { assert BlCuda.prefill_wide(1) == 0 }
         let cuts = internal_cuts(mut cache, chunk, pos, user_end)
-        let .Some(out) = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, false, is_last, cuts, jobs)
-            else { return .None }
+        let record = cache.inputs
+        // A short question can share an archive slot. Save
+        // the original target inputs before the convolution runs.
+        let branch = if cache.user_start > cache.system_end { cache.user_start } else { cache.system_end }
+        let span = n - branch
+        let covered = span <= clen || (record.rows > 0 && pos - branch == record.rows)
+        record.rows = if is_last && branch > 0 && span > 0 && covered && span <= record.limit {
+            span
+        } else { 0i32 }
+        record.marker = false
+        let .Some(out) = forward_chunk(w, st, b_pf, plan, chunk, pos, false, false, false,
+                                           is_last, cuts, jobs, record) else { return .None }
 
         let last_h_ptr = b_pf.final_h + (clen - 1).to_u64() * h_row_bytes
         if use_mtp && w.mtp.loaded {
@@ -194,7 +204,13 @@ priv fn append_prefill(
 
         for t in chunk { cache.tokens.push(t) }
         pos += clen
-        prefix_cache_save(mut cache, st, last_h_ptr, pos, if is_last { out[0] } else { -1 })
+        prefix_cache_save(mut cache, st, last_h_ptr, pos, if is_last { out[0] } else { -1 }, record.rows)
+        let kept = if record.rows < clen { record.rows } else { clen }
+        for j in 0..kept.to_u64() {
+            let src = b_pf.final_h + ((clen - kept).to_u64() + j) * h_row_bytes
+            let dst = record.ptr + ((record.rows - kept).to_u64() + j) * retry_stride()
+            assert BlCuda.copy_d2d(dst, src, h_row_bytes) == 0
+        }
 
         if is_last {
             seed_tok = out[0]
@@ -500,7 +516,7 @@ pub fn lockstep_decode_round(
         let tiled = proposed.len() > 8
         if tiled { assert BlCuda.verify_rows(1) == 0 }
         let .Some(ver) = forward_chunk(w, st, verify, plan, proposed, pos, true, true, siblings,
-                                       true, [], []) else { assert false; return [] }
+                                       true, [], [], empty_retry_inputs()) else { assert false; return [] }
         let tc = BlCuda.timer_ns()
         let accepted: u64 = 0
         while accepted + 1 < path_len && ver[accepted].to_i64() == proposed[accepted + 1] {
@@ -538,9 +554,15 @@ pub fn lockstep_decode_round(
         if use_mtp && w.mtp.loaded {
             let _ = mtp_step_greedy(w, st, b1, [cur_tok.to_i64()], d_h_anchor, pos - 1, false)
         }
-        let out = forward_step_greedy(w, st, b1, plan, [cur_tok.to_i64()], pos, true, false)
+        let record = if marker { cache.inputs } else { empty_retry_inputs() }
+        record.marker = marker
+        let .Some(out) = forward_chunk(w, st, b1, plan, [cur_tok.to_i64()], pos, true, false,
+                                           false, true, [], [], record) else { assert false; return [] }
         assert BlCuda.copy_d2d(d_h_anchor, b1.final_h, h_row_bytes) == 0
-        if marker { save_marker(mut cache, st, d_h_anchor, out[0]) }
+        if marker {
+            save_marker(mut cache, st, d_h_anchor, out[0])
+            cache.inputs.marker = record.ptr != 0
+        }
         if use_mtp && w.mtp.loaded { record_verified(mut cache, offset, out[0]) }
         pos += 1
         cur_tok = out[0]
@@ -643,7 +665,7 @@ priv fn use_reply(
         caches[bank].tokens = caches[work].tokens.clone()
         caches[bank].marker_seed = -1
         caches[bank].retry_draft = []
-        prefix_cache_save(mut caches[bank], states[work], d_h_anchor, n.to_i32(), seed)
+        prefix_cache_save(mut caches[bank], states[work], d_h_anchor, n.to_i32(), seed, 0)
     }
     prefix_cache_clear(mut caches[work])
     reused
@@ -685,6 +707,7 @@ pub fn cmd_serve(
     let b_pf = create_work_bufs(PREFILL_CHUNK, max_ctx, world)
     let pool = create_overflow(overflow_mib * 1048576, b_pf.idx_scores, b_pf.scratch_bytes)
     share_checkpoints(mut pool, caches)
+    enable_short_retries(mut pool, mut caches, w, plan)
     let verify = create_verifier(b_pf, use_mtp)
     let b1 = create_work_bufs(1, max_ctx, world)
     let d_h_anchor = BlCuda.alloc(H.to_u64() * 2)

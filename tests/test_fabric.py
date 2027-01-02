@@ -94,8 +94,10 @@ def run(rank, master, port):
         "init": [i], "fabric_init": [i, i, C.c_char_p, i], "fabric_close": [],
         "alloc": [u], "free": [u], "upload_u8": [u, p, u], "download_u8": [p, u, u],
         "fabric_allreduce_bf16": [u, u, u], "fabric_allreduce2_bf16": [u, u, u, u, u],
+        "fabric_plane_stride": [], "fabric_finish_planes": [i, i, u],
         "fabric_begin_bf16": [u, u, u], "fabric_finish_bf16": [], "stream_handle": [],
         "sync": [], "fabric_barrier": [], "fabric_prefix_bytes": [u, u, u, i, u],
+        "fabric_prefix_batch": [p, p, p, i, u],
         "fabric_gather_indices": [u, u, i, i, i, u],
         "fabric_routed_slot": [u, i, u], "fabric_reduce_pair": [u, u, u, i, u],
         "fabric_decode_slot": [i, u], "fabric_begin_decode": [u, u, i, i, u],
@@ -108,7 +110,7 @@ def run(rank, master, port):
     }.items():
         fn = getattr(lib, "bc_" + name)
         fn.argtypes = args
-        fn.restype = u if name in ("logit_scratch_bytes", "alloc", "stream_handle", "fabric_decode_slot", "fabric_routed_slot", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows") else i
+        fn.restype = u if name in ("logit_scratch_bytes", "alloc", "stream_handle", "fabric_decode_slot", "fabric_routed_slot", "fabric_projection_slot", "fabric_shortcut_slot", "fabric_rows_slot", "fabric_neighbor_rows", "fabric_gather_rows", "fabric_finish_planes") else i
 
     def ok(fn, *args):
         rc = fn(*args)
@@ -156,6 +158,69 @@ def run(rank, master, port):
             errors.append(("gathered quarters", part))
         ok(lib.bc_free, live)
         ok(lib.bc_free, packed)
+    # Both archive quarters (adjacent) and parked histories (disjoint)
+    # can start at odd bytes. Poison gaps, including both outer guards.
+    for count, mtp, gap in ((1, False, 0), (94, True, 7), (129, False, 0),
+                            (1031, True, 0), (8221, False, 0), (16411, True, 3)):
+        sizes = [x * count for _ in range(12) for x in (528, 132)]
+        if mtp:
+            sizes.extend(x * (count - 1) for x in (528, 132))
+        n = len(sizes)
+        live = lib.bc_alloc(sum(sizes) + n + 1)
+        packed = lib.bc_alloc(sum(sizes) // 4 + n * gap + 2)
+        assert live and packed
+
+        def block(a, r):
+            part = sizes[a] // 4
+            # Offset-sensitive patterns for every array and rank.
+            pattern = bytes((r + a * 7 + j * 13) % 251 for j in range(257))
+            return (pattern * (part // len(pattern) + 1))[:part]
+
+        src = (u * n)(*(packed + 1 + sum(sizes[:a]) // 4 + a * gap for a in range(n)))
+        dst = (u * n)(*(live + 1 + sum(sizes[:a]) + a for a in range(n)))
+        lens = (u * n)(*sizes)
+        for a, size in enumerate(sizes):
+            ok(lib.bc_upload_u8, src[a], block(a, rank), size // 4)
+            ok(lib.bc_upload_u8, dst[a] - 1, b"!" * (size + 2), size + 2)
+        lens[-1] -= 1
+        assert lib.bc_fabric_prefix_batch(src, dst, lens, n, st) != 0
+        lens[-1] += 1
+        assert lib.bc_fabric_prefix_batch(src, dst, lens, n - 1, st) != 0
+        ok(lib.bc_fabric_prefix_batch, src, dst, lens, n, st)
+        for a, size in enumerate(sizes):
+            out = C.create_string_buffer(size + 2)
+            ok(lib.bc_download_u8, out, dst[a] - 1, size + 2)
+            expected = b"!" + b"".join(block(a, r) for r in range(4)) + b"!"
+            if out.raw != expected:
+                errors.append(("prefix group", count, a))
+        ok(lib.bc_free, live)
+        ok(lib.bc_free, packed)
+    # Decode may let a later operation read the rank planes directly.
+    # Reject a different shape without consuming the pending exchange.
+    stride = lib.bc_fabric_plane_stride()
+    assert stride >= 32 * 5632
+    plane_rows = (*range(1, 9), 9, 13, 16, 17, 31, 32)
+    for case in range(4 * len(plane_rows)):
+        m = plane_rows[(case // 2) % len(plane_rows)]
+        h = 5632 if case % 2 else 1536
+        n = m * h
+        p = lib.bc_alloc(2*n)
+        if not p:
+            raise MemoryError(n)
+        raw = repeat(pattern(271 + case, rank)[0], n)
+        ok(lib.bc_upload_u8, p, raw, 2*n)
+        ok(lib.bc_fabric_begin_bf16, p, n, st)
+        assert not lib.bc_fabric_finish_planes(0, h, st)
+        assert not lib.bc_fabric_finish_planes(m + 1, h, st)
+        assert not lib.bc_fabric_finish_planes(m, h, st + 8)
+        base = lib.bc_fabric_finish_planes(m, h, st)
+        assert base and not lib.bc_fabric_finish_planes(m, h, st)
+        for r in range(4):
+            out = C.create_string_buffer(2*n)
+            ok(lib.bc_download_u8, out, base + 2*stride*r, 2*n)
+            if out.raw != repeat(pattern(271 + case, r)[0], n):
+                errors.append(("borrowed rank plane", case, r))
+        ok(lib.bc_free, p)
     for case, (na, nb, overlap) in enumerate(cases):
         buffers = []
         for k, n in enumerate((na, nb)):
@@ -316,7 +381,8 @@ def run(rank, master, port):
                 ok(lib.bc_free, ptr)
     # Pipeline the same three full-matrix reductions as a decode block.
     # The next input is ready before the previous output is consumed.
-    for m in range(1, 9):
+    slot_rows = (*range(1, 9), 9, 13, 16, 17, 31, 32)
+    for m in slot_rows:
         stash = []
         prev = 0
         shortcut = lib.bc_fabric_shortcut_slot(m)
@@ -354,7 +420,7 @@ def run(rank, master, port):
             ok(lib.bc_free, dst)
         for ptr in outputs:
             ok(lib.bc_free, ptr)
-    for bad in (0, 9):
+    for bad in (0, 33):
         assert not lib.bc_fabric_decode_slot(bad, st)
     # A projection can write to the next arena while a shortcut is
     # pending. Test both addresses and all residues of m modulo four.
@@ -427,7 +493,7 @@ def run(rank, master, port):
     ok(lib.bc_fabric_close)
     if errors:
         raise AssertionError(f"rank {rank} collectives differ in {errors}")
-    print(f"PASS rank {rank}, {sum(top_widths)} top-two rows, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections, {len(direct)} paired projections, 24 pipelined decode reductions")
+    print(f"PASS rank {rank}, {sum(top_widths)} top-two rows, {len(cases)} exact reductions, {len(chunks)} compact histories, {len(widths)} index, {len(widths)+5+len(row_cases)//2} shortcut and {sum(1 + pair for _, pair in row_cases)} residual row reductions, {len(direct)} direct projections, {len(direct)} paired projections, {3*len(slot_rows)} pipelined reductions, {4*len(plane_rows)} borrowed rank planes")
 
 
 if __name__ == "__main__":

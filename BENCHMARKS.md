@@ -1,4 +1,6 @@
-# Four-Spark performance, December 31, 2026 and January 1, 2027
+# Earlier four-Spark measurements, December 31, 2026 and January 1, 2027
+
+**Historical results.** This page records the releases through [the 68.73 tokens/s build](https://github.com/TrickRiggin/bloodchonk/tree/d162c77). See [the next four-Spark comparison](docs/four-sparks.md) for the row-based prefill, expert kernels and short-question cache. Each comparison includes its own control runs.
 
 [Complete answers](#twenty-four-complete-answers) · [Decode and prefill](#repeating-the-comparison) · [400 chats](docs/cache.md#four-hundred-conversations) · [Verification](#what-was-checked) · [Reproduce](#reproduce)
 

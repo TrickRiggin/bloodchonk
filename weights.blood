@@ -79,6 +79,7 @@ pub struct BlockWeights {
     pub exp_w1_sf: u64
     pub exp_w2_u8: u64
     pub exp_w2_sf: u64
+    pub exp_rows: u64
 }
 
 @derive(Copy)
@@ -295,7 +296,19 @@ priv fn load_linear_tensor(
     rows: i32, cols: i32, dense_fp8: bool,
     mut allocs: Vec<u64>, mut total_bytes: u64,
     mut out_scale: u64
-) -> u64 needs { BlCuda } fails { LoadError } {
+) -> u64 needs { BlCuda, BlFabric } fails { LoadError } {
+    load_linear_parts(mm, map, name, rows, cols, dense_fp8, 1, 0, mut allocs, mut total_bytes, mut out_scale)?
+}
+
+// For prefill by row, keep all four matrices of a projection in rank
+// order. The usual pointers still address the original local pieces for
+// decode. The packs and each shard's independent FP8 scales stay intact.
+priv fn load_linear_parts(
+    mm: u64, map: Map<str, TensorEntry>, name: str,
+    rows: i32, cols: i32, dense_fp8: bool, parts: i32, rank: i32,
+    mut allocs: Vec<u64>, mut total_bytes: u64,
+    mut out_scale: u64
+) -> u64 needs { BlCuda, BlFabric } fails { LoadError } {
     let e = map.get(name) catch {
         _ => fail LoadError { msg: "missing linear tensor: $name" }
     }
@@ -312,9 +325,12 @@ priv fn load_linear_tensor(
     }
     let fp8_bytes = rows.to_u64() * cols.to_u64()
     let sc_bytes  = rows.to_u64() * 4
-    let p_fp8 = BlCuda.alloc(fp8_bytes)
-    let p_sc  = BlCuda.alloc(sc_bytes)
-    if p_fp8 == 0 || p_sc == 0 {
+    let q = parts.to_u64()
+    let weights = BlCuda.alloc(fp8_bytes * q)
+    let scales = BlCuda.alloc(sc_bytes * q)
+    let p_fp8 = weights + rank.to_u64() * fp8_bytes
+    let p_sc = scales + rank.to_u64() * sc_bytes
+    if weights == 0 || scales == 0 {
         let _ = BlCuda.free(tmp)
         fail LoadError { msg: "OOM FP8 for $name" }
     }
@@ -324,16 +340,23 @@ priv fn load_linear_tensor(
     }
     if BlCuda.sync() != 0 { fail LoadError { msg: "GPU failure while loading weights" } }
     let _ = BlCuda.free(tmp)
-    allocs.push(p_fp8)
-    allocs.push(p_sc)
-    total_bytes += fp8_bytes + sc_bytes
+    if parts == 4 {
+        let stream = BlCuda.stream_handle()
+        if BlFabric.prefix_bytes(p_fp8, weights, fp8_bytes * q, 1, stream) != 0 ||
+           BlFabric.prefix_bytes(p_sc, scales, sc_bytes * q, 1, stream) != 0 {
+            fail LoadError { msg: "cannot gather row projections for $name" }
+        }
+    }
+    allocs.push(weights)
+    allocs.push(scales)
+    total_bytes += (fp8_bytes + sc_bytes) * q
     out_scale = p_sc
     p_fp8
 }
 
 pub fn load_rank_weights(
     pack_dir: str, rank: i32, tp_size: i32, dense_fp8: bool, load_mtp: bool
-) -> ModelWeights needs { BlCuda, std.sys.Stdio } fails { LoadError, std.sys.IoError } {
+) -> ModelWeights needs { BlCuda, BlFabric, std.sys.Stdio } fails { LoadError, std.sys.IoError } {
     let json_path = "$pack_dir/rank$rank.json"
     let bin_path  = "$pack_dir/rank$rank.bcw"
 
@@ -397,6 +420,12 @@ pub fn load_rank_weights(
 
     let plan = build_block_plan()
     let blocks: Vec<BlockWeights> = []
+    // Each rank retains its own address inside each stack of four
+    // matrices. Decode, draft and the short-prompt path use that
+    // exact partition, including its original FP8 scales.
+    let replicate = dense_fp8 && tp_size == 4
+    let copies = if replicate { 4i32 } else { 1i32 }
+    let peer = if replicate { rank } else { 0i32 }
     for spec in plan {
         let b = spec.block_idx
         let p = "b$b"
@@ -413,7 +442,7 @@ pub fn load_rank_weights(
             sc_read_logit: 0, sc_norm: 0, gate_w: 0, router_bias: 0,
             down_proj: 0, down_proj_sc: 0, latent_norm: 0, up_proj: 0, up_proj_sc: 0,
             sh_w1: 0, sh_w1_sc: 0, sh_w2: 0, sh_w2_sc: 0,
-            exp_w1_u8: 0, exp_w1_sf: 0, exp_w2_u8: 0, exp_w2_sf: 0,
+            exp_w1_u8: 0, exp_w1_sf: 0, exp_w2_u8: 0, exp_w2_sf: 0, exp_rows: 0,
         }
         bw.attn_read_logit  = load_raw_tensor(mm, map, "$p.attn_read_logit", mut allocs, mut total_bytes)?
         bw.attn_write_logit = load_raw_tensor(mm, map, "$p.attn_write_logit", mut allocs, mut total_bytes)?
@@ -432,15 +461,17 @@ pub fn load_rank_weights(
             bw.gdp_dt_bias      = load_raw_tensor(mm, map, "$p.gdp_dt_bias", mut allocs, mut total_bytes)?
             bw.gdp_o_norm       = load_raw_tensor(mm, map, "$p.gdp_o_norm", mut allocs, mut total_bytes)?
             let sc2: u64 = 0
-            bw.gdp_wo = load_linear_tensor(mm, map, "$p.gdp_wo", H, out_l, dense_fp8, mut allocs, mut total_bytes, mut sc2)?
+            let gparts = if spec.ffn_kind == FFN_MOE { 1i32 } else { copies }
+            let gpeer = if gparts == 4 { rank } else { 0i32 }
+            bw.gdp_wo = load_linear_parts(mm, map, "$p.gdp_wo", H, out_l, dense_fp8, gparts, gpeer, mut allocs, mut total_bytes, mut sc2)?
             bw.gdp_wo_sc = sc2
         } else {
             let q_l = dsa_h_l * DSA_HEAD_DIM
             let sc1: u64 = 0
-            bw.dsa_qkv = load_linear_tensor(mm, map, "$p.dsa_qkv", q_l + 512, H, dense_fp8, mut allocs, mut total_bytes, mut sc1)?
+            bw.dsa_qkv = load_linear_parts(mm, map, "$p.dsa_qkv", q_l + 512, H, dense_fp8, copies, peer, mut allocs, mut total_bytes, mut sc1)?
             bw.dsa_qkv_sc = sc1
             let sc2: u64 = 0
-            bw.dsa_wo = load_linear_tensor(mm, map, "$p.dsa_wo", H, q_l, dense_fp8, mut allocs, mut total_bytes, mut sc2)?
+            bw.dsa_wo = load_linear_parts(mm, map, "$p.dsa_wo", H, q_l, dense_fp8, copies, peer, mut allocs, mut total_bytes, mut sc2)?
             bw.dsa_wo_sc = sc2
             bw.idx_q_norm_w = load_raw_tensor(mm, map, "$p.idx_q_norm_w", mut allocs, mut total_bytes)?
             bw.idx_q_norm_b = load_raw_tensor(mm, map, "$p.idx_q_norm_b", mut allocs, mut total_bytes)?
@@ -458,10 +489,10 @@ pub fn load_rank_weights(
             bw.ffn_ret_logit   = load_raw_tensor(mm, map, "$p.ffn_ret_logit", mut allocs, mut total_bytes)?
             bw.ffn_norm        = load_raw_tensor(mm, map, "$p.ffn_norm", mut allocs, mut total_bytes)?
             let sc1: u64 = 0
-            bw.dense_w1 = load_linear_tensor(mm, map, "$p.dense_w1", dense_i_l, H, dense_fp8, mut allocs, mut total_bytes, mut sc1)?
+            bw.dense_w1 = load_linear_parts(mm, map, "$p.dense_w1", dense_i_l, H, dense_fp8, copies, peer, mut allocs, mut total_bytes, mut sc1)?
             bw.dense_w1_sc = sc1
             let sc2: u64 = 0
-            bw.dense_w2 = load_linear_tensor(mm, map, "$p.dense_w2", H, dense_i_l, dense_fp8, mut allocs, mut total_bytes, mut sc2)?
+            bw.dense_w2 = load_linear_parts(mm, map, "$p.dense_w2", H, dense_i_l, dense_fp8, copies, peer, mut allocs, mut total_bytes, mut sc2)?
             bw.dense_w2_sc = sc2
         } else if spec.ffn_kind == FFN_MOE {
             bw.ffn_read_logit  = load_raw_tensor(mm, map, "$p.ffn_read_logit", mut allocs, mut total_bytes)?
@@ -480,20 +511,45 @@ pub fn load_rank_weights(
             bw.up_proj = load_linear_tensor(mm, map, "$p.up_proj", H, MOE_LATENT, dense_fp8, mut allocs, mut total_bytes, mut sc_u)?
             bw.up_proj_sc = sc_u
             let sc_s1: u64 = 0
-            bw.sh_w1 = load_linear_tensor(mm, map, "$p.sh_w1", moe_i_l, H, dense_fp8, mut allocs, mut total_bytes, mut sc_s1)?
+            bw.sh_w1 = load_linear_parts(mm, map, "$p.sh_w1", moe_i_l, H, dense_fp8, copies, peer, mut allocs, mut total_bytes, mut sc_s1)?
             bw.sh_w1_sc = sc_s1
             let sc_s2: u64 = 0
-            bw.sh_w2 = load_linear_tensor(mm, map, "$p.sh_w2", H, moe_i_l, dense_fp8, mut allocs, mut total_bytes, mut sc_s2)?
+            bw.sh_w2 = load_linear_parts(mm, map, "$p.sh_w2", H, moe_i_l, dense_fp8, copies, peer, mut allocs, mut total_bytes, mut sc_s2)?
             bw.sh_w2_sc = sc_s2
             bw.exp_w1_u8 = load_raw_tensor(mm, map, "$p.exp_w1_u8", mut allocs, mut total_bytes)?
+            let up_scales = total_bytes
             bw.exp_w1_sf = load_raw_tensor(mm, map, "$p.exp_w1_sf", mut allocs, mut total_bytes)?
             let down_start = total_bytes
             bw.exp_w2_u8 = load_raw_tensor(mm, map, "$p.exp_w2_u8", mut allocs, mut total_bytes)?
             let scale_start = total_bytes
             bw.exp_w2_sf = load_raw_tensor(mm, map, "$p.exp_w2_sf", mut allocs, mut total_bytes)?
             if tp_size == 4 {
+                let scale_bytes = total_bytes - scale_start
+                // Build the live expert row map while the original W2 columns
+                // are still contiguous within each output row.
+                if dense_fp8 {
+                    let rows = MOE_EXPERTS * moe_i_l
+                    let size = rows.to_u64() * 2 + 4
+                    let order = BlCuda.alloc(size)
+                    if order == 0 { fail LoadError { msg: "OOM for expert row map" } }
+                    let count = BlCuda.expert_rows(bw.exp_w2_u8, bw.exp_w1_sf, bw.exp_w2_sf, order,
+                        scale_start - down_start, down_start - up_scales, scale_bytes, size)
+                    if count < 0 || count > rows {
+                        if BlCuda.free(order) != 0 { fail LoadError { msg: "expert scan and cleanup failed" } }
+                        fail LoadError { msg: "invalid expert tensor or row scan failed" }
+                    }
+                    // The map pays off only in layers with enough
+                    // disconnected channels. See docs/four-sparks.md.
+                    if count * 100 >= rows * 8 {
+                        bw.exp_rows = order
+                        allocs.push(order)
+                        total_bytes += size
+                    } else {
+                        if BlCuda.free(order) != 0 { fail LoadError { msg: "cannot release expert row map" } }
+                    }
+                }
                 if BlCuda.prepare_expert_down(bw.exp_w2_u8, bw.exp_w2_sf,
-                                               scale_start - down_start, total_bytes - scale_start) != 0 {
+                                               scale_start - down_start, scale_bytes) != 0 {
                     fail LoadError { msg: "invalid expert down projection or device reorder failure" }
                 }
             }

@@ -107,7 +107,8 @@ static long long trial(int m, int n, int kind) {
     W.upload(w);
     check(cudaMemset(storage.ptr, 0xab, m * n * sizeof(float)));
     bc_indexer_score_kernel<<<dim3((n + 63) / 64, m), 128>>>(Q.ptr, W.ptr, K.ptr, values.ptr, m, pos, n);
-    bc_indexer_select_topk_kernel<<<m, 256>>>(values.ptr, idx.ptr, valid.ptr, m, pos, n, k);
+    // The bounded search covers a contiguous causal sequence.
+    bc_indexer_select_topk_kernel<false><<<m, 256>>>(values.ptr, idx.ptr, valid.ptr, m, pos, n, k);
     check(cudaGetLastError());
     bc_bounds::screen(layout, arena.ptr, Q.ptr, W.ptr, K.ptr, storage.ptr, m, pos, n, nullptr);
     check(cudaGetLastError());

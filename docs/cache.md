@@ -2,7 +2,13 @@
 
 A cache hit means the server finds an exact token prefix and a usable model checkpoint. The reply still runs through the target model. To see how much of a prompt was reused, check `usage.prompt_tokens_details.cached_tokens` on a nonstreaming response, or `hit` on the server log line.
 
-See the [400-chat measurements](#four-hundred-conversations) for the latest rotation at the README settings. The smaller experiments below isolate changes to individual cache policies.
+The [current 400-chat measurements](four-sparks.md#returning-to-400-conversations) use the settings in the README. The earlier experiments below, including the [prior rotation](#four-hundred-conversations), describe individual policies through [the previous release](https://github.com/TrickRiggin/bloodchonk/tree/d162c77).
+
+### Returning to short questions
+
+When a saved question and the opening marker fit into half of a recurrent checkpoint, the server can preserve the inputs that produced those states. To restore an edited question, it can advance the saved boundary through only the matching part. The same representation can restore a full retry without reading the prompt again. Two such records fit in a spare checkpoint slot. Reassigning that slot invalidates both records.
+
+On this model, a record can hold up to 14 question tokens plus the marker. The limit is on this representation, with longer questions or data that packs poorly using the full checkpoints and earlier boundaries below. See [how the lossless record works](four-sparks.md#saving-short-questions-between-visits).
 
 ## Where a prompt lives
 
@@ -328,6 +334,8 @@ python3 tests/serve_bench.py --rotate-orders 16 --edit-orders --only edit-{1..16
 For a paired check, redirect the first client’s standard output to a JSONL file outside the repository. Run the same client against the second build with `--reference` and the file path. The history and shuffled-document tests compare complete nonstreaming choices and token counts. Both dispatch tests check streamed text, reasoning and the expected answers. To record a shuffled-document baseline on an older allocator, add `--baseline` only to the reference run of `tests/test_rotation.py`. This allows partial hit rates while keeping the input and output checks.
 
 ## Four hundred conversations
+
+This section records the earlier experiment before compact question records. The [new run](four-sparks.md#returning-to-400-conversations) uses the same four stages.
 
 We opened 400 different dispatch sheets, asked a second question about each one, then replaced that question and asked about a different order. The last pass repeated the edited prompts exactly. That makes **1,600 requests**, sent one at a time. Each opening prompt held 156 orders and 6,827–7,011 tokens. Each response had to contain only the expected six-letter pickup code in the answer field.
 

@@ -701,8 +701,8 @@ pub fn check_marker_return(world: i32, prime: bool) needs { BlCuda, BlFabric } f
     assert source == 0
     let full = request_state(mut banks, states, source, 256, mut pool)
     banks[source].tokens = original.clone()
-    prefix_cache_save(mut banks[source], full, pattern, 100, 1)
-    prefix_cache_save(mut banks[source], full, pattern, 255, 2)
+    prefix_cache_save(mut banks[source], full, pattern, 100, 1, 0)
+    prefix_cache_save(mut banks[source], full, pattern, 255, 2, 0)
     for j in 0..N_DSA.to_u64() {
         assert BlCuda.copy_d2d(full.dsa_kv[j] + 255 * kv, pattern, kv) == 0
         assert BlCuda.copy_d2d(full.idx_k[j] + 255 * ix, pattern, ix) == 0
@@ -1243,7 +1243,7 @@ priv fn check_siblings(
                 assert BlCuda.copy_d2d(st.idx_k[i], gold.idx_k[i], mark * IDX_ROW_BYTES.to_u64()) == 0
             }
             let .Some(ids) = forward_chunk(w, st, verify, plan, input, pos, true, true,
-                                           true, true, [], []) else { assert false; return }
+                                           true, true, [], [], empty_retry_inputs()) else { assert false; return }
             assert BlCuda.copy_d2d(final.conv, st.gdp_conv[0], cb) == 0
             assert BlCuda.copy_d2d(final.ssm, st.gdp_ssm[0], sb) == 0
             for second in [false, true] {
@@ -1275,6 +1275,192 @@ priv fn check_siblings(
     if w.rank == 0 { std.sys.Stdio.write_out("SIBLING_TEST_PASS cases=$cases\n")? }
 }
 
+// Fourteen different questions share seven spare checkpoints. Their
+// archive has dropped every terminal snapshot. Reuse both halves in
+// rotation. Then let an unrelated write invalidate the entire slot.
+priv fn check_short_retries(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    if w.tp_size != 4 { return }
+    let banks: Vec<PrefixCache> = []
+    let states: Vec<KvState> = []
+    allocate_histories(mut banks, mut states, 1, 9, 129, 516, w.tp_size, prime)
+    let budget = 14 * reserved_size(packed_size(banks[0], states[0], 47))
+    let pool = create_overflow(budget, b_pf.idx_scores, b_pf.scratch_bytes)
+    share_checkpoints(mut pool, banks)
+    enable_short_retries(mut pool, mut banks, w, plan)
+    assert banks[0].inputs.limit == 14
+    let before: Vec<i32> = []
+    let cases = 0u64
+    // A second rotation with no question boundary starts directly
+    // from the terminal. No intermediate states need reconstruction.
+    // Exercise every interior cut. Edit, retry, truncate, retry,
+    // extend back to the full length, then retry again.
+    for step in 0..184u64 {
+        let id = if step >= 182 { 0u64 } else { step % 15 }
+        let changed = 34 + (id % 13).to_i32()
+        let n = if step < 76 { 34 + (id % 14).to_i32() }
+                else if step >= 121 && step < 151 { changed } else { 47i32 }
+        let pr = stream[0..n.to_u64()].to_vec()
+        pr[1] = 17090 + id.to_i64()
+        pr[33] = INST_START
+        let want = if step < 15 { 0i32 } else { n }
+        if step == 15 {
+            assert pool.entries.len() == 14
+            let .Some(a) = pool.entries[0].retry else { assert false; return }
+            let .Some(b) = pool.entries[1].retry else { assert false; return }
+            assert a.slot == b.slot && a.half == 1 && b.half == 2
+            assert retry_live(a, banks[0]) && retry_live(b, banks[0])
+            claim_slot(mut banks[0], a.slot, -1)
+            assert BlCuda.zero(checkpoint_at(banks[0], a.slot, 0).conv, checkpoint_bytes(banks[0])) == 0
+            assert !retry_live(a, banks[0]) && !retry_live(b, banks[0])
+        }
+        if step == 15 || step == 16 { want = 33 }
+        if step == 45 {
+            pr[33] = 1200
+            want = 33
+        }
+        if step >= 46 && step < 76 {
+            pr[1] += 100
+            pr[33] = 1200
+            want = if step < 61 { 0i32 } else { n }
+        }
+        if step >= 76 {
+            pr[1] += 200
+            want = if step < 91 { 0i32 } else if step < 106 || (step >= 151 && step < 166) {
+                changed
+            } else { n }
+            if step >= 91 && changed < n { pr[changed.to_u64()] += 71 }
+        }
+        // At 181 another chat displaces the one with an unencodable
+        // window. All seven pairs were occupied. The freed half cannot
+        // store a full terminal. Recover from the boundary on the next
+        // visit, then verify that its fresh marker works again.
+        if step == 182 { want = 33 }
+        let slot = select_prefix(mut banks, states, pr, step + 1, mut pool, mut before)
+        assert slot == 0
+        let live = request_state(mut banks, states, slot, n + 1, mut pool)
+        let hit = 0i32
+        let seed = lockstep_prefill(w, live, mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        let fresh = 0i32
+        let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut fresh)
+        if seed != expected || hit != want || fresh != 0 {
+            fail LoadError { msg: "short retry $step got $hit expected $want seed $seed vs $expected" }
+        }
+        check_live_state(live, gold, no_cache, d_h, anchor, n, prime)?
+        let stats = new_stats()
+        let other = new_stats()
+        let pos = n
+        let ref_pos = n
+        let tok = THINK_START
+        let ref_tok = THINK_START
+        let ids = lockstep_decode_round(w, live, b1, b1, plan, prime, 1, d_h,
+            mut banks[slot], mut stats, mut pos, mut tok)
+        let ref = lockstep_decode_round(w, gold, b1, b1, plan, prime, 1, anchor,
+            mut no_cache, mut other, mut ref_pos, mut ref_tok)
+        assert ids[0] == ref[0] && tok == ref_tok && pos == n + 1 && ref_pos == pos
+        let same_prompt = want == n && !(step >= 121 && step < 136)
+        assert stats.marker_hit == same_prompt && !other.marker_hit
+        check_live_state(live, gold, no_cache, d_h, anchor, n + 1, prime)?
+        if step == 180 {
+            // Force only the last rank over the literal budget.
+            // The collective must decline the representation everywhere.
+            assert banks[slot].inputs.rows == 14
+            assert encode_retry(pool, banks[slot], states[slot], n.to_u64(), 33, 0) != 0
+            if w.rank == 3 {
+                let spread = Vec.filled(128, 2013266048i32)
+                assert BlCuda.upload_i32(banks[slot].inputs.ptr, spread, 128) == 0
+            }
+            assert encode_retry(pool, banks[slot], states[slot], n.to_u64(), 33, 0) == 0
+        }
+        park_state(banks[slot], states[slot], live)
+        cases += 1
+    }
+    free_overflow(pool)
+    for bank in banks { free_prefix_cache(bank) }
+    for st in states { free_kv_state(st) }
+    if w.rank == 0 { std.sys.Stdio.write_out("SHORT_RETRY_TEST_PASS cases=$cases\n")? }
+}
+
+priv fn check_hot_questions(
+    w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, base: WorkBufs, plan: Vec<BlockSpec>,
+    d_h: u64, anchor: u64, prime: bool, stream: Vec<i64>, gold: KvState, mut no_cache: PrefixCache
+) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
+    if w.tp_size != 4 { return }
+    let banks: Vec<PrefixCache> = []
+    let states: Vec<KvState> = []
+    allocate_histories(mut banks, mut states, 3, 9, 129, 516, w.tp_size, prime)
+    let budget = 14 * reserved_size(packed_size(banks[0], states[0], 47))
+    let pool = create_overflow(budget, b_pf.idx_scores, b_pf.scratch_bytes)
+    share_checkpoints(mut pool, banks)
+    enable_short_retries(mut pool, mut banks, w, plan)
+    assert banks[0].inputs.limit == 14
+    let before: Vec<i32> = []
+    let cases = 0u64
+    // Each position in the live question is first a truncation,
+    // then a sibling edit. Retry, undo and check the parent again.
+    // Half the probes also cross the resident KV capacity.
+    // Also edit an edit. For a short header, fork at a real cut,
+    // then in between, and finally request the header by itself. The
+    // final request needs narrow projections and must miss every fork.
+    // The first six header tests cut on a checkpoint, the last six
+    // reconstruct a row. Both paths must keep the precision tag.
+    for step in 0..418u64 {
+        let group = step / 11
+        let op = step % 11
+        let early = group >= 26
+        if !early && (op == 10 || (op >= 7 && group % 3 != 0)) { continue }
+        let full = if early { 18 + ((group - 26) % 6).to_i32() } else if group < 13 { 47i32 } else { 175i32 }
+        let changed = if !early { full - 13 + (group % 13).to_i32() }
+                      else if group < 32 { full - 8 } else { full - 7 }
+        let later = if changed + 1 < full { changed + 1 } else { changed }
+        let n = if op == 1 || op == 2 { changed } else if op == 10 { full - 14 } else { full }
+        let pr = stream[0..n.to_u64()].to_vec()
+        pr[1] = 19090 + group.to_i64()
+        if op != 10 { pr[(full - 14).to_u64()] = INST_START }
+        if early {
+            pr[(full - 15).to_u64()] = SYS_END
+            if n == full { pr[(n - 1).to_u64()] = INST_END }
+        }
+        if op == 4 || op == 5 || (op >= 7 && op <= 9) { pr[changed.to_u64()] += 91 }
+        if op == 7 || op == 8 { pr[later.to_u64()] += 101 }
+        let want = if op == 0 || op == 10 { 0i32 } else if op == 4 { changed }
+                   else if op == 7 { later } else { n }
+        let slot = select_prefix(mut banks, states, pr, step + 1, mut pool, mut before)
+        assert !pool.restored
+        let live = request_state(mut banks, states, slot, n + 1, mut pool)
+        let hit = 0i32
+        let seed = lockstep_prefill(w, live, mut banks[slot], b1, b_pf, plan, pr, prime, d_h, mut hit)
+        let fresh = 0i32
+        let expected = lockstep_prefill(w, gold, mut no_cache, b1, base, plan, pr, prime, anchor, mut fresh)
+        if seed != expected || hit != want || fresh != 0 {
+            fail LoadError { msg: "hot branch $step got $hit expected $want seed $seed vs $expected" }
+        }
+        check_live_state(live, gold, no_cache, d_h, anchor, n, prime)?
+        let stats = new_stats()
+        let other = new_stats()
+        let pos = n
+        let ref_pos = n
+        let tok = THINK_START
+        let ref_tok = THINK_START
+        let ids = lockstep_decode_round(w, live, b1, b1, plan, prime, 1, d_h,
+            mut banks[slot], mut stats, mut pos, mut tok)
+        let ref = lockstep_decode_round(w, gold, b1, b1, plan, prime, 1, anchor,
+            mut no_cache, mut other, mut ref_pos, mut ref_tok)
+        assert ids[0] == ref[0] && tok == ref_tok && pos == n + 1 && ref_pos == pos
+        let same_prompt = op == 2 || op == 3 || op == 5 || op == 6 || op == 8 || op == 9
+        assert stats.marker_hit == same_prompt && !other.marker_hit
+        check_live_state(live, gold, no_cache, d_h, anchor, n + 1, prime)?
+        park_state(banks[slot], states[slot], live)
+        cases += 1
+    }
+    free_overflow(pool)
+    for bank in banks { free_prefix_cache(bank) }
+    for st in states { free_kv_state(st) }
+    if w.rank == 0 { std.sys.Stdio.write_out("HOT_QUESTION_TEST_PASS cases=$cases\n")? }
+}
+
 pub fn state_cases(
     w: ModelWeights, b1: WorkBufs, b_pf: WorkBufs, plan: Vec<BlockSpec>, d_h: u64, prime: bool
 ) needs { std.sys.Stdio, BlCuda, BlFabric } fails { std.sys.IoError, LoadError } {
@@ -1293,6 +1479,8 @@ pub fn state_cases(
     let stream: Vec<i64> = [BOS_TOKEN]
     let size = if b_pf.max_ctx > 2 * PREFILL_CHUNK { b_pf.max_ctx } else { 2 * PREFILL_CHUNK + 1 }
     for i in 1..size.to_u64() { stream.push((2000 + ((i * 293 + 137) % 41257)).to_i64()) }
+    check_short_retries(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
+    check_hot_questions(w, b1, b_pf, base, plan, d_h, anchor, prime, stream, gold, mut no_cache)?
     stream[2176] = SYS_END
     stream[2255] = INST_START
     // A short system message precedes two different questions. Compare

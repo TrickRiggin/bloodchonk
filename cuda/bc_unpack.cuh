@@ -26,12 +26,14 @@ __device__ __forceinline__ uint2 bc_mxfp4_quad(uint32_t packed, __nv_bfloat162 s
     return make_uint2(*reinterpret_cast<const uint32_t*>(&f), *reinterpret_cast<const uint32_t*>(&g));
 }
 
+template<int Words = 4>
 __device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_bfloat16* dst, int base) {
+    static_assert(Words == 1 || Words == 2 || Words == 4);
     uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
     if (e_sf >= 2u && e_sf <= 250u) {
         const __nv_bfloat162 scale = __float2bfloat162_rn(bc_ue8m0_to_f32(e_sf));
         #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < Words; ++w) {
             uint2 a = bc_mxfp4_quad(words[w], scale);
             uint2 b = bc_mxfp4_quad(words[w] >> 16, scale);
             *reinterpret_cast<uint4*>(&dst[base ^ (w * 8)]) = make_uint4(a.x, a.y, b.x, b.y);
@@ -39,7 +41,7 @@ __device__ __forceinline__ void bc_unpack_mx_block(uint4 wv, uint8_t e_sf, __nv_
     } else {
         float sc = bc_ue8m0_to_f32(e_sf);
         #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < Words; ++w) {
             uint32_t p = words[w];
             __nv_bfloat162 out[4];
             out[0] = __float22bfloat162_rn(make_float2(bc_e2m1_to_f32(p) * sc,       bc_e2m1_to_f32(p >> 4) * sc));

@@ -318,6 +318,7 @@ pub fn free_work_bufs(b: WorkBufs) needs { BlCuda } {
 // ============================================================================
 
 pub struct PrefixCache {
+    pub inputs: RetryInputs
     pub tp_size: i32
     pub max_ckpts: i32
     pub conv_bytes_layer: u64
@@ -363,6 +364,7 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
     let bytes = (conv_b + ssm_b) * N_GDP.to_u64() + H.to_u64() * 2
     let storage = if max_ckpts > 0 { alloc_device(slots * bytes) } else { 0u64 }
     PrefixCache {
+        inputs: empty_retry_inputs(),
         tp_size: tp_size,
         max_ckpts: max_ckpts,
         conv_bytes_layer: conv_b,
@@ -384,6 +386,7 @@ pub fn create_prefix_cache(tp_size: i32, max_ckpts: i32) -> PrefixCache needs { 
 }
 
 pub fn free_prefix_cache(c: PrefixCache) needs { BlCuda } {
+    if c.inputs.ptr != 0 { assert BlCuda.free(c.inputs.ptr) == 0 }
     if c.checkpoints != 0 { assert BlCuda.free(c.checkpoints) == 0 }
 }
 
@@ -399,6 +402,8 @@ pub fn prefix_cache_clear(mut c: PrefixCache) {
     c.system_end = 0
     c.user_start = 0
     c.marker_seed = -1
+    c.inputs.rows = 0
+    c.inputs.marker = false
 }
 
 // A checkpoint inside a chunk captures just the recurrent state. Its
@@ -556,7 +561,20 @@ pub fn internal_cuts(mut c: PrefixCache, chunk: Vec<i64>, pos0: i32, user_end: i
 }
 
 // Chunk boundaries and prompt tails can copy the contiguous state in bulk.
-pub fn prefix_cache_save(mut c: PrefixCache, st: KvState, d_last_h: u64, pos: i32, seed: i32) needs { BlCuda } {
+pub fn prefix_cache_save(mut c: PrefixCache, st: KvState, d_last_h: u64, pos: i32, seed: i32, rows: i32)
+    needs { BlCuda } {
+    // An edit can promote the question boundary and a temporary cut
+    // inside it. Once that same input window reaches the new end, the
+    // intermediate cut is reproducible. Keeping it would overwrite up
+    // to two unrelated retries. Keep both real boundaries instead.
+    let count = c.ckpt_pos.len()
+    if rows > c.inputs.rows && c.inputs.rows > 0 && count >= 2 &&
+       c.ckpt_pos[count - 2] == pos - rows && c.ckpt_pos[count - 1] == pos - rows + c.inputs.rows {
+        c.ckpt_pos.truncate(count - 1)
+        c.ckpt_slot.truncate(count - 1)
+    }
+    c.inputs.rows = rows
+    c.inputs.marker = false
     if pos > 0 && c.tokens.len() == pos.to_u64() && c.tokens[c.tokens.len()-1] == SYS_END {
         c.system_end = pos
     }
@@ -579,10 +597,23 @@ pub fn prefix_cache_save(mut c: PrefixCache, st: KvState, d_last_h: u64, pos: i3
 // chunk. Reuse such a checkpoint for an identical retry only. Generated rows
 // are also decoded with different math and never masquerade as cold prefill.
 pub fn prefix_match(c: PrefixCache, prompt: Vec<i64>) -> i32 {
-    match_history(c, prompt, false).pos
+    match_history(c, prompt, false, false).pos
 }
 
-priv fn match_history(c: PrefixCache, prompt: Vec<i64>, samples: bool) -> PrefixHit {
+// The short input window belongs to the last saved question. It can
+// advance a fork only if its original starting checkpoint is still live.
+priv fn question_base(c: PrefixCache, pos: i32) -> Option<u64> {
+    if c.inputs.rows <= 1 || c.ckpt_pos.is_empty() { return .None }
+    let end = c.tokens.len().to_i32()
+    let base = end - c.inputs.rows
+    if pos <= base || pos >= end || c.ckpt_pos[c.ckpt_pos.len() - 1] != end { return .None }
+    for i in 0..c.ckpt_pos.len() {
+        if c.ckpt_pos[i] == base { return .Some(c.ckpt_slot[i].to_u64()) }
+    }
+    .None
+}
+
+priv fn match_history(c: PrefixCache, prompt: Vec<i64>, samples: bool, fork: bool) -> PrefixHit {
     let n = prompt.len().to_i32()
     let cn = c.tokens.len().to_i32()
     let limit = if n < cn { n } else { cn }
@@ -612,6 +643,12 @@ priv fn match_history(c: PrefixCache, prompt: Vec<i64>, samples: bool) -> Prefix
                 sample = point.conv
                 best = point.pos
             }
+        }
+    }
+    if fork && lcp > best && usable_checkpoint(lcp, n) && usable_checkpoint(lcp, cn) {
+        if question_base(c, lcp) is .Some(_) {
+            best = lcp
+            sample = 0
         }
     }
     PrefixHit { pos: best, sample: sample }
@@ -786,16 +823,41 @@ pub fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     let bytes = checkpoint_bytes(banks[src])
     assert checkpoint_bytes(banks[dst]) == bytes
     let seed = -1i32
-    let ptr = sample
-    if ptr == 0 {
+    let carry = 0i32
+    let base_seed = -1i32
+    if sample != 0 {
+        assert sample != banks[dst].checkpoints
+        assert BlCuda.copy_d2d(banks[dst].checkpoints, sample, bytes) == 0
+    } else {
         let j: u64 = 0
         while banks[src].ckpt_pos[j] < hit { j += 1 }
-        let slot = banks[src].ckpt_slot[j].to_u64()
-        seed = banks[src].seed_by_slot[slot]
-        ptr = checkpoint_at(banks[src], slot, 0).conv
+        // A second edit can land between any two points in the new
+        // question. Carry the matching inputs even if this edit lands
+        // exactly on an ordinary checkpoint. A rewind only owns one slot.
+        let window = question_base(banks[src], hit)
+        if banks[dst].max_ckpts > 1 && banks[dst].inputs.ptr != 0 && window is .Some(base) {
+            let from = checkpoint_at(banks[src], base, 0)
+            let question = banks[src].inputs
+            carry = hit - (banks[src].tokens.len().to_i32() - question.rows)
+            base_seed = banks[src].seed_by_slot[base]
+            assert BlCuda.copy_d2d(banks[dst].checkpoints, from.conv, bytes) == 0
+            assert BlCuda.copy_d2d(banks[dst].inputs.ptr, question.ptr, carry.to_u64() * retry_stride()) == 0
+        }
+        let into = checkpoint_at(banks[dst], if carry > 0 { 1u64 } else { 0u64 }, 0)
+        if banks[src].ckpt_pos[j] == hit {
+            let slot = banks[src].ckpt_slot[j].to_u64()
+            seed = banks[src].seed_by_slot[slot]
+            let saved = checkpoint_at(banks[src], slot, 0)
+            assert BlCuda.copy_d2d(into.conv, saved.conv, bytes) == 0
+        } else {
+            let .Some(base) = window else { assert false; return }
+            let question = banks[src].inputs
+            let rows = hit - (banks[src].tokens.len().to_i32() - question.rows)
+            let hidden = question.ptr + (rows - 1).to_u64() * retry_stride()
+            assert BlCuda.copy_d2d(into.hidden, hidden, H.to_u64() * 2) == 0
+            replay_inputs(pool, banks[src], base, into, rows, 0)
+        }
     }
-    assert ptr != banks[dst].checkpoints
-    assert BlCuda.copy_d2d(banks[dst].checkpoints, ptr, bytes) == 0
     banks[dst].samples = []
     banks[dst].inherited = []
     banks[dst].retain_slot = []
@@ -840,12 +902,25 @@ pub fn fork_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>,
     banks[dst].system_end = 0
     banks[dst].user_start = 0
     banks[dst].marker_seed = -1
+    banks[dst].inputs.rows = carry
+    banks[dst].inputs.marker = false
     banks[dst].retry_draft = []
     let prefix = banks[src].tokens[0..count].to_vec()
     banks[dst].tokens = prefix
-    banks[dst].ckpt_pos = [hit]
-    banks[dst].ckpt_slot = [0]
-    claim_slot(mut banks[dst], 0, seed)
+    if carry > 0 {
+        banks[dst].ckpt_pos = [hit - carry, hit]
+        banks[dst].ckpt_slot = [0, 1]
+        // Preserve the wide-input tag on a short header. A truncated
+        // narrow prompt is never allowed to use its wide checkpoint.
+        if banks[src].user_start == hit - carry { banks[dst].user_start = hit - carry }
+        if banks[src].system_end == hit - carry { banks[dst].system_end = hit - carry }
+        claim_slot(mut banks[dst], 0, base_seed)
+        claim_slot(mut banks[dst], 1, seed)
+    } else {
+        banks[dst].ckpt_pos = [hit]
+        banks[dst].ckpt_slot = [0]
+        claim_slot(mut banks[dst], 0, seed)
+    }
 }
 
 // One extra working state lets a request end on a saved ancestor.
@@ -956,9 +1031,13 @@ priv fn preserve_edits(pool: PrefixOverflow, mut c: PrefixCache, bank: u64, end:
     let keep = (end + spacing - 1) / spacing
     if c.tokens.is_empty() && count > keep {
         let spare = 5u64
+        let seen = Vec.filled(count, false)
         for entry in pool.entries {
             if entry.retry is .Some(saved) {
-                if saved.bank == bank && retry_live(saved, c) { spare += saved.slots }
+                if saved.bank == bank && retry_live(saved, c) && !seen[saved.slot] {
+                    seen[saved.slot] = true
+                    spare += saved.slots
+                }
             }
         }
         if spare > count - keep { spare = count - keep }
@@ -1032,7 +1111,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
     let best: u64 = 0
     let hit: i32 = 0
     for i in 0..histories {
-        let found = match_history(banks[i], prompt, true)
+        let found = match_history(banks[i], prompt, true, histories > 1)
         let cp = found.pos
         let full = banks[i].tokens.len() == cp.to_u64()
         let was_full = banks[best].tokens.len() == hit.to_u64()
@@ -1060,7 +1139,7 @@ pub fn select_prefix(mut banks: Vec<PrefixCache>, states: Vec<KvState>, prompt: 
         if found.sample != 0 {
             overflow_fork(mut pool, found, mut banks[dst], states[dst], seq)
         } else {
-            take_packed(mut pool, found.index, found.retry, mut banks[dst], states[dst])
+            take_packed(mut pool, found.index, found.retry, found.pos, mut banks[dst], states[dst])
         }
         let restored = prefix_match(banks[dst], prompt)
         assert restored == found.pos && restored > hit
@@ -1149,6 +1228,11 @@ pub fn prefix_cache_restore(
     cached_seed = -1
     if best_pos.to_u64() != c.tokens.len() || best_pos.to_u64() != prompt.len() {
         c.marker_seed = -1
+        if c.inputs.rows > 0 {
+            let start = c.ckpt_pos[c.ckpt_pos.len() - 1] - c.inputs.rows
+            c.inputs.rows = if best_pos > start { best_pos - start } else { 0i32 }
+        }
+        c.inputs.marker = false
         // The compact pool can drop the final checkpoint. In that case
         // re-read the missing tail but allow target-checked guesses if
         // the original prompt, including that tail, matches exactly.
@@ -1222,6 +1306,7 @@ pub fn save_marker(mut c: PrefixCache, st: KvState, anchor: u64, seed: i32) need
     assert BlCuda.copy_d2d(saved.ssm, st.gdp_ssm[0], sb) == 0
     assert BlCuda.copy_d2d(saved.hidden, anchor, H.to_u64() * 2) == 0
     c.marker_seed = seed
+    c.inputs.marker = false
 }
 
 pub fn restore_marker(c: PrefixCache, st: KvState, anchor: u64) -> i32 needs { BlCuda } {
@@ -1236,21 +1321,26 @@ pub fn forward_step_greedy(
     tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool
 ) -> Vec<i32> needs { BlCuda, BlFabric } {
     let .Some(ids) = forward_chunk(w, st, buf, plan, tokens, pos0, compute_all_logits,
-                                   save_gdp_snap, false, true, [], []) else { assert false; return [] }
+                                   save_gdp_snap, false, true, [], [], empty_retry_inputs()) else { assert false; return [] }
     ids
 }
 
 // A broad prefill exchanges quarters. A small FP8 decode exchanges
 // complete matrices. Both can write into the next registered buffer.
 priv fn project_output(x: u64, w: u64, scales: u64, dst: u64, m: i32, k: i32,
-                        by_rows: bool, direct: bool, stream: u64) -> u64 needs { BlFabric, BlCuda } {
+                        by_rows: bool, direct: bool, send_prompt: bool, stream: u64)
+    -> u64 needs { BlFabric, BlCuda } {
     if direct {
         let slot = BlFabric.decode_slot(m, stream)
         assert slot != 0
         assert BlCuda.project_decode(x, w, scales, slot, m, k) == 0
         return slot
     }
-    let part = if by_rows { BlFabric.projection_slot(m) } else { dst }
+    // The receiving buffer is the same for a short prompt, but its
+    // projection must use the original prompt multiplication order.
+    let part = if by_rows { BlFabric.projection_slot(m) }
+               else if send_prompt { BlFabric.decode_slot(m, stream) }
+               else { dst }
     assert part != 0
     assert BlCuda.linear(x, w, scales, part, m, H, k) == 0
     part
@@ -1305,10 +1395,87 @@ priv fn project_rows(x: u64, w: u64, scale: u64, y: u64, cols: i32, begin: i32, 
     }
 }
 
+// Own one consecutive quarter of the input and compute all four
+// eight-head projections locally. Each K/V row and index key travels
+// once with the routed shortcut. We never redistribute query indices.
+priv fn attend_local_rows(blk: BlockWeights, rank: i32, buf: WorkBufs, kv: u64, idx: u64,
+                          slot: u64, m: i32, pos0: i32, local: i32, count: i32,
+                          stream: u64) needs { BlFabric, BlCuda } {
+    let n = local.to_u64()
+    let hu = H.to_u64()
+    let q = (DSA_HEADS_GLOBAL / 4 * DSA_HEAD_DIM).to_u64()
+    let qkv = q + 512
+    let wo = blk.dsa_wo - rank.to_u64() * hu * q
+    let so = blk.dsa_wo_sc - rank.to_u64() * hu * 4
+    let wq = blk.dsa_qkv - rank.to_u64() * qkv * hu
+    let sq = blk.dsa_qkv_sc - rank.to_u64() * qkv * 4
+    let first = local * rank
+    let end = pos0 + first + count
+    assert count > 4 && count <= local && first + count <= m
+    // The 512 replicated rows are identical in every QKV partition.
+    // Write their FP8 representation straight into the transmit arena.
+    let packed = slot + n * (MOE_EXPERTS.to_u64() * 4 + MOE_LATENT.to_u64() * 2)
+    let tmp = buf.dsa_qkv + n * 4 * q * 2
+    assert BlCuda.linear(buf.x_in, blk.dsa_qkv + q * hu, blk.dsa_qkv_sc + q * 4, tmp, local, 512, H) == 0
+    assert BlCuda.mqa_fp8_kv_write(tmp, packed, local, 0, 0, 256, 512) == 0
+    assert BlCuda.linear(buf.x_in, blk.idx_wk_weights, 0, buf.idx_kw, local, 136, H) == 0
+    assert BlCuda.indexer_k_write(buf.idx_kw, blk.idx_k_norm_w, blk.idx_k_norm_b,
+        packed + n * DSA_FP8_ROW_BYTES.to_u64(), local, 0, 136, IDX_EPS) == 0
+    assert BlFabric.begin_shortcut(slot, local * 4, stream) == 0
+    // These projections need no remote state.
+    let plane = n * q * 2
+    for r in 0..4u64 {
+        assert BlCuda.linear(buf.x_in, wq + r * qkv * hu, sq + r * qkv * 4,
+                             buf.dsa_qkv + r * plane, local, q.to_i32(), H) == 0
+    }
+    if end > IDX_TOPK {
+        assert BlCuda.layernorm(buf.x_in, blk.idx_q_norm_w, blk.idx_q_norm_b, IDX_EPS, count, H, buf.idx_qn) == 0
+        assert BlCuda.linear(buf.idx_qn, blk.idx_wq_b, blk.idx_wq_b_sc, buf.idx_q, count, 1024, H) == 0
+    }
+    let offset = pos0.to_u64()
+    assert BlFabric.finish_dsa(buf.router_lg, buf.lat_in, kv + offset * DSA_FP8_ROW_BYTES.to_u64(),
+                               idx + offset * IDX_ROW_BYTES.to_u64(), m) == 0
+    assert BlCuda.indexer_topk(buf.idx_q, buf.idx_kw, idx, buf.idx_q_fp8, buf.idx_weff, buf.idx_scores,
+        buf.topk_idx, buf.valid_cnt, count, pos0 + first, 136, IDX_TOPK,
+        buf.shared_out, buf.max_m.to_u64() * hu * 2) == 0
+    if count < local {
+        assert BlCuda.zero(buf.valid_cnt + count.to_u64() * 4, (local - count).to_u64() * 4) == 0
+    }
+    assert BlCuda.mqa_planes(buf.dsa_qkv, kv, buf.topk_idx, buf.valid_cnt, buf.dsa_out, local) == 0
+    // Queries are dead. Reuse their buffer for the four BF16
+    // projections in rank order, ready for the residual update.
+    for r in 0..4u64 {
+        assert BlCuda.linear(buf.dsa_out + r * plane, wo + r * hu * q, so + r * hu * 4,
+                             buf.update + r * n * hu * 2, local, H, q.to_i32()) == 0
+    }
+}
+
+// Run each pair of local FFN matrices on this rank's rows. Keep
+// the existing activation rounding and each shard's per-row scales.
+priv fn ffn_rows(x: u64, w1: u64, s1: u64, w2: u64, s2: u64, hidden: u64,
+                 planes: u64, rank: i32, m: i32, width: i32) needs { BlCuda } {
+    let q = width.to_u64()
+    let h = H.to_u64()
+    let n = m.to_u64()
+    let size = h * q
+    let offset = rank.to_u64() * size
+    let up = w1 - offset
+    let down = w2 - offset
+    let up_scales = s1 - rank.to_u64() * q * 4
+    let down_scales = s2 - rank.to_u64() * h * 4
+    for r in 0..4u64 {
+        assert BlCuda.linear_clamped_relu2(x, up + r * size, up_scales + r * q * 4,
+                                           hidden, m, width, H, CLAMP_SCALE) == 0
+        assert BlCuda.linear(hidden, down + r * size, down_scales + r * h * 4,
+                             planes + r * n * h * 2, m, H, width) == 0
+    }
+}
+
 pub fn forward_chunk(
     w: ModelWeights, st: KvState, buf: WorkBufs, plan: Vec<BlockSpec>,
     tokens: Vec<i64>, pos0: i32, compute_all_logits: bool, save_gdp_snap: bool,
-    siblings: bool, score: bool, cuts: Vec<PrefixCut>, jobs: Vec<std.sync.Atomic<u64>>
+    siblings: bool, score: bool, cuts: Vec<PrefixCut>, jobs: Vec<std.sync.Atomic<u64>>,
+    record: RetryInputs
 ) -> Option<Vec<i32>> needs { BlCuda, BlFabric } {
     let m = tokens.len().to_i32()
     if siblings {
@@ -1350,13 +1517,30 @@ pub fn forward_chunk(
     if plan[0].ffn_kind == FFN_MOE {
         assert BlCuda.wide_read_rmsnorm(buf.streams, initial.sc_read_logit, initial.sc_norm, NORM_EPS, m, H, buf.sc_in) == 0
     }
-    // Large prefills keep a quarter of the three
-    // residual streams local. All attention, recurrence and expert work
+    // Keep the same arithmetic as the caller's wide_tail check.
+    // A prompt that ends within the first eight rows of a chunk can
+    // use the vectorized decode projection for those rows.
+    let narrow_math = compute_all_logits || (pos0 % PREFILL_BASE + m <= 8)
+    let direct = tp == 4 && w.dense_fp8 && narrow_math && m <= 8
+    let short_prompt = tp == 4 && w.dense_fp8 && !compute_all_logits && m <= 32
+    // A tiny wide suffix writes scalars into device memory. Wait for
+    // nine or more rows before sending its projection to the fabric.
+    let send_prompt = short_prompt && m >= 9
+    // The decode arena holds one BF16 plane per rank. A consumer
+    // on the same stream can add the four planes as it reads them.
+    let rank_stride = if direct || short_prompt { BlFabric.plane_stride() } else { 0i32 }
+
+    // Large prefills keep a quarter of each residual stream local.
+    // All attention, recurrence and expert work
     // still sees the same ordered input on every rank.
     // Keep the 1024-row reference workspace on replicated residuals
     // so state-test compares the two complete execution paths.
-    let direct = tp == 4 && w.dense_fp8 && compute_all_logits && m <= 8
     let by_rows = tp == 4 && buf.max_m == PREFILL_CHUNK && m >= 256
+    // Four smaller local multiplies save the full-width FFN exchange.
+    // On very short prompts the separate launches cost more than they
+    // save. Sparse attention benefits once enough keys are visible.
+    let local_ffn = by_rows && w.dense_fp8 && m >= 512
+    let own_rows = local_ffn && (pos0 >= IDX_TOPK || m >= 6144)
     let row_layout = if by_rows { 1i32 } else { 0i32 }
     let local_m = if by_rows { (m+3) / 4 } else { m }
     // Keep the final 1..3 padding rows private to the row-wise
@@ -1394,6 +1578,7 @@ pub fn forward_chunk(
         let blk = w.blocks[spec.block_idx.to_u64()]
 
         let partition = spec.ffn_kind == FFN_MOE && tp == 4
+        let borrow = partition && rank_stride != 0
         let side = false
         let slot = if partition { BlFabric.shortcut_slot(exchanged) } else { 0u64 }
         if partition {
@@ -1412,8 +1597,8 @@ pub fn forward_chunk(
                 let stride = if scale == 0 { 2u64 } else { 1u64 }
                 let gate_w = blk.gate_w + (w.rank * gates * H).to_u64() * 2
                 let down = blk.down_proj + off * H.to_u64() * stride
-                if compute_all_logits && m <= 8 && scale != 0 {
-                    // A short decode has its entire attention input
+                if narrow_math && m <= 8 && scale != 0 {
+                    // A short projection has its entire attention input
                     // already available. Include the independent narrow
                     // projection in the shortcut launch.
                     assert pending_input == 0
@@ -1431,6 +1616,10 @@ pub fn forward_chunk(
         }
         let part = buf.update
         let latent_part = buf.lat_out
+        let read_update = buf.update
+        let read_extra = buf.shared_out
+        let local_dsa = own_rows && !spec.is_gdp
+        let local_gdp = local_ffn && spec.is_gdp && !partition
         let early = pending_input != 0 && overlap_qkv
         let weight = if spec.is_gdp { blk.gdp_wqkv_gate } else { blk.dsa_qkv }
         let scale = if spec.is_gdp { blk.gdp_wqkv_gate_sc } else { blk.dsa_qkv_sc }
@@ -1456,8 +1645,13 @@ pub fn forward_chunk(
             }
             pending_input = 0
         }
-        if partition { assert BlFabric.begin_shortcut(slot, exchanged, stream) == 0 }
-        if early {
+        if partition && !local_dsa { assert BlFabric.begin_shortcut(slot, exchanged, stream) == 0 }
+        if local_dsa {
+            assert partition && !early
+            let di = spec.dsa_idx.to_u64()
+            attend_local_rows(blk, w.rank, buf, st.dsa_kv[di], st.idx_k[di], slot, m, pos0,
+                              local_m, local_end - local_begin, stream)
+        } else if early {
             project_rows(buf.x_in, weight, scale, qkv, columns, rest_begin, rest_end)
         } else {
             assert BlCuda.linear(buf.x_in, weight, scale, qkv, m, columns, H) == 0
@@ -1466,6 +1660,15 @@ pub fn forward_chunk(
             let gi = spec.gdp_idx.to_u64()
             if !side {
                 assert BlCuda.linear(buf.x_in, blk.gdp_w_decay_beta, 0, buf.gdp_db, m, gdp_h_l * 4, H) == 0
+            }
+            if record.ptr != 0 && (record.marker || record.rows > 0) {
+                let count = if record.marker { 1i32 } else if record.rows < m { record.rows } else { m }
+                let at = if record.marker { record.rows } else { record.rows - count }
+                assert tp == 4 && record.rows <= record.limit && (!record.marker || m == 1)
+                let off = (m - count).to_u64() * 2
+                let addr = record.ptr + at.to_u64() * retry_stride() + (H.to_u64() + gi * 7080) * 2
+                assert BlCuda.tail_inputs(addr, buf.gdp_qkv + off * qkvg_l.to_u64(), buf.gdp_db + off * 40,
+                                          count, qkvg_l, retry_stride().to_i32(), 0) == 0
             }
             if siblings {
                 assert BlCuda.gdp_siblings(buf.gdp_qkv, blk.gdp_conv1d, st.gdp_conv[gi], buf.gdp_conv_snap[gi],
@@ -1502,11 +1705,27 @@ pub fn forward_chunk(
                     off = end
                 }
             }
-            assert BlCuda.rmsnorm_gated(buf.gdp_out, buf.gdp_qkv, blk.gdp_o_norm, buf.gdp_normed,
-                                         m, gdp_h_l, 64, conv_dim_l, qkvg_l, NORM_EPS) == 0
-            part = project_output(buf.gdp_normed, blk.gdp_wo, blk.gdp_wo_sc,
-                                  buf.update, m, gdp_out_l, by_rows, direct, stream)
-        } else {
+            if local_gdp {
+                let tx = BlFabric.projection_slot(m)
+                assert tx != 0 && gdp_out_l == 640
+                assert BlCuda.rmsnorm_gated(buf.gdp_out, buf.gdp_qkv, blk.gdp_o_norm, tx,
+                                             m, gdp_h_l, 64, conv_dim_l, qkvg_l, NORM_EPS) == 0
+                assert BlFabric.gdp_rows(tx, buf.gdp_normed, m, stream) == 0
+                let size = gdp_out_l.to_u64() * H.to_u64()
+                let wo = blk.gdp_wo - w.rank.to_u64() * size
+                let so = blk.gdp_wo_sc - w.rank.to_u64() * H.to_u64() * 4
+                for r in 0..4u64 {
+                    let x = buf.gdp_normed + r * local_m.to_u64() * gdp_out_l.to_u64() * 2
+                    assert BlCuda.linear(x, wo + r * size, so + r * H.to_u64() * 4,
+                        buf.update + r * local_m.to_u64() * H.to_u64() * 2, local_m, H, gdp_out_l) == 0
+                }
+            } else {
+                assert BlCuda.rmsnorm_gated(buf.gdp_out, buf.gdp_qkv, blk.gdp_o_norm, buf.gdp_normed,
+                                             m, gdp_h_l, 64, conv_dim_l, qkvg_l, NORM_EPS) == 0
+                part = project_output(buf.gdp_normed, blk.gdp_wo, blk.gdp_wo_sc,
+                                      buf.update, m, gdp_out_l, by_rows, direct, send_prompt, stream)
+            }
+        } else if !local_dsa {
             let di = spec.dsa_idx.to_u64()
             assert BlCuda.mqa_fp8_kv_write(buf.dsa_qkv, st.dsa_kv[di], m, pos0, dsa_q_l, dsa_q_l + 256, dsa_qkv_l) == 0
             // DSA Lightning Indexer
@@ -1575,16 +1794,16 @@ pub fn forward_chunk(
                                                   buf.mid_o, buf.mid_l, buf.dsa_out, m, dsa_h_l, dsa_qkv_l, IDX_TOPK, hint, if save_gdp_snap { 1 } else { 0 }) == 0
             }
             part = project_output(buf.dsa_out, blk.dsa_wo, blk.dsa_wo_sc,
-                                  buf.update, m, dsa_q_l, by_rows, direct, stream)
+                                  buf.update, m, dsa_q_l, by_rows, direct, send_prompt, stream)
         }
 
         if spec.ffn_kind == FFN_MOE {
-            // Only the routed experts consume the pre-mixer streams. Queue them
-            // after staging the local attention result, then exchange that result
-            // while the GPU is running the router and both expert projections.
+            // The routed experts read the pre-attention shortcut. When
+            // the attention projection needs the network, overlap it
+            // with the router and the independent expert up projection.
             if partition && spec.is_gdp { assert BlFabric.finish_shortcut(buf.router_lg, buf.lat_in, row_layout) == 0 }
             if by_rows {
-                assert BlFabric.begin_projection(part, buf.update, m, stream) == 0
+                if !local_dsa { assert BlFabric.begin_projection(part, buf.update, m, stream) == 0 }
             } else {
                 begin_sum(buf.update, part, m, H, stream)
             }
@@ -1599,37 +1818,46 @@ pub fn forward_chunk(
             if by_rows {
                 // Run the up projection during attention reduction. The
                 // down projection can wait for the next network exchange.
-                assert BlCuda.moe_begin(tp, buf.lat_in, buf.exp_ids, blk.exp_w1_u8, blk.exp_w1_sf, buf.moe_act,
+                assert BlCuda.moe_begin(blk.exp_rows, buf.moe_slots, tp, buf.lat_in, buf.exp_ids, blk.exp_w1_u8, blk.exp_w1_sf, buf.moe_act,
                                          m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
-                assert BlFabric.reduce_rows(buf.update, H, exchanged, stream) == 0
+                if !local_dsa { assert BlFabric.reduce_rows(buf.update, H, exchanged, stream) == 0 }
             } else {
-                if direct {
+                if direct || send_prompt {
                     latent_part = BlFabric.decode_slot(m, stream)
                     assert latent_part != 0
                 }
-                assert BlCuda.moe_mxfp4_forward(tp, buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
+                assert BlCuda.moe_target(blk.exp_rows, tp, buf.moe_slots, buf.lat_in, buf.exp_ids, buf.exp_wts,
                     blk.exp_w1_u8, blk.exp_w1_sf, blk.exp_w2_u8, blk.exp_w2_sf, buf.moe_act, latent_part,
                     m, MOE_TOPK, moe_i_l, MOE_LATENT, CLAMP_SCALE) == 0
-                assert BlFabric.finish_bf16() == 0
+                if borrow {
+                    read_update = BlFabric.finish_planes(m, H, stream)
+                    assert read_update != 0
+                } else { assert BlFabric.finish_bf16() == 0 }
             }
         } else {
-            reduce_projection(buf.update, part, m, by_rows, stream)
+            if !local_gdp { reduce_projection(buf.update, part, m, by_rows, stream) }
         }
 
         // On decode, hide two small exchanges behind independent compute.
-        // Use the row partition above when large enough, otherwise fuse both reductions.
         let overlap = partition && !by_rows && m <= 256
-        if overlap {
+        if overlap && !borrow {
             begin_sum(buf.lat_out, latent_part, m, MOE_LATENT, stream)
         }
+        let attn_pitch = if borrow { rank_stride }
+                         else if local_dsa || local_gdp { local_m * H } else { 0i32 }
         // The shared expert consumes the post-attention read. Routed
         // experts have already consumed the *pre*-attention shortcut.
         if spec.ffn_kind != FFN_NONE {
-            let dst = if by_rows { BlFabric.rows_slot(exchanged) } else { buf.x_in }
+            let dst = if by_rows && !local_ffn { BlFabric.rows_slot(exchanged) } else { buf.x_in }
             assert dst != 0
-            assert BlCuda.wide_transition(streams, buf.update, 0, blk.attn_write_logit, blk.attn_ret_logit,
-                MAX_FORGET, blk.ffn_read_logit, blk.ffn_norm, dst, 0, 0, 0, NORM_EPS, local_m, H) == 0
-            if by_rows {
+            assert BlCuda.transition_rows(streams, read_update, 0, blk.attn_write_logit, blk.attn_ret_logit,
+                MAX_FORGET, blk.ffn_read_logit, blk.ffn_norm, dst, 0, 0, 0, NORM_EPS, local_m, H, attn_pitch) == 0
+            if borrow {
+                // Queue the reader before the next collective can tell
+                // the peers this rank is ready to recycle the previous slot.
+                begin_sum(buf.lat_out, latent_part, m, MOE_LATENT, stream)
+            }
+            if by_rows && !local_ffn {
                 if spec.ffn_kind == FFN_MOE {
                     assert BlFabric.prepare_rows(dst, exchanged, stream) == 0
                     // Project half the routed columns while the shared
@@ -1641,57 +1869,86 @@ pub fn forward_chunk(
             }
         }
         if spec.ffn_kind == FFN_DENSE {
-            assert BlCuda.linear_clamped_relu2(buf.x_in, blk.dense_w1, blk.dense_w1_sc, buf.dense_h, m, dense_i_l, H, CLAMP_SCALE) == 0
-            let dense = project_output(buf.dense_h, blk.dense_w2, blk.dense_w2_sc,
-                                  buf.update, m, dense_i_l, by_rows, direct, stream)
-            reduce_projection(buf.update, dense, m, by_rows, stream)
-        } else if spec.ffn_kind == FFN_MOE {
-            assert BlCuda.linear_clamped_relu2(buf.x_in, blk.sh_w1, blk.sh_w1_sc, buf.sh_h, m, moe_i_l, H, CLAMP_SCALE) == 0
-            let shared = project_output(buf.sh_h, blk.sh_w2, blk.sh_w2_sc,
-                                  buf.shared_out, m, moe_i_l, by_rows, direct, stream)
-
-            if by_rows {
-                // Hide the larger shared reduction behind the remaining
-                // expert columns, then exchange only the narrow latent.
-                assert BlFabric.begin_projection(shared, buf.shared_out, m, stream) == 0
-                let routed = BlFabric.routed_slot(buf.shared_out, m, stream)
-                assert routed != 0
-                assert BlCuda.moe_columns(tp, buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
-                    routed, m, MOE_TOPK, moe_i_l, MOE_LATENT, pivot, MOE_LATENT) == 0
-                assert BlFabric.reduce_pair(buf.shared_out, routed, buf.lat_out, m, stream) == 0
-            } else if overlap {
-                assert BlFabric.finish_bf16() == 0
-                begin_sum(buf.shared_out, shared, m, H, stream)
+            if local_ffn {
+                ffn_rows(buf.x_in, blk.dense_w1, blk.dense_w1_sc, blk.dense_w2, blk.dense_w2_sc,
+                         buf.dense_h, buf.update, w.rank, local_m, dense_i_l)
             } else {
-                assert BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),
-                                                buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0
+                assert BlCuda.linear_clamped_relu2(buf.x_in, blk.dense_w1, blk.dense_w1_sc, buf.dense_h, m, dense_i_l, H, CLAMP_SCALE) == 0
+                let dense = project_output(buf.dense_h, blk.dense_w2, blk.dense_w2_sc,
+                                      buf.update, m, dense_i_l, by_rows, direct, send_prompt, stream)
+                reduce_projection(buf.update, dense, m, by_rows, stream)
             }
-            assert BlCuda.rmsnorm(buf.lat_out, 0, blk.latent_norm, NORM_EPS, local_m, MOE_LATENT, buf.lat_in) == 0
+        } else if spec.ffn_kind == FFN_MOE {
+            if local_ffn {
+                // While the narrow latent moves, compute the four shared
+                // projections on this quarter of the rows.
+                assert BlCuda.moe_columns(tp, buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                    buf.lat_out, m, MOE_TOPK, moe_i_l, MOE_LATENT, 0, MOE_LATENT) == 0
+                begin_sum(buf.lat_out, buf.lat_out, exchanged, MOE_LATENT, stream)
+                ffn_rows(buf.x_in, blk.sh_w1, blk.sh_w1_sc, blk.sh_w2, blk.sh_w2_sc,
+                         buf.sh_h, buf.shared_out, w.rank, local_m, moe_i_l)
+                assert BlFabric.reduce_rows(buf.lat_out, MOE_LATENT, exchanged, stream) == 0
+            } else {
+                assert BlCuda.linear_clamped_relu2(buf.x_in, blk.sh_w1, blk.sh_w1_sc, buf.sh_h, m, moe_i_l, H, CLAMP_SCALE) == 0
+                let shared = project_output(buf.sh_h, blk.sh_w2, blk.sh_w2_sc,
+                                      buf.shared_out, m, moe_i_l, by_rows, direct, send_prompt, stream)
+
+                if by_rows {
+                    // Hide the larger shared reduction behind the remaining
+                    // expert columns, then exchange only the narrow latent.
+                    assert BlFabric.begin_projection(shared, buf.shared_out, m, stream) == 0
+                    let routed = BlFabric.routed_slot(buf.shared_out, m, stream)
+                    assert routed != 0
+                    assert BlCuda.moe_columns(tp, buf.moe_slots, buf.moe_act, buf.exp_wts, blk.exp_w2_u8, blk.exp_w2_sf,
+                        routed, m, MOE_TOPK, moe_i_l, MOE_LATENT, pivot, MOE_LATENT) == 0
+                    assert BlFabric.reduce_pair(buf.shared_out, routed, buf.lat_out, m, stream) == 0
+                } else if overlap {
+                    if borrow {
+                        let ranks = BlFabric.finish_planes(m, MOE_LATENT, stream)
+                        assert ranks != 0
+                        assert BlCuda.latent_norm4(ranks, blk.latent_norm, NORM_EPS, buf.lat_in, m, rank_stride) == 0
+                    } else { assert BlFabric.finish_bf16() == 0 }
+                    begin_sum(buf.shared_out, shared, m, H, stream)
+                } else {
+                    assert BlFabric.allreduce2_bf16(buf.shared_out, m.to_i64() * H.to_i64(),
+                                                    buf.lat_out, m.to_i64() * MOE_LATENT.to_i64(), stream) == 0
+                }
+            }
+            if !borrow {
+                assert BlCuda.rmsnorm(buf.lat_out, 0, blk.latent_norm, NORM_EPS, local_m, MOE_LATENT, buf.lat_in) == 0
+            }
             assert BlCuda.linear(buf.lat_in, blk.up_proj, blk.up_proj_sc, buf.update, local_m, H, MOE_LATENT) == 0
-            if overlap { assert BlFabric.finish_bf16() == 0 }
+            if borrow {
+                read_extra = BlFabric.finish_planes(m, H, stream)
+                assert read_extra != 0
+            } else if overlap { assert BlFabric.finish_bf16() == 0 }
         }
 
+        let output_pitch = if borrow { rank_stride }
+                           else if spec.ffn_kind == FFN_NONE { attn_pitch }
+                           else if local_ffn { local_m * H } else { 0i32 }
         let write = if spec.ffn_kind == FFN_NONE { blk.attn_write_logit } else { blk.ffn_write_logit }
         let ret = if spec.ffn_kind == FFN_NONE { blk.attn_ret_logit } else { blk.ffn_ret_logit }
-        let extra: u64 = if spec.ffn_kind == FFN_MOE { buf.shared_out } else { 0 }
+        let extra: u64 = if spec.ffn_kind == FFN_MOE { read_extra } else { 0 }
         let next = (spec.block_idx + 1).to_u64()
         let last = next == plan.len()
         let target = if last { buf.final_h } else { buf.x_in }
-        let dst = if by_rows { BlFabric.rows_slot(exchanged) } else { target }
+        let local_next = own_rows && !last && !plan[next].is_gdp
+        let dst = if by_rows && !local_next { BlFabric.rows_slot(exchanged) } else { target }
         assert dst != 0
         if !last {
             let n = w.blocks[next]
             let shortcut: u64 = if plan[next].ffn_kind == FFN_MOE { sc_in } else { 0 }
-            assert BlCuda.wide_transition(streams, buf.update, extra, write, ret, MAX_FORGET,
-                n.attn_read_logit, n.attn_norm, dst, n.sc_read_logit, n.sc_norm, shortcut, NORM_EPS, local_m, H) == 0
+            assert BlCuda.transition_rows(streams, buf.update, extra, write, ret, MAX_FORGET,
+                n.attn_read_logit, n.attn_norm, dst, n.sc_read_logit, n.sc_norm, shortcut, NORM_EPS, local_m, H, output_pitch) == 0
         } else {
-            assert BlCuda.wide_transition(streams, buf.update, extra, write, ret, MAX_FORGET,
-                w.wide_readout_logit, w.final_norm, dst, 0, 0, 0, NORM_EPS, local_m, H) == 0
+            assert BlCuda.transition_rows(streams, buf.update, extra, write, ret, MAX_FORGET,
+                w.wide_readout_logit, w.final_norm, dst, 0, 0, 0, NORM_EPS, local_m, H, output_pitch) == 0
         }
         // Idle prefill can yield after a group of complete blocks. Finish
         // both halves of any row exchange before reusing either send slot.
         let check_job = !jobs.is_empty() && (next % 4 == 0 || last)
-        if by_rows {
+        if by_rows && !local_next {
             if !last && !check_job && (plan[next].ffn_kind == FFN_MOE || overlap_qkv) {
                 // Start the next block's shortcut and local projection
                 // while the normalized attention inputs are gathered.

@@ -151,8 +151,22 @@ def exercise(url, context, histories, full_context, overflow_mib=0):
     late = chat("late-edit", late_edit, 1020, 1024)
     flush("third")
     assert chat("fresh-extended", append, 0, 1056) == extended
+    # The first token of each new turn is [INST]. On TP4 the compact
+    # pool enables reuse of that row on a short edit, up to, but never
+    # including, the changed digit. Check an actual multi-token reply,
+    # since the exact context limit only has room for a single prediction.
+    opener = int(overflow_mib > 0 and histories > 1)
+    parent = [user(" south" * 1005)]
+    changed = parent + [user("1 plus two is what?")]
+    chat("short-parent", parent, 0, 1008, count=1)
+    chat("short-first", parent + [user("0 plus two is what?")], 1008, 1016, count=1)
+    sibling = chat("short-sibling", changed, 1008 + opener, 1016, count=32)
+    message = sibling["message"]
+    assert message.get("reasoning_content") or message.get("content")
+    assert chat("short-repeat", changed, 1016, 1016, count=32) == sibling
     flush("fourth")
     assert chat("fresh-edited", late_edit, 0, 1024) == late
+    assert chat("fresh-sibling", changed, 0, 1016, count=32) == sibling
 
     # Touch the first history before admitting another. The second history
     # should be evicted even though the first was populated earlier.
@@ -199,21 +213,33 @@ def exercise(url, context, histories, full_context, overflow_mib=0):
         # The final input row can produce a token without committing
         # another KV row. A retry still has the full generation budget.
         flush("capacity")
-        near = [user(" north" * (context - 11))]
-        part = chat("last-eight-rows", near, 0, context - 8, count=16)
+        # Leave eight rows for the new turn. If that would end the
+        # parent in the first nine rows of a 1,024-row chunk, move it
+        # back to the chunk boundary. Otherwise a longer prompt can
+        # require different projection math at that position.
+        base = context - 8
+        if 1 <= base % 1024 <= 9:
+            base -= base % 1024
+        near = [user(" north" * (base - 3))]
+        part = chat("near-limit-first", near, 0, base, count=16)
         assert part["finish_reason"] == "length"
-        assert chat("last-eight-retry", near, context - 8, context - 8, count=16) == part
-        # Consecutive digits can merge into groups of three. One number
-        # and five single-token words plus the two template delimiters
-        # fill exactly eight rows. Fork at the first position of the turn.
-        branches = [near + [user(str(i) + " road" * 5)] for i in range(histories)]
+        assert chat("near-limit-retry", near, base, base, count=16) == part
+        # One number plus the two template delimiters and enough
+        # single-token words to reach the final position exactly.
+        words = context - base - 3
+        branches = [near + [user(str(i) + " road" * words)] for i in range(histories)]
         choices = []
+        # A regular checkpoint every 64 rows can already include [INST].
+        # Otherwise the short question has to fit a single wide chunk.
+        stride = (base + 1) % 64 == 0
+        wide = base % 1024 > 9 and not 1 <= context % 1024 <= 8
+        shared = int(stride or (opener and wide))
         for i, full in enumerate(branches):
-            expected = context - 8 if i < 10 else None
+            expected = base + (shared if i else 0)
             final = chat("at-limit", full, expected, context, count=16)
             assert final["finish_reason"] == "length"
             choices.append(final)
-        assert chat("near-limit-rewind", near, context - 8, context - 8, count=16) == part
+        assert chat("near-limit-rewind", near, base, base, count=16) == part
         for full, final in zip(branches, choices):
             assert chat("at-limit-retry", full, context, context, count=16) == final
 

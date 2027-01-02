@@ -179,6 +179,155 @@ def decode_send(c):
         c.release()
 
 
+def planar_attention(c, full):
+    """Each of four query planes has its own projection and eight heads."""
+    u, i = C.c_uint64, C.c_int32
+    lib.bc_mqa_planes.argtypes = [u] * 5 + [i]
+    assert lib.bc_mqa_planes(0, 0, 0, 0, 0, 0) != 0
+    lengths = [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 63, 65, 127, 128,
+               255, 256, 1023, 1024, 1025, 2047, 2048]
+    for m in (5, 7, 16, 32, 63, 64, 65, 127, 128, 129, 257) + ((511, 1024, 1025, 4096) if full else ()):
+        heads, k, top = 8, 256, 2048
+        # Hashing the generated IDs alone would miss errors on the other 31 heads.
+        query = bfloat((4, m, heads * k))
+        for r in range(4):
+            query[r, r + 1, :8] = HAZARDS
+        seq = 4099
+        keys = rng.integers(0, 255, (seq, 528), dtype=np.uint8)
+        keys[:, :512] &= 0xfe
+        keys[:, 512:].view(np.float32)[:] = rng.choice([2**-12, 2**-7, 2**-1], (seq, 4))
+        counts = np.resize(np.array(lengths, dtype=np.int32), m)
+        ids = rng.integers(0, seq, (m, top), dtype=np.int32)
+        # Invalid slots, duplicates, empty final rows and untouched padding.
+        ids[::2, 2:17:4] = -1
+        ids[1::2, 2:17:4] = seq - 1
+        counts[-1] = 0
+        ids[np.arange(top) >= counts[:, None]] = -1
+        q, kv, index, valid = map(c.put, (query, keys, ids, counts))
+        guard = np.full(query.size + 32, 0xa55a, np.uint16)
+        out = c.put(guard)
+        y = out + 32
+        plane = query[0].nbytes
+
+        def run(impl):
+            if impl is lib:
+                c.call(impl, "bc_mqa_planes", q, kv, index, valid, y, m)
+            else:
+                for r in range(4):
+                    c.call(impl, "bc_sparse_mqa_fp8_fwd", q + r*plane, kv, index, valid, 0, 0,
+                           y + r*plane, m, heads, heads*k, top, top)
+
+        c.compare(f"mqa-planes m={m}", run, [(y, query.shape, np.uint16)])
+        view = gpu_download(out, guard.shape, np.uint16)
+        assert np.all(view[:16] == 0xa55a) and np.all(view[-16:] == 0xa55a)
+        c.release()
+
+
+def latent_planes(c):
+    """Check each normalized row against a separately rounded four-rank reduction."""
+    u, i, f = C.c_uint64, C.c_int32, C.c_float
+    lib.bc_latent_norm4.argtypes = [u, u, f, u, i, i]
+    lib.bc_rmsnorm.argtypes = [u, u, u, f, i, i, u]
+    h = 1536
+    for m in (*range(1, 9), 9, 13, 16, 17, 31, 32):
+        stride = m * h + 32
+        planes = np.full((4, stride), 0x7fff, dtype=np.uint16)
+        rows = planes[:, :m*h].reshape(4, m, h)
+        rows[:] = bfloat(rows.shape)
+        if m > 1:
+            for rank in range(4):
+                rows[rank, -1, 8*rank:8*rank+8] = HAZARDS
+        # A nearly cancelling triple followed by half a BF16 step.
+        rows[:, 0, :8] = np.array([0x4c80, 0x3f80, 0xcc80, 0x3b80], np.uint16)[:, None]
+        v = (rows.astype(np.uint32) << 16).view(np.float32)
+        with np.errstate(invalid="ignore", over="ignore"):
+            acc = ((v[0] + v[1]) + v[2]) + v[3]
+        rounded = f32_to_bf16_u16(acc)
+        rounded[np.isnan(acc)] = 0x7fff
+        weight, x, total = map(c.put, [bfloat((h,)), planes, rounded])
+        result = np.full(16 + m*h, 0x6afe, np.uint16)
+        region = c.put(result)
+        out = region + 16
+
+        def run(impl):
+            if impl is lib:
+                c.call(impl, 'bc_latent_norm4', x, weight, 1e-5, out, m, stride)
+            else:
+                c.call(impl, 'bc_rmsnorm', total, 0, weight, 1e-5, m, h, out)
+
+        assert lib.bc_latent_norm4(x, weight, 1e-5, out, m, m*h - 1) != 0
+        assert lib.bc_latent_norm4(x, weight, 1e-5, out, 33, stride) != 0
+        c.compare(f"latent planes m={m}", run, [(out, (m, h), np.uint16)])
+        observed = gpu_download(region, result.shape, result.dtype)
+        for part in (slice(8), slice(-8, None)):
+            assert np.array_equal(observed[part], result[part])
+        assert np.array_equal(gpu_download(x, planes.shape, planes.dtype), planes)
+        c.release()
+
+
+def fold_planes(c, full):
+    """Compare the folded update with separate rank-ordered sum and write/read."""
+    u, i, f = C.c_uint64, C.c_int32, C.c_float
+    lib.bc_transition_rows.argtypes = [u]*5 + [f] + [u]*6 + [f, i, i, i]
+    lib.bc_copy_d2d.argtypes = [u]*3
+    h = 5632
+    for m in (*range(1, 9), 9, 13, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 257) + ((1025, 4096) if full else ()):
+        streams = bfloat((m, 3, h))
+        planes = bfloat((4, m, h))
+        planes[0, -1, :8] = HAZARDS
+        planes[1, -1, 8:16] = HAZARDS
+        planes[2, -1, 16:24] = HAZARDS
+        planes[3, -1, 24:32] = HAZARDS
+        s, start, parts = c.put(streams), c.put(streams), c.put(planes)
+        # Each rank writes a separate plane on a fixed pitch. Leave a
+        # nonfinite gap after each one to detect a stray contiguous read.
+        stride = m*h + 64 if m <= 32 else 1
+        if stride > 1:
+            padded = np.full((4, stride), 0x7fff, np.uint16)
+            padded[:, :m*h] = planes.reshape(4, m*h)
+            spaced = c.put(padded)
+        # Match the rank-ordered FP32 sum and CUDA's canonical BF16 NaN.
+        values = (planes.astype(np.uint32) << 16).view(np.float32)
+        with np.errstate(invalid="ignore", over="ignore"):
+            reduced = ((values[0] + values[1]) + values[2]) + values[3]
+        rounded = f32_to_bf16_u16(reduced)
+        rounded[np.isnan(reduced)] = 0x7fff
+        total = c.put(rounded)
+
+        def logits():
+            return c.put(rng.standard_normal(3).astype(np.float32))
+        write, ret = logits(), logits()
+        read0, read1 = logits(), logits()
+        norm0, norm1 = c.put(bfloat((h,))), c.put(bfloat((h,)))
+        update, out0, out1 = (c.put(bfloat((m, h))) for _ in range(3))
+        for bad in (-1, m*h - 4, m*h + 1, 1 << 29):
+            assert lib.bc_transition_rows(s, parts, 0, write, ret, 0.1, read0, norm0, out0,
+                                          0, 0, 0, 1e-5, m, h, bad) != 0
+        layouts = [(parts, m*h)]
+        if stride > 1:
+            layouts.append((spaced, stride))
+        for src, pitch in layouts:
+            for add in (False, True):
+                for o in (0, out1):
+                    def run(impl):
+                        c.call(impl, "bc_copy_d2d", s, start, streams.nbytes)
+                        if impl is lib:
+                            c.call(impl, "bc_transition_rows", s, update if add else src, src if add else 0,
+                                   write, ret, 0.1, read0, norm0, out0, read1, norm1, o, 1e-5, m, h, pitch)
+                        else:
+                            c.call(impl, "bc_wide_write", s, update if add else total, total if add else 0,
+                                   write, ret, 0.1, m, h)
+                            c.call(impl, "bc_wide_read_rmsnorm", s, read0, norm0, 1e-5, m, h, out0)
+                            if o:
+                                c.call(impl, "bc_wide_read_rmsnorm", s, read1, norm1, 1e-5, m, h, out1)
+
+                    observed = [(s, streams.shape, np.uint16), (out0, (m, h), np.uint16)]
+                    if o:
+                        observed.append((o, (m, h), np.uint16))
+                    c.compare(f"fold m={m} pitch={pitch} extra={add} shortcut={bool(o)}", run, observed)
+        c.release()
+
+
 def attention(c, full):
     for m, length in ([(m, n) for m in (1, 2, 3, 4) for n in
                        (0, 1, 3, 7, 16, 63, 127, 257, 512, 1023, 1024, 1025, 2047, 2048)] +
@@ -371,11 +520,168 @@ def packed_down(c, w, sf):
     c.call(lib, "bc_prepare_expert_down", wp, sp, words.nbytes, scales.nbytes)
     assert lib.bc_sync() == 0
     for name, src, dst in (("weights", words, wp), ("scales", scales, sp)):
-        expected = src.swapaxes(1, 2)
+        if name == "weights":
+            # A packed uint16 groups the same input from channels
+            # lane, lane + 32, lane + 64 and lane + 96 in a panel.
+            panels = src.reshape(-1, 4, 32, 1792 // 4)
+            expected = np.zeros((len(panels), 1792, 32), dtype=np.uint16)
+            for r in range(4):
+                for i in range(4):
+                    nibble = (panels[:, r].swapaxes(1, 2) >> (4 * i)) & 15
+                    expected[:, i::4] |= nibble << (4 * r)
+        else:
+            expected = src.swapaxes(1, 2)
         obtained = gpu_download(dst, expected.shape, expected.dtype)
         assert np.array_equal(obtained, expected), name
         c.gate("transpose-" + name, "i32", expected[0].tobytes(), obtained[0].tobytes())
     return wp, sp
+
+
+def check_grouped_rows(ids, raw, actual):
+    # Atomics can reorder routes within each expert. Compare complete,
+    # sorted BF16 rows, preserving duplicate routes and signed zeros.
+    m, n = len(ids), raw.shape[1]
+    routes = ids.reshape(-1)
+    order = np.argsort(routes, kind="stable")
+    row_type = np.dtype((np.void, n * raw.itemsize))
+    start = 0
+    for count in np.bincount(routes):
+        end = start + count
+        if end > start:
+            ref_rows = raw[order[start:end]].view(row_type).ravel()
+            got_rows = actual[start:end].view(row_type).ravel()
+            assert np.array_equal(np.sort(ref_rows), np.sort(got_rows)), (m, start)
+        start = end
+    assert start == len(raw)
+
+
+def expert_rows(c):
+    """A zero column may change private W1 scratch, never the slots or result."""
+    lib.bc_expert_rows.argtypes = [C.c_uint64] * 8
+    lib.bc_moe_target_begin.argtypes = (
+        [C.c_uint64] * 2 + [C.c_int32] + [C.c_uint64] * 5 + [C.c_int32] * 4 + [C.c_float]
+    )
+    lib.bc_moe_prefill_columns.argtypes = [C.c_int32] + [C.c_uint64] * 6 + [C.c_int32] * 6
+    lib.bc_prepare_expert_down.argtypes = [C.c_uint64] * 4
+    lib.bc_moe_model_forward.argtypes = [C.c_int32] + [C.c_uint64] * 10 + [C.c_int32] * 4 + [C.c_float]
+    lib.bc_moe_target.argtypes = [C.c_uint64] + lib.bc_moe_model_forward.argtypes
+    lib.bc_prefill_wide.argtypes = [C.c_int32]
+    g = np.random.default_rng(1291)
+    ne, n, k, top = 512, 1792, 1536, 10
+    w1 = c.put(g.integers(0, 256, (ne, n, k//2), np.uint8))
+    sf = g.integers(118, 124, (ne, n, k//32), np.uint8)
+    sf[1, :4, -1] = [159, 160, 254, 255]
+    s1 = c.put(sf)
+    raw = g.integers(0, 256, (ne, k, n//2), np.uint8)
+    mask = g.choice(np.array([0x88, 0x8f, 0xf8, 0xff], np.uint8), size=(ne, n//2))
+    mask[:4] = 0x88
+    raw &= mask[:, None, :]
+    raw[2, -1, ::2] |= 0x10
+    raw[2, 0, 1::2] |= 0x04
+    raw[-1, :, :] |= 0x11
+    es = g.integers(118, 124, (ne, k, n//32), np.uint8)
+    es[3, -1, :3] = [250, 251, 255]
+    # Use a separate copy per implementation. Packed W2 layouts can differ.
+    w2, s2, rw, rs = (c.put(a) for a in (raw, es, raw, es))
+    used = np.bitwise_or.reduce(raw, axis=1)
+    omit = np.stack((used & 7, used & 0x70), axis=2).reshape(ne, n) == 0
+    omit &= np.max(sf, axis=2) <= 159
+    omit &= (np.max(es, axis=1) <= 250).repeat(32, axis=1)
+    assert omit[3].sum() == n - 64
+    assert omit[0].all() and not omit[-1].any() and omit[1].sum() == n - 3
+    expected = np.arange(n, dtype=np.uint16)[None, :] | (omit.astype(np.uint16) << 15)
+    expected.sort(axis=1)
+    size = expected.nbytes + 4
+    sentinel = np.full(size//2 + 16, 0xbaad, np.uint16)
+    ptr = c.put(sentinel)
+    rows = ptr + 16
+    args = [w2, s1, s2, rows, raw.nbytes, sf.nbytes, es.nbytes, size]
+    for j in range(len(args)):
+        invalid = args.copy()
+        invalid[j] = 0 if j < 4 else invalid[j] - 1
+        assert lib.bc_expert_rows(*invalid) < 0
+    count = int(omit.sum())
+    assert lib.bc_expert_rows(*args) == count
+    table = gpu_download(ptr, sentinel.shape, sentinel.dtype)
+    assert np.all(table[:8] == 0xbaad) and np.all(table[-8:] == 0xbaad)
+    assert table[-10:-8].view(np.uint32)[0] == count
+    actual = table[8:-10].reshape(ne, n)
+    assert np.array_equal(actual, expected)
+    c.gate("expert-rows", "i32", expected.tobytes(), actual.tobytes())
+    for impl, w, s in ((lib, w2, s2), (c.ref, rw, rs)):
+        c.call(impl, "bc_prepare_expert_down", w, s, raw.nbytes, es.nbytes)
+        assert impl.bc_sync() == 0
+
+    def run(m, edge=None, scale=16., wide=False, mapped=True):
+        keep = len(c.allocs)
+        ids = g.integers(0, ne, size=(m, top), dtype=np.int32)
+        ids[:, :5] = [0, 1, 2, 511, 2]
+        x = f32_to_bf16_u16(g.standard_normal((m, k)).astype(np.float32))
+        if edge is not None:
+            x[-1, -1] = edge
+        inputs = (c.put(x), c.put(ids), c.put(g.random(ids.shape, dtype=np.float32)), w1, s1)
+        a = np.empty((m, top, n), np.uint16)
+        slots = np.empty((m, top, k), np.uint32)
+        y = np.empty((m, k), np.uint16)
+        outputs = (a, slots, y)
+        result = []
+        # The original library has no wide-suffix mode. Use the full
+        # current projection for that fallback case only.
+        ref = lib if wide else c.ref
+        c.call(lib, "bc_prefill_wide", int(wide))
+        try:
+            for side, impl in enumerate((ref, lib)):
+                for buf in outputs:
+                    buf.fill(0xdead if side else 0xbeef)
+                da, ds, dy = map(c.put, outputs)
+                down = (w2, s2) if impl is lib else (rw, rs)
+                call = (4, ds, *inputs, *down, da, dy, m, top, n, k, scale)
+                if side and m >= 255:
+                    c.call(lib, "bc_moe_target_begin", rows if mapped else 0, ds, 4, inputs[0], inputs[1],
+                           w1, s1, da, m, top, n, k, scale)
+                    for lo, hi in ((0, 64), (64, 768), (768, k)):
+                        c.call(lib, "bc_moe_prefill_columns", 4, ds, da, inputs[2], w2, s2,
+                               dy, m, top, n, k, lo, hi)
+                elif side:
+                    c.call(lib, "bc_moe_target", rows if mapped else 0, *call)
+                else:
+                    c.call(impl, "bc_moe_model_forward", *call)
+                assert impl.bc_sync() == 0
+                result.append([gpu_download(p, t.shape, t.dtype) for p, t in zip((da, ds, dy), outputs)])
+        finally:
+            c.call(lib, "bc_prefill_wide", 0)
+        eligible = m <= 8 or 256 <= m < 3072
+        chosen = mapped and not wide and eligible and scale == 16. and (edge is None or (edge & 0x7fff) <= 0x4f80)
+        if chosen:
+            assert np.any(result[0][0][omit[ids]] != 0)
+            result[0][0][omit[ids]] = 0
+        label = f"expert-rows m={m} edge={edge} clamp={scale} wide={wide} mapped={mapped}"
+        for name, fmt, want, got in zip(("up", "slots", "out"), ("f16", "f32", "f16"), *result):
+            if name == "up" and m >= 1024:
+                check_grouped_rows(ids, want.reshape(-1, n), got.reshape(-1, n))
+                continue
+            assert np.array_equal(want, got), (label, name, np.count_nonzero(want != got))
+            c.gate("expert-rows-" + name, fmt, want.tobytes(), got.tobytes())
+        c.results.append(label)
+        while len(c.allocs) > keep:
+            assert lib.bc_free(c.allocs.pop()) == 0
+
+    for m in (255, 256, 257, 1023, 1024, 1025, 3071, 3072):
+        run(m)
+    for m in (256, 1024):
+        run(m, edge=0xcf81)
+        run(m, edge=0x7fc1)
+        run(m, scale=8.)
+        run(m, mapped=False)
+    for m in range(1, 10):
+        run(m)
+    for m in (1, 8):
+        for edge in (0x4f80, 0xcf80, 0x4f81, 0xcf81, 0x7f80, 0xff80, 0x7fc1):
+            run(m, edge)
+        run(m, scale=8.)
+        run(m, mapped=False)
+        run(m, wide=True)
+    c.release()
 
 
 def experts(c, full, verify=False):
@@ -407,7 +713,10 @@ def experts(c, full, verify=False):
         w2, s2 = weights(k, n)
         if large:
             wp, sp = packed_down(c, w2, s2)
-        rows = (1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 64, 128, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2048,
+        # Include both edges of the 16-row tiles and check the return
+        # to 32-row expert groups when the extension exceeds 32 tokens.
+        rows = (1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 128, 256, 257, 511, 512,
+                513, 1023, 1024, 1025, 2048,
                 3071, 3072, 3073, 4096, 6554, 8191, 8192, 8193, 16384) if large else MATRIX
         if verify:
             rows = ((9, 12, 16, 23, 24, 25, 31, 32, 33, 48, 63, 64) if large
@@ -511,7 +820,7 @@ def experts(c, full, verify=False):
                     # when the corresponding up projection uses 128-row tiles.
                     c.compare(f"columns64 m={m} n={n} k={k}",
                               lambda impl: interleaved(impl, (0, 64, 192, k)), buffers)
-            if m in (2, 3, 4, 5, 6, 7, 8, 9, 16, 64, 256, 1024, 4096, 8193, 16384):
+            if m in (2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 256, 1024, 4096, 8193, 16384):
                 # Require the real caller-owned slot extent and intact guards.
                 # Every pair contributes one FP32 row in the original order.
                 size_bytes = m * topk * k * 4
@@ -578,18 +887,7 @@ def experts(c, full, verify=False):
                         if m < 1024:
                             assert np.array_equal(raw, actual)
                         else:
-                            routes = ids.reshape(-1)
-                            order = np.argsort(routes, kind="stable")
-                            row_type = np.dtype((np.void, n * raw.itemsize))
-                            start = 0
-                            for count in np.bincount(routes):
-                                end = start + count
-                                if end > start:
-                                    ref_rows = raw[order[start:end]].view(row_type).ravel()
-                                    got_rows = actual[start:end].view(row_type).ravel()
-                                    assert np.array_equal(np.sort(ref_rows), np.sort(got_rows)), (m, start)
-                                start = end
-                            assert start == len(raw)
+                            check_grouped_rows(ids, raw, actual)
                         del raw, actual
                     for address in (arena, slots + size_bytes):
                         assert np.array_equal(gpu_download(address, guard.shape, guard.dtype), guard)
@@ -773,6 +1071,132 @@ def indexer(c, full):
                           routes, checked, reps)
                 for ptr in (arena, arena + need + guard):
                     assert (gpu_download(ptr, (guard,), np.uint8) == 0xa5).all()
+        c.release()
+
+
+def retry_blocks(c):
+    """Exhaust the BF16 bit patterns, including signed zero, subnormals and NaNs."""
+    lib.bc_retry_size.argtypes = [C.c_uint64]
+    lib.bc_retry_size.restype = C.c_uint64
+    assert all(lib.bc_retry_size(n) == 0 for n in (0, 1, 2**32))
+    lib.bc_retry_code.argtypes = [C.c_uint64]*4 + [C.c_int32]
+    bits = np.arange(65536, dtype=np.uint16)
+    cases = [(bits, True)]
+    # A block spanning two groups of projection channels. A band ending
+    # four above the mean needs 70 literals here. The block must fit.
+    channels = np.repeat([116, 118, 120, 121, 122, 123, 124, 125, 126, 127, 128, 131, 132],
+                         [1, 1, 3, 3, 10, 17, 28, 42, 49, 27, 6, 63, 6]).astype(np.uint16)
+    assert channels.size == 256
+    cases.append(((channels << 7) | (bits[:256] & 127), True))
+    cases.extend((bfloat((length,)), True) for length in (1, 3, 31, 32, 64, 127, 255, 257, 513, 1025))
+    for n in (1, 46, 47, 48, 100):
+        # A very distant pair of exponent values can put both outside
+        # the selected band. Balance the literals around its center.
+        exps = np.full(256, 127, np.uint16)
+        exps[:n:2] = 1
+        exps[1:n:2] = 253
+        cases.append(((exps << 7) | (bits[:256] & 127), n <= 47))
+    cases.append((bfloat(((5632 + 40*7080)*15,)), True))
+    for index, (words, fits) in enumerate(cases):
+        n = words.nbytes
+        size = lib.bc_retry_size(n)
+        assert size == ((n + 511) // 512) * 432
+        src = c.put(words)
+        storage = np.full(size + 32, 91, np.uint8)
+        flag = np.full(6, 133, np.int32)
+        packed, status = c.put(storage), c.put(flag)
+        dest = np.full(len(words) + 16, 0xBAD0, np.uint16)
+        out = c.put(dest)
+
+        def check_status(success):
+            assert lib.bc_sync() == 0
+            v = gpu_download(status, flag.shape, flag.dtype)
+            assert v.tolist() == [133, 133, 0 if success else 0x3f80, 0, 133, 133], (index, v)
+
+        assert lib.bc_retry_code(src, packed + 1, n, status + 8, 0) != 0
+        assert lib.bc_retry_code(src, packed + 16, n - 1, status + 8, 0) != 0
+        c.call(lib, 'bc_retry_code', src, packed + 16, n, status + 8, 0)
+        check_status(fits)
+        saved = gpu_download(packed, storage.shape, storage.dtype)
+        assert (saved[:16] == 91).all() and (saved[-16:] == 91).all()
+        if fits:
+            c.call(lib, 'bc_retry_code', out + 16, packed + 16, n, status + 8, 1)
+            check_status(True)
+            live = gpu_download(out, dest.shape, dest.dtype)
+            assert (live[:8] == 0xBAD0).all() and (live[-8:] == 0xBAD0).all()
+            assert np.array_equal(words, live[8:-8]), index
+            c.gate('retry pack', 'f16', words.tobytes(), live[8:-8].tobytes())
+        if index == 0:
+            saved[16 + 256:16 + 384] = 255
+            invalid = c.put(saved)
+            c.call(lib, 'bc_retry_code', out + 16, invalid + 16, n, status + 8, 1)
+            check_status(False)
+        c.release()
+    print("PASS", len(cases), "lossless retry records, 65536 BF16 encodings and invalid blocks")
+
+
+def short_retries(c):
+    """Rebuild a prompt and its opening marker, including both convolution histories."""
+    lib.bc_tail_inputs.argtypes = [C.c_uint64] * 3 + [C.c_int32] * 4
+    lib.bc_copy_d2d.argtypes = [C.c_uint64] * 3
+    limit, dim, stride, heads = 14, 7040, 7680, 10
+    gates = 40
+    pitch = 2 * (dim + gates + 16)
+    layer = (limit + 1) * pitch // 2
+    for n in range(1, limit + 1):
+        # Restore every possible interior cut and a separate marker.
+        # The input includes signed zeros, subnormals and nonfinite rows.
+        rows = bfloat((limit + 1, stride))
+        db = bfloat((limit + 1, gates))
+        rows[:, :8] = HAZARDS
+        conv = bfloat((3, dim))
+        state = rng.standard_normal((heads, 64, 128), dtype=np.float32)
+        init, s0, w = map(c.put, (conv, state, bfloat((dim, 4))))
+        a = c.put(rng.standard_normal(heads, dtype=np.float32))
+        b = c.put(rng.standard_normal(heads, dtype=np.float32))
+        q, d = map(c.put, (rows, db))
+        tmp, dt = map(c.put, (np.zeros_like(rows), np.zeros_like(db)))
+        out = c.put(np.zeros((limit, 640), np.uint16))
+        h, s, mh, ms = map(c.put, (conv, state, conv, state))
+        # Neighbors above and below the half-slot are live.
+        buf = np.full(layer + 64, 0xBAD0, np.uint16)
+        storage = c.put(buf)
+        addr = storage + 64
+        assert lib.bc_tail_inputs(addr, q, d, 0, stride, pitch, 0) != 0
+        assert lib.bc_tail_inputs(addr, q, d, n, dim-2, pitch, 0) != 0
+        assert lib.bc_tail_inputs(addr, q, d, n, stride, pitch - 64, 0) != 0
+        for start, count in ((0, n), (n, limit + 1 - n)):
+            c.call(lib, 'bc_tail_inputs', addr + start*pitch, q + start*stride*2, d + start*gates*2,
+                   count, stride, pitch, 0)
+        assert lib.bc_sync() == 0
+        live = gpu_download(storage, buf.shape, buf.dtype)
+        expected = buf.copy()
+        data = expected[32:-32].reshape(limit + 1, -1)
+        data[:, :dim] = rows[:, :dim]
+        data[:, dim:dim+gates] = db
+        assert np.array_equal(live, expected)
+
+        def run(impl):
+            c.call(impl, 'bc_copy_d2d', h, init, conv.nbytes)
+            c.call(impl, 'bc_copy_d2d', s, s0, state.nbytes)
+            for start, count, marker in ((0, n, 0), (n, 1, 1)):
+                if impl is lib:
+                    width = dim
+                    c.call(impl, 'bc_tail_inputs', addr + start*pitch, tmp, dt, count, dim, pitch, 1)
+                else:
+                    width = stride
+                    c.call(impl, 'bc_copy_d2d', tmp, q + start*stride*2, count*stride*2)
+                    c.call(impl, 'bc_copy_d2d', dt, d + start*gates*2, count*gates*2)
+                dh, ds = (mh, ms) if marker else (h, s)
+                if marker:
+                    c.call(impl, 'bc_copy_d2d', mh, h, conv.nbytes)
+                    c.call(impl, 'bc_copy_d2d', ms, s, state.nbytes)
+                c.call(impl, 'bc_gdp_conv1d_silu', tmp, w, dh, count, dim, width)
+                c.call(impl, 'bc_gdp_delta_rule', tmp, dt, a, b, ds, out, count, heads,
+                       width, gates, -20.0)
+
+        c.compare(f"retry rows={n}", run,
+                  [(p, v.shape, v.dtype) for p, v in ((h, conv), (s, state), (mh, conv), (ms, state))])
         c.release()
 
 
@@ -1170,7 +1594,7 @@ if __name__ == "__main__":
     parser.add_argument("reference", type=Path)
     parser.add_argument("--time", action="store_true")
     parser.add_argument("--full", action="store_true", help="also use model-sized projection weights")
-    parser.add_argument("--only", choices=["dense", "shortcut", "experts", "attention", "indexer", "gdp", "greedy", "verify", "wide", "suffix", "tails"])
+    parser.add_argument("--only", choices=["expert-rows", "planes", "dense", "shortcut", "experts", "attention", "indexer", "gdp", "greedy", "verify", "wide", "suffix", "tails"])
     args = parser.parse_args()
     check = Check(args.reference, args.time)
     if args.only in (None, "shortcut"):
@@ -1178,15 +1602,23 @@ if __name__ == "__main__":
         decode_send(check)
     if args.only in (None, "attention"):
         attention(check, args.full)
+    if args.only in (None, "planes"):
+        planar_attention(check, args.full)
+        fold_planes(check, args.full)
+        latent_planes(check)
     if args.only in (None, "dense"):
         dense(check, args.full)
         short_projections(check, args.full)
     if args.only in (None, "experts"):
         experts(check, args.full)
+    if args.only == "expert-rows" or (args.full and args.only in (None, "experts")):
+        expert_rows(check)
     if args.only in (None, "indexer"):
         indexer(check, args.full)
     if args.only in (None, "gdp"):
         recurrence(check, args.full)
+        retry_blocks(check)
+        short_retries(check)
     if args.only in (None, "greedy"):
         selection(check, args.full)
     if args.only in (None, "verify"):

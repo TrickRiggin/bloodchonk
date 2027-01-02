@@ -48,6 +48,7 @@ pub struct DroppedPrefix {
 }
 
 pub struct PrefixOverflow {
+    pub recurrent: Vec<RetryWeights>
     pub arrays: Vec<u64>
     pub budget: u64
     pub pitch: u64
@@ -74,7 +75,7 @@ pub fn create_overflow(bytes: u64, scratch: u64, scratch_bytes: u64) -> PrefixOv
     assert bytes == 0 || base != 0
     let free: Vec<PoolSpan> = []
     if bytes > 0 { free.push(PoolSpan { offset: 0, bytes: bytes }) }
-    PrefixOverflow { arrays: [], budget: bytes, pitch: 0,
+    PrefixOverflow { recurrent: [], arrays: [], budget: bytes, pitch: 0,
                      drops: [], next_drop: 0, distance: 0, cycling: false,
                      windows: [], base: base, capacity: bytes, used: 0, free: free, entries: [], restored: false, workspace: 0,
                      scratch: scratch, scratch_bytes: scratch_bytes }
@@ -256,6 +257,9 @@ pub struct PackedHit {
 // there is too little padding.
 @derive(Copy)
 pub struct RetryCopy {
+    // Zero is a full checkpoint. A short retry occupies half 1 or 2.
+    // Both halves share the physical slot's version.
+    pub half: i32
     pub slots: u64
     pub bank: u64
     pub slot: u64
@@ -294,17 +298,27 @@ pub fn packed_match(pool: PrefixOverflow, banks: Vec<PrefixCache>, prompt: Vec<i
         let entry = pool.entries[i]
         let count = entry.tokens.len()
         if count <= longest { continue }
-        let retry = if count <= n { retry_address(entry, banks) } else { 0u64 }
+        let retry = retry_address(entry, banks)
+        let interior = false
+        if retry != 0 && entry.retry is .Some(rec) {
+            interior = rec.half > 0 && entry.branch > 0
+        }
         let terminal = entry.branch == 0 || entry.bytes > entry.main_bytes || retry != 0
         let full = terminal && count <= n && usable_checkpoint(count.to_i32(), n.to_i32())
         let branch = entry.branch.to_u64()
         let extras = !banks.is_empty() && !entry.samples.is_empty()
-        if !full && !extras && (branch <= longest || branch > n) { continue }
+        if !full && !extras && !interior && (branch <= longest || branch > n) { continue }
         let limit = if count < n { count } else { n }
         let j = 0u64
         while j < limit && entry.tokens[j] == prompt[j] { j += 1 }
         if j <= longest { continue }
         let hit = if full && j == count { count } else if j >= branch { branch } else { 0u64 }
+        // The compact inputs can rebuild a state exactly at the first
+        // changed token, provided the old and new projections agree.
+        if interior && j > branch && j < count &&
+           usable_checkpoint(j.to_i32(), count.to_i32()) && usable_checkpoint(j.to_i32(), n.to_i32()) {
+            hit = j
+        }
         let sample = 0u64
         // Promote a stored branch in place for ordinary question edits.
         // A pure truncation can also reuse a later surviving checkpoint
@@ -320,7 +334,7 @@ pub fn packed_match(pool: PrefixOverflow, banks: Vec<PrefixCache>, prompt: Vec<i
             }
         }
         if hit > longest {
-            let copy = if hit == count { retry } else { 0u64 }
+            let copy = if hit == count || (interior && hit > branch && sample == 0) { retry } else { 0u64 }
             best = .Some(PackedHit { index: i, pos: hit.to_i32(), sample: sample, retry: copy })
             longest = hit
             if hit == n { break }
@@ -366,6 +380,51 @@ priv fn transfer_rows(mut cursor: u64, live: u64, bytes: u64, tp: i32, restore: 
     } else { transfer(mut cursor, live, bytes, restore) }
 }
 
+// A long parked history stores one quarter of each tensor separately.
+// An archive record packs those same quarters end to end. Restore both
+// in alternating KV/index order, including the shifted draft rows.
+priv fn restore_quarters(storage: KvState, live: KvState, start: u64, count: u64, marker: bool) -> u64
+    needs { BlCuda, BlFabric } {
+    let kv = DSA_FP8_ROW_BYTES.to_u64()
+    let ix = IDX_ROW_BYTES.to_u64()
+    let src: Vec<u64> = []
+    let dst: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for j in 0..N_DSA.to_u64() {
+        src.push(storage.dsa_kv[j])
+        src.push(storage.idx_k[j])
+        dst.push(live.dsa_kv[j])
+        dst.push(live.idx_k[j])
+        sizes.push(count * kv)
+        sizes.push(count * ix)
+    }
+    if live.mtp_kv != 0 && count > 1 {
+        src.push(storage.mtp_kv)
+        src.push(storage.mtp_idx_k)
+        dst.push(live.mtp_kv)
+        dst.push(live.mtp_idx_k)
+        sizes.push((count - 1) * kv)
+        sizes.push((count - 1) * ix)
+    }
+    let ptr = start
+    if start != 0 {
+        assert !marker
+        for i in 0..sizes.len() {
+            src[i] = ptr
+            ptr += sizes[i] / 4
+        }
+    }
+    assert BlFabric.prefix_batch(src, dst, sizes, sizes.len().to_i32(), BlCuda.stream_handle()) == 0
+    if marker {
+        // A parked history keeps the post-prompt row replicated.
+        for i in 0..sizes.len() {
+            let stride = if i % 2 == 0 { kv } else { ix }
+            assert BlCuda.copy_d2d(dst[i] + sizes[i], src[i] + sizes[i] / 4, stride) == 0
+        }
+    }
+    ptr
+}
+
 priv fn transfer_prefix(start: u64, bytes: u64, c: PrefixCache, st: KvState,
                         slot: u64, count: u64, restore: bool) needs { BlCuda, BlFabric } {
     assert bytes == packed_size(c, st, count)
@@ -376,6 +435,10 @@ priv fn transfer_prefix(start: u64, bytes: u64, c: PrefixCache, st: KvState,
     let tp = if striped { 1i32 } else { st.tp_size }
     transfer_checkpoint(start, c, slot, restore)
     let ptr = start + checkpoint_bytes(c)
+    if restore && tp == 4 {
+        assert restore_quarters(st, st, ptr, count, false) == start + bytes
+        return
+    }
     let kv = DSA_FP8_ROW_BYTES.to_u64() / copies
     let ix = IDX_ROW_BYTES.to_u64() / copies
     for j in 0..N_DSA.to_u64() {
@@ -586,13 +649,14 @@ priv fn record_padding(pool: PrefixOverflow, spans: Vec<PoolSpan>, main: u64, si
 
 priv fn retry_terminal(c: PrefixCache, bank: u64, slot: u64) -> Option<RetryCopy> {
     .Some(RetryCopy {
-        slots: 1, bank: bank, slot: slot, address: checkpoint_at(c, slot, 0).conv,
+        half: 0, slots: 1, bank: bank, slot: slot, address: checkpoint_at(c, slot, 0).conv,
         terminal: c.versions[slot], marker: 0, rows: 0, tail: 0,
     })
 }
 
 priv fn backup_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u64, terminal: u64, tail: u64,
-                     trimmed: bool) -> Option<RetryCopy> needs { BlCuda } {
+                     trimmed: bool, encoded: u64) -> Option<RetryCopy> needs { BlCuda } {
+    let compact = encoded != 0
     let need = if tail != 0 { 2u64 } else { 3u64 }
     let high = c.max_ckpts.to_u64()
     let first = c.borrowed_end
@@ -603,7 +667,7 @@ priv fn backup_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u
     // When a packed record keeps only its question boundary, avoiding
     // the repeated prompt tail saves more work than saving one marker.
     // Prefer fitting two complete prompts over one prepared retry.
-    if c.marker_seed < 0 || (trimmed && (high - first) * pool.arrays.len() < 2 * (pool.entries.len() + 1)) {
+    if compact || c.marker_seed < 0 || (trimmed && (high - first) * pool.arrays.len() < 2 * (pool.entries.len() + 1)) {
         need = 1
     }
     if high < first + need { return .None }
@@ -613,11 +677,13 @@ priv fn backup_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u
         // bytes until it returns. Overwriting on every miss can evict
         // the next retry throughout a round-robin scan.
         let used = Vec.filled(high, false)
+        let halves = Vec.filled(high, 0i32)
         for entry in pool.entries {
             if entry.retry is .Some(saved) {
                 let j = saved.slot
                 if saved.bank == i && retry_live(saved, c) {
                     for k in j..(j + saved.slots) { used[k] = true }
+                    if saved.half > 0 { halves[j] += saved.half }
                 }
             }
             // Prefer the terminal over optional edit points for a short
@@ -628,6 +694,23 @@ priv fn backup_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u
             for point in entry.samples {
                 if point.bank == i && point.slot < high && c.versions[point.slot] == point.version {
                     used[point.slot] = true
+                }
+            }
+        }
+        if compact {
+            // Fill an occupied slot's other half before taking a whole
+            // slot. Its first entry must keep exactly the same version.
+            let end = high
+            while end > first {
+                end -= 1
+                if halves[end] == 1 || halves[end] == 2 {
+                    let half = 3 - halves[end]
+                    let addr = checkpoint_at(c, end, 0).conv + (half - 1).to_u64() * (checkpoint_bytes(c) / 2)
+                    assert BlCuda.copy_d2d(addr, encoded, checkpoint_bytes(c) / 2) == 0
+                    return .Some(RetryCopy {
+                        half: half, slots: 1, bank: i, slot: end, address: addr, terminal: c.versions[end],
+                        marker: 0, rows: 0, tail: 0,
+                    })
                 }
             }
         }
@@ -645,6 +728,13 @@ priv fn backup_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u
         let slot = top - need
         for j in slot..top { claim_slot(mut c, j, -1) }
         let addr = checkpoint_at(c, slot, 0).conv
+        if compact {
+            assert BlCuda.copy_d2d(addr, encoded, checkpoint_bytes(c) / 2) == 0
+            return .Some(RetryCopy {
+                half: 1, slots: 1, bank: i, slot: slot, address: addr, terminal: c.versions[slot],
+                marker: 0, rows: 0, tail: 0,
+            })
+        }
         assert marker_bytes(c, st) <= 2 * checkpoint_bytes(c)
         transfer_checkpoint(addr, c, terminal, false)
         if need == 1 { return retry_terminal(c, i, slot) }
@@ -656,7 +746,7 @@ priv fn backup_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u
             transfer_marker(ptr, c, st, n, false)
         }
         return .Some(RetryCopy {
-            slots: need, bank: i, slot: slot, address: addr,
+            half: 0, slots: need, bank: i, slot: slot, address: addr,
             terminal: c.versions[slot], marker: c.versions[slot + 1],
             rows: if tail != 0 { 0u64 } else { c.versions[slot + 2] }, tail: tail,
         })
@@ -793,7 +883,10 @@ priv fn store_prefix(mut pool: PrefixOverflow, mut c: PrefixCache, st: KvState,
     if replacing && slot < c.max_ckpts.to_u64() && (c.marker_seed >= 0 || trimmed) && !pool.arrays.is_empty() {
         let rows = marker_bytes(c, st) - unit
         let tail = if main == bytes && c.marker_seed >= 0 { record_padding(pool, spans, main, rows) } else { 0u64 }
-        retry = backup_retry(pool, mut c, st, n, slot, tail, trimmed)
+        // The base is either the terminal itself or a question boundary.
+        // Only the latter needs the inputs between the boundary and n.
+        let encoded = encode_retry(pool, c, st, n, branch, protected)
+        retry = backup_retry(pool, mut c, st, n, slot, tail, trimmed, encoded)
         // A long prompt can occupy the whole bank. If no spare slot
         // remains, the terminal may still survive in place. Its version
         // changes before the slot is overwritten or lent to the pool.
@@ -853,10 +946,10 @@ pub fn overflow_fork(mut pool: PrefixOverflow, found: PackedHit, mut c: PrefixCa
 
 pub fn overflow_take(mut pool: PrefixOverflow, index: u64, mut c: PrefixCache, st: KvState)
     needs { BlCuda, BlFabric } {
-    take_packed(mut pool, index, 0, mut c, st)
+    take_packed(mut pool, index, 0, 0, mut c, st)
 }
 
-pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, mut c: PrefixCache, st: KvState)
+pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, target: i32, mut c: PrefixCache, st: KvState)
     needs { BlCuda, BlFabric } {
     let entry = pool.entries.swap_remove(index) catch { _ => { assert false; return } }
     // Preserve the winner before making its space available to the
@@ -867,7 +960,9 @@ pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, mut c: Pref
     // The outgoing chat may immediately use the space occupied by this
     // marker. Copy it to scratch before exposing that space to the pool.
     let bytes = entry.bytes
-    if retry != 0 && entry.branch > 0 && bytes == entry.main_bytes {
+    let compact = false
+    if retry != 0 && entry.retry is .Some(hit) { compact = hit.half > 0 }
+    if !compact && retry != 0 && entry.branch > 0 && bytes == entry.main_bytes {
         let unit = checkpoint_bytes(c)
         assert bytes + unit <= pool.scratch_bytes
         assert BlCuda.copy_d2d(src + bytes, retry, unit) == 0
@@ -875,7 +970,7 @@ pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, mut c: Pref
     }
     let protected = reserved_size(bytes)
     let marker = src + protected
-    let size = entry.marker.bytes
+    let size = if compact { checkpoint_bytes(c) / 2 } else { entry.marker.bytes }
     if retry != 0 && entry.retry is .Some(copy) && copy.slots > 1 {
         size = marker_bytes(c, st)
     }
@@ -883,8 +978,10 @@ pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, mut c: Pref
     let outgoing = if c.tokens.is_empty() { 0u64 }
                    else { reserved_size(packed_size(c, st, c.tokens.len()) + checkpoint_bytes(c)) }
     let saved = extra > 0 && protected + extra + outgoing <= pool.scratch_bytes
+    if compact { assert saved && c.inputs.ptr != 0 }
     if saved {
-        let from = if retry != 0 { retry + checkpoint_bytes(c) } else { pool_ptr(pool, entry.marker) }
+        let from = if compact { retry } else if retry != 0 { retry + checkpoint_bytes(c) }
+                   else { pool_ptr(pool, entry.marker) }
         let tail = 0u64
         if retry != 0 && entry.retry is .Some(saved_copy) { tail = saved_copy.tail }
         if tail != 0 {
@@ -912,15 +1009,16 @@ pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, mut c: Pref
         if entry.tokens[at] == INST_START { c.user_start = entry.branch }
         if entry.tokens[at - 1] == SYS_END { c.system_end = entry.branch }
     }
-    if bytes > main {
+    let at = if compact { target } else { n.to_i32() }
+    if bytes > main && at == n.to_i32() {
         assert entry.branch > 0 && bytes == main + checkpoint_bytes(c)
         transfer_checkpoint(src + main, c, 1, true)
     }
-    if entry.branch == 0 || bytes > main {
+    if entry.branch == 0 || bytes > main || compact {
         let slot = c.ckpt_pos.len()
-        c.ckpt_pos.push(n.to_i32())
+        c.ckpt_pos.push(at)
         c.ckpt_slot.push(slot.to_i32())
-        claim_slot(mut c, slot, entry.seed)
+        claim_slot(mut c, slot, if at == n.to_i32() { entry.seed } else { -1i32 })
     }
     // Promotion consumes the compact record. Keep references to
     // earlier cuts for subsequent edits. The next selection drops
@@ -929,10 +1027,13 @@ pub fn take_packed(mut pool: PrefixOverflow, index: u64, retry: u64, mut c: Pref
     // Preserve the original IDs until prefix_cache_restore truncates the
     // prompt to a real checkpoint. Only an exact retry can reuse guesses.
     if saved {
-        assert c.ckpt_pos[c.ckpt_pos.len() - 1].to_u64() == n
-        transfer_marker(marker, c, st, n, true)
-        assert entry.marker_seed >= 0 && entry.marker_seed < VOCAB
-        c.marker_seed = entry.marker_seed
+        assert c.ckpt_pos[c.ckpt_pos.len() - 1] == at
+        if compact { expand_retry(pool, mut c, st, n, marker, bytes == main, at) }
+        else { transfer_marker(marker, c, st, n, true) }
+        if at == n.to_i32() {
+            assert entry.marker_seed >= 0 && entry.marker_seed < VOCAB
+            c.marker_seed = entry.marker_seed
+        }
     }
     c.tokens = entry.tokens
     c.retry_draft = entry.retry_draft
@@ -956,6 +1057,10 @@ pub fn resident_rows(storage: KvState, live: KvState, count: u64, marker: bool, 
     assert count > 0 && count <= live.max_ctx.to_u64()
     let striped = count > storage.max_ctx.to_u64()
     if striped { assert storage.tp_size == 4 && count <= 4 * storage.max_ctx.to_u64() }
+    if load && striped {
+        let _ = restore_quarters(storage, live, 0, count, marker)
+        return
+    }
     let tp = if striped { 4i32 } else { 1i32 }
     let kv = DSA_FP8_ROW_BYTES.to_u64()
     let ix = IDX_ROW_BYTES.to_u64()
@@ -1094,4 +1199,145 @@ pub fn park_state(c: PrefixCache, storage: KvState, live: KvState) needs { BlCud
     if live.dsa_kv[0] != storage.dsa_kv[0] {
         resident_rows(storage, live, c.tokens.len(), c.marker_seed >= 0, false)
     }
+}
+
+// A compact retry stores inputs to the recurrence instead of a second
+// full copy of every 64 by 128 state matrix. Only the existing GPU
+// recurrence updates those matrices. No state is quantized or inverted.
+@derive(Copy)
+pub struct RetryInputs {
+    pub ptr: u64
+    pub limit: i32
+    pub rows: i32
+    pub marker: bool
+}
+
+pub fn empty_retry_inputs() -> RetryInputs {
+    RetryInputs { ptr: 0, limit: 0, rows: 0, marker: false }
+}
+
+@derive(Copy)
+pub struct RetryWeights {
+    pub filter: u64
+    pub decay: u64
+    pub bias: u64
+}
+
+// Each row starts with the hidden vector used by shifted MTP, then the
+// original, pre-convolution QKV and gate inputs for every recurrent layer.
+pub fn retry_stride() -> u64 {
+    (H.to_u64() + N_GDP.to_u64() * 7080) * 2
+}
+
+priv fn retry_bytes(rows: i32) -> u64 needs { BlCuda } {
+    let size = BlCuda.retry_size(retry_stride() * (rows + 1).to_u64())
+    assert size != 0
+    size
+}
+
+pub fn enable_short_retries(mut pool: PrefixOverflow, mut banks: Vec<PrefixCache>,
+                            w: ModelWeights, plan: Vec<BlockSpec>) needs { BlCuda } {
+    if w.tp_size != 4 || pool.arrays.is_empty() { return }
+    let layers = N_GDP.to_u64()
+    let half = checkpoint_bytes(banks[0]) / 2
+    let attention = (N_DSA.to_u64() + 1) * (DSA_FP8_ROW_BYTES + IDX_ROW_BYTES).to_u64()
+    let fixed = attention + 8
+    let limit = 0i32
+    while retry_bytes(limit + 1) + fixed <= half { limit += 1 }
+    if limit < 3 { return }
+    for spec in plan {
+        if !spec.is_gdp { continue }
+        let blk = w.blocks[spec.block_idx.to_u64()]
+        assert spec.gdp_idx.to_u64() == pool.recurrent.len()
+        pool.recurrent.push(RetryWeights {
+            filter: blk.gdp_conv1d, decay: blk.gdp_a_log, bias: blk.gdp_dt_bias,
+        })
+    }
+    assert pool.recurrent.len() == layers
+    for i in 0..pool.arrays.len() {
+        assert banks[i].inputs.ptr == 0 && checkpoint_bytes(banks[i]) == half * 2
+        let bytes = retry_stride() * (limit + 1).to_u64()
+        let ptr = BlCuda.alloc(bytes)
+        assert ptr != 0 && BlCuda.zero(ptr, bytes) == 0
+        banks[i].inputs = RetryInputs { ptr: ptr, limit: limit, rows: 0, marker: false }
+    }
+}
+
+// Pack in the outgoing scratch range only after the archive owns a
+// copy of its prompt bytes. If a literal exponent list would overflow
+// anywhere, all ranks choose the ordinary full checkpoint path instead.
+priv fn encode_retry(pool: PrefixOverflow, c: PrefixCache, st: KvState, n: u64,
+                     branch: i32, protected: u64) -> u64 needs { BlCuda, BlFabric } {
+    if !c.inputs.marker || c.marker_seed < 0 { return 0 }
+    let count = if branch == 0 { 0i32 } else { n.to_i32() - branch }
+    if count > 0 && count != c.inputs.rows { return 0 }
+    let half = checkpoint_bytes(c) / 2
+    if pool.scratch == 0 || protected + half > pool.scratch_bytes { return 0 }
+    let start = pool.scratch + protected
+    let stride = retry_stride()
+    let src = c.inputs.ptr + (c.inputs.rows - count).to_u64() * stride
+    let bytes = (count + 1).to_u64() * stride
+    let flag = start + half - 8
+    assert BlCuda.zero(start, half) == 0
+    let marker = checkpoint_at(c, c.seed_by_slot.len(), 0)
+    assert BlCuda.copy_d2d(src + count.to_u64() * stride, marker.hidden, H.to_u64() * 2) == 0
+    assert BlCuda.retry_code(src, start, bytes, flag, 0) == 0
+    assert BlFabric.allreduce_bf16(flag, 4, BlCuda.stream_handle()) == 0
+    let failed = [0i32]
+    assert BlCuda.download_i32(mut failed, flag, 1) == 0
+    if failed[0] != 0 { return 0 }
+    marker_rows(start + retry_bytes(count), st, n, false)
+    start
+}
+
+// Use the same convolution and delta rule as a short forward pass.
+// No readout is needed. The target saved the hidden vector at each position.
+priv fn replay_inputs(pool: PrefixOverflow, c: PrefixCache, src: u64, b: PrefixCut,
+                      count: i32, marker: i32) needs { BlCuda } {
+    let stride = retry_stride()
+    let qkv = pool.scratch
+    let db = qkv + count.to_u64() * 7040 * 2
+    let out = db + count.to_u64() * 40 * 2
+    assert out + count.to_u64() * 640 * 2 <= qkv + pool.scratch_bytes
+    let a = checkpoint_at(c, src, 0)
+    assert BlCuda.copy_d2d(b.conv, a.conv, b.hidden - b.conv) == 0
+    for j in 0..pool.recurrent.len() {
+        let w = pool.recurrent[j]
+        let conv = b.conv + j * c.conv_bytes_layer
+        let ssm = b.ssm + j * c.ssm_bytes_layer
+        let start = if marker == 1 { c.inputs.rows.to_u64() } else { 0u64 }
+        let from = c.inputs.ptr + start * stride + (H.to_u64() + j * 7080) * 2
+        assert BlCuda.tail_inputs(from, qkv, db, count, 7040, stride.to_i32(), 1) == 0
+        assert BlCuda.gdp_conv1d_silu(qkv, w.filter, conv, count, 7040, 7040) == 0
+        assert BlCuda.gdp_delta_rule(qkv, db, w.decay, w.bias, ssm, out, count, 10, 7040, 40, DECAY_LOWER_BOUND) == 0
+    }
+}
+
+priv fn expand_retry(pool: PrefixOverflow, mut c: PrefixCache, st: KvState, n: u64,
+                     data: u64, base_only: bool, at: i32) needs { BlCuda } {
+    assert pool.recurrent.len() == N_GDP.to_u64() && !c.ckpt_pos.is_empty() && c.ckpt_pos.len() <= 2
+    let stored = n.to_i32() - c.ckpt_pos[0]
+    let rows = at - c.ckpt_pos[0]
+    let terminal = c.ckpt_pos.len() - 1
+    assert (terminal == 0 && rows == 0 && stored == 0) || (terminal == 1 && rows > 0)
+    assert rows <= stored && stored <= c.inputs.limit && c.inputs.ptr != 0
+    let stride = retry_stride()
+    let flag = data + checkpoint_bytes(c) / 2 - 8
+    assert BlCuda.retry_code(c.inputs.ptr, data, (stored + 1).to_u64() * stride, flag, 1) == 0
+    let failed = [0i32]
+    assert BlCuda.download_i32(mut failed, flag, 1) == 0 && failed[0] == 0
+    let h = H.to_u64() * 2
+    if terminal == 1 && (base_only || rows < stored) {
+        let src = c.inputs.ptr + (rows - 1).to_u64() * stride
+        assert BlCuda.copy_d2d(checkpoint_at(c, terminal, 0).hidden, src, h) == 0
+        replay_inputs(pool, c, 0, checkpoint_at(c, terminal, 0), rows, 0)
+    }
+    c.inputs.rows = rows
+    if rows < stored { return }
+    let last = c.seed_by_slot.len()
+    let src = c.inputs.ptr + rows.to_u64() * stride
+    assert BlCuda.copy_d2d(checkpoint_at(c, last, 0).hidden, src, h) == 0
+    marker_rows(data + retry_bytes(stored), st, n, true)
+    replay_inputs(pool, c, terminal, checkpoint_at(c, last, 0), 1, 1)
+    c.inputs.marker = true
 }
